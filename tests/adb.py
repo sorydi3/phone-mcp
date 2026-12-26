@@ -4,11 +4,13 @@ drives the device over `adb`: install, enable accessibility, reveal the token an
 toggle surfaces through the ui, then exercise the intents, http, and mcp surfaces.
 """
 
+import http.client as http_client
 import json
 import os
 import pathlib
 import re
 import shlex
+import socket
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,7 @@ PKG = "com.khimaros.mimic"
 ACTIVITY = f"{PKG}/{PKG}.MainActivity"
 SERVICE = f"{PKG}/{PKG}.MimicService"
 RECEIVER = f"{PKG}/.CommandReceiver"
+HOOKS = f"{PKG}/.TestHooks"  # debug builds only
 ACTION = PKG + ".action."
 PORT = 8473
 BASE = f"http://127.0.0.1:{PORT}"
@@ -301,11 +304,140 @@ def revoke_in_ui(token_id):
     raise AssertionError(f"revoke button not reachable for client {token_id}")
 
 
+# ---- listener and interfaces (needs root) ----
+# a dummy interface named like a vpn tunnel stands in for a vpn: the app goes by the
+# interface name, so this drives the real check without a vpn app. android's
+# connectivity service does not track it, so the app gets no network callback and
+# these exercise its timed recheck, the slower of the two paths.
+
+def root(command):
+    """run a shell command as root (aosp `su`, as on a userdebug emulator)."""
+    return adb("shell", "su 0 sh -c " + shlex.quote(command))
+
+
+def has_root():
+    return root("id -u").stdout.strip() == "0"
+
+
+def add_link_cmd(name, ip):
+    return f"ip link add {name} type dummy && ip addr add {ip}/32 dev {name} && ip link set {name} up"
+
+
+def del_link_cmd(name):
+    return f"ip link del {name}"
+
+
+def _local_addresses(state):
+    """local ipv4 addresses of the sockets on port PORT in a kernel tcp state."""
+    out = root("cat /proc/net/tcp /proc/net/tcp6").stdout
+    found = set()
+    for cols in (line.split() for line in out.splitlines()):
+        if len(cols) < 4 or cols[3] != state or not cols[1].endswith(f":{PORT:04X}"):
+            continue
+        # little-endian hex; an ipv4 address is the last 4 bytes of a mapped ipv6.
+        raw = bytes.fromhex(cols[1].split(":")[0][-8:])
+        found.add(".".join(str(b) for b in reversed(raw)))
+    return found
+
+
+def listening():
+    """the ipv4 addresses the kernel has port PORT open on, whatever the app says."""
+    return _local_addresses("0A")
+
+
+def connected():
+    """the ipv4 addresses the server has established connections on."""
+    return _local_addresses("01")
+
+
+def wait_listening(ip, timeout=20):
+    """wait until ip is the only address listened on."""
+    deadline = time.monotonic() + timeout
+    while (now := listening()) != {ip}:
+        assert time.monotonic() < deadline, f"expected a listener on {ip} only, got {now}"
+        time.sleep(0.5)
+
+
+def healthz_cmd(ip):
+    """device-side GET /healthz against ip; prints the raw response, if any."""
+    return f"(printf 'GET /healthz HTTP/1.1\\r\\n\\r\\n'; sleep 1) | nc -w 3 {ip} {PORT}"
+
+
+def open_conn(ip, data):
+    """connect to ip from the device, send data, and leave the connection open.
+    returns the process: its stdin sends more, its stdout is what the server sent."""
+    p = subprocess.Popen(["adb", "shell", f"su 0 nc {ip} {PORT}"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdin.write(data)
+    p.stdin.flush()
+    deadline = time.monotonic() + 10
+    while ip not in connected():
+        if time.monotonic() >= deadline:
+            p.kill()
+            raise AssertionError(f"no connection to {ip} was established")
+        time.sleep(0.3)
+    return p
+
+
+def finish_conn(p, data=b"", timeout=15):
+    """send the rest of a request and return all the server sent, once it closes."""
+    try:
+        return p.communicate(data, timeout=timeout)[0]
+    finally:
+        p.kill()
+
+
+def recreate():
+    """restart the activity, not the process, so it lists the interfaces again."""
+    shell("am", "start", "--activity-clear-task", "-n", ACTIVITY)
+    time.sleep(1.5)
+
+
+def open_bind_options():
+    """open the bind spinner (surfaces tab) and return the dropdown's ui dump."""
+    recreate()
+    select_tab("surfaces")
+    # the address line sits right below the spinner, so finding it shows both.
+    assert find_scrolling("address:") is not None, "address line not found"
+    spinner = next((n for n in ui().iter("node") if (n.get("class") or "").endswith("Spinner")), None)
+    assert spinner is not None, "bind spinner not found"
+    tap_node(spinner)
+    return ui()
+
+
+def choose_bind(needle):
+    root_node = open_bind_options()
+    option = node_with(root_node, needle)
+    assert option is not None, f"bind option not offered: {needle}"
+    tap_node(option)
+
+
 # ---- surfaces ----
 
 def broadcast(action, **extras):
     """intents surface over `adb shell am` (shell uid returns results)."""
-    parts = ["am", "broadcast", "-n", RECEIVER, "-a", ACTION + action]
+    return _am_broadcast(["-n", RECEIVER, "-a", ACTION + action], extras)
+
+
+def hook(op, **extras):
+    """drive the debug build's TestHooks receiver and return its data."""
+    resp = _am_broadcast(["-n", HOOKS], {"op": op, **extras})
+    assert resp is not None and resp["ok"], f"test hook {op} failed: {resp}"
+    return resp["data"]
+
+
+def set_surface(name, value):
+    """switch intents|http|mcp without the ui, which an approval prompt covers."""
+    hook("surface", surface=name, value="true" if value else "false")
+
+
+def rules(token_id):
+    """the remembered answers for a client, as "<allow> <class> <target>"."""
+    return hook("rules", id=token_id)["rules"]
+
+
+def _am_broadcast(target, extras):
+    parts = ["am", "broadcast", *target]
     for k, v in extras.items():
         parts += ["--es", k, str(v)]
     out = shell(*parts)
@@ -337,6 +469,81 @@ def http(method, path, token, body=None, timeout=5):
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode())
+
+
+def http_body(path, token, body):
+    """POST a body exactly as given (bytes), returning (status, json)."""
+    req = urllib.request.Request(BASE + path, data=body, method="POST")
+    req.add_header("x-mimic-token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+
+def http_bytes(data):
+    """send raw bytes to the server and return its raw response."""
+    return drain(connect(data))
+
+
+def connect(data):
+    """connect to the server, send data, and leave the connection open."""
+    s = socket.create_connection(("127.0.0.1", PORT), timeout=20)
+    s.sendall(data)
+    return s
+
+
+def drain(s, data=b""):
+    """send the rest of a request and return all the server sent, once it closes."""
+    out = b""
+    with s:
+        try:
+            s.sendall(data)
+            while chunk := s.recv(4096):
+                out += chunk
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # closed without reading what was sent
+    return out
+
+
+def post_bytes(path, token, body):
+    """a whole POST request, to send by hand."""
+    data = json.dumps(body).encode()
+    return (f"POST {path} HTTP/1.1\r\nx-mimic-token: {token}\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n").encode() + data
+
+
+def wait_http(timeout=15):
+    """wait until the server answers, e.g. after it was restarted."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if http("GET", "/healthz", "")[0] == 200:
+                return
+        except (OSError, http_client.HTTPException):
+            pass
+        assert time.monotonic() < deadline, "the server did not come back"
+        time.sleep(0.5)
+
+
+def prompt_allow():
+    """the approval prompt's allow button, or None if no prompt is showing."""
+    return node_with(ui(), "mimic allow action")
+
+
+def wait_prompt(shown=True, timeout=10):
+    """wait until the approval prompt shows (and return its allow button) or is gone."""
+    deadline = time.monotonic() + timeout
+    while ((node := prompt_allow()) is not None) != shown:
+        assert time.monotonic() < deadline, "no approval prompt" if shown else "the approval prompt stayed up"
+        time.sleep(0.3)
+    return node
+
+
+def app_pid():
+    """the app's process id: it changes if the app crashed and was restarted."""
+    return shell("pidof", PKG).strip()
 
 
 def mcp(token, method, params=None, rid=1):

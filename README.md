@@ -18,12 +18,14 @@ driving an Android device from a script or agent usually means slow screenshots,
 
 ## quick start
 
-install the signed universal `.apk` on Android 8.0+ (API 26+) via **Obtainium** (`https://github.com/khimaros/mimic`) or from [GitHub Releases](https://github.com/khimaros/mimic/releases):
+this is a hardened fork of khimaros/mimic (see [FORK.md](FORK.md)). install only builds made from this repository, on Android 8.0+ (API 26+). build and install one from a checkout (toolchain setup is in [CONTRIBUTING.md](CONTRIBUTING.md)):
 
 ```sh
-sha256sum -c SHA256SUMS --ignore-missing
-adb install -r mimic-*.apk
+make
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+> **warning:** upstream mimic releases do not include this fork's hardening. do not install them or point an app updater at the upstream repository. the fork still shares upstream's package name and version number, so neither tells the two apart. if upstream mimic is installed, uninstall it first: android will not replace it with a build signed by a different key, and uninstalling also clears its tokens and settings.
 
 open **mimic**, enable the accessibility service in system settings, turn on **local http** (plus **mcp** or **intents** as needed) on the **surfaces** tab, and tap **start pairing** on **clients**. then copy the CLI from a checkout of this repo and run your first screen dump (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first). the dump waits for you to approve it on the device:
 
@@ -61,7 +63,7 @@ CLI / curl / MCP / am  ->  token + permission gate  ->  MimicService (Accessibil
                               or exported broadcast)       scroll, launch, screenshot)
 ```
 
-three gates protect the device: Android's system accessibility toggle, per-client secret tokens stored in app-private storage (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is a Tailscale one (`100.64.0.0/10`), flagged in the UI because it is plain HTTP inside the tailnet; LAN and all-interface binds are refused. **enable fine-grained permissions**, on by default, shows per-`(token, action class, target app)` approval overlays over the foreground app.
+three gates protect the device: Android's system accessibility toggle, per-client secret tokens stored in app-private storage (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is one in `100.64.0.0/10` (the range Tailscale uses) on a VPN tunnel interface (`tunN` or `tailscaleN`); LAN, cellular, and all-interface binds are refused. if the VPN goes away, or another interface has the same address, the server falls back to `127.0.0.1` until that clears; the app and `status` show the address in use. **this is not proof of Tailscale**: mobile carriers and other VPNs use that range too, and Android does not tell mimic which VPN owns a tunnel. the interface check rules out carrier addresses, not other VPNs, so confirm the address in your Tailscale app before choosing it. traffic is plain HTTP, encrypted only by the VPN itself. **enable fine-grained permissions**, on by default, shows per-`(token, action class, target app)` approval overlays over the foreground app.
 
 caveats: Android rate-limits accessibility screenshots to roughly one per second, background-activity-launch restrictions can block `launch` on locked screens, and `am` broadcast results from non-shell UIDs require the HTTP surface or ADB. see [DESIGN.md](DESIGN.md) for the full HTTP, MCP, and intent protocol specification.
 

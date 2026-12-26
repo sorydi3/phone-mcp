@@ -1,7 +1,10 @@
 ## install
 
-- **Obtainium**: add `https://github.com/khimaros/mimic` in Obtainium (auto-tracks persistently signed universal `.apk` releases).
-- **manual**: download the `.apk` below, verify checksums, and install on Android (or via `adb install`):
+this is a release of a hardened fork of khimaros/mimic. install only the `.apk` attached to this release (or a build from this repository's source).
+
+**warning:** upstream mimic releases do not include this fork's hardening. do not install them or point an app updater at the upstream repository. if upstream mimic is installed, uninstall it first: android will not replace it with a build signed by a different key.
+
+download the `.apk` and `SHA256SUMS` below, verify the checksum, and install:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing

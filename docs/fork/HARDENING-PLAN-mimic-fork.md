@@ -29,8 +29,11 @@ real phone.
 - `requireApproval` defaults ON for fresh installs.
 - Auth cannot be disabled while bound to a non-loopback address; ideally
   remove the auth-off toggle entirely.
-- Bind allowlist: loopback, or a Tailscale CGNAT address (100.64.0.0/10)
-  only. Remove LAN and 0.0.0.0 options from the UI and reject them in code.
+- Bind allowlist: loopback, or a 100.64.0.0/10 address on a VPN tunnel
+  interface only (carrier CGNAT uses the range too; neither check proves
+  Tailscale). Remove LAN and 0.0.0.0 options from the UI and reject them in code.
+  Keep checking while running: fall back to loopback when the VPN goes away or
+  another interface has the address, and report the address actually in use.
 - Token via header only; remove `?token=` query support.
 - Remove unauthenticated `/cli/mimic` and `/SKILL.md` bootstrap routes
   (or require auth); `/healthz` returns no server name/version.

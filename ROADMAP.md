@@ -70,8 +70,8 @@
 ## milestone 5: bind interface, copy ux, package listing (done; verified on device)
 
 - [x] configurable http/mcp bind interface; the server rebinds live and falls back to
-      loopback if an address is gone (limited to loopback or tailscale in the fork's
-      slice 1)
+      loopback if an address is gone (limited to loopback or a vpn tunnel in the
+      fork's slice 1)
 - [x] ui copies the code/token on reveal and the address on demand; lists clients
       live; flags a non-loopback bind as network-exposed
 - [x] `packages` lists launchable apps (package, label, component) over cli, mcp,
@@ -163,8 +163,24 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 
 - [x] approval on by default
 - [x] auth cannot be disabled: toggle removed, every command needs a valid token
-- [x] bind allowlist (loopback or 100.64.0.0/10), enforced in `AppState` and again in
-      `HostService` before binding
+- [x] bind allowlist (loopback, or 100.64.0.0/10 on a vpn tunnel interface), enforced
+      in `HostService` before binding; the range is also checked in `AppState`
+- [x] ui and docs say the range and interface are not proof of tailscale
+- [x] listener follows the interfaces while running: leaves an address whose vpn is
+      gone or that another interface also has, and returns when that clears
+- [x] connections and pending requests are revoked with the listener that took them
+- [x] switching off one surface revokes its pending requests, and on again does not
+      revive them
+- [x] pairing, remembered approvals, and command admission share one lock with
+      revocation (`Access`), so a revoked request changes nothing
+- [x] so do all changes to the token list, and revoking a client revokes its requests
+      in progress, one with an approved prompt included
+- [x] responses are admitted under that lock and cancelled by revocation
+      (`Permit.deliver`)
+- [x] malformed or oversized requests get a 400 instead of crashing the app
+- [x] status, ui, copied address, and notification give the address in use; status
+      has the saved choice as `bind_saved`
+- [x] install docs point only to this fork's builds
 - [x] token accepted only in the `x-mimic-token` header
 - [x] unauthenticated cli/skill/index routes and `mimic update` removed; `/healthz`
       returns only `{"ok":true}`

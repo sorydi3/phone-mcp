@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""static checks on .github/workflows/release.yml and scripts/bump.py precommit."""
+"""static checks on the release workflow, fork install docs, bind wording, listener wiring, and bump.py."""
 
 import pathlib
 import re
@@ -7,11 +7,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 RELEASE_NOTES = ROOT / ".github/release-notes.md"
-MISE_TOML = ROOT / "mise.toml"
+README = ROOT / "README.md"
+STRINGS = ROOT / "app/src/main/res/values/strings.xml"
+MANIFEST = ROOT / "app/src/main/AndroidManifest.xml"
+KOTLIN = ROOT / "app/src/main/kotlin/com/khimaros/mimic"
+DEBUG = ROOT / "app/src/debug"
+MISE_TOML =ROOT / "mise.toml"
 MAKEFILE = ROOT / "Makefile"
 GRADLE = ROOT / "app/build.gradle.kts"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
@@ -82,7 +88,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("--verify-tag", self.text)
         self.assertIn("SHA256SUMS", self.text)
 
-    def test_release_notes_and_obtainium_publish(self):
+    def test_release_notes_and_publish(self):
         self.assertTrue(RELEASE_NOTES.is_file(), ".github/release-notes.md missing")
         notes = RELEASE_NOTES.read_text(encoding="utf-8")
         self.assertTrue(notes.isascii(), ".github/release-notes.md must be ASCII only")
@@ -90,8 +96,6 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for token in (
             "## install",
             "## quick start",
-            "Obtainium",
-            "https://github.com/khimaros/mimic",
             ".apk",
             "SHA256SUMS",
         ):
@@ -136,6 +140,139 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("dump badging", self.text)
         self.assertIn("apksigner", self.text)
         self.assertIn("CN=Android Debug", self.text)
+
+
+class ForkDocsTest(unittest.TestCase):
+    def test_install_docs_point_only_to_this_fork(self):
+        for path in (README, RELEASE_NOTES):
+            with self.subTest(path=path.name):
+                text = path.read_text(encoding="utf-8").lower()
+                self.assertNotIn("obtainium", text)
+                self.assertNotIn("github.com/khimaros", text)
+                self.assertIn("upstream mimic releases do not include this fork's hardening", text)
+
+    def test_bind_wording_does_not_claim_tailscale(self):
+        self.assertIn("not proof of tailscale", README.read_text(encoding="utf-8").lower())
+        strings = {s.get("name"): s.text for s in ET.parse(STRINGS).getroot().iter("string")}
+        self.assertIn("not proof of tailscale", strings["bind_warning"])
+
+
+class ListenerWiringTest(unittest.TestCase):
+    """source checks only: that the pieces are connected. the behavior (vpn gone,
+    address reassigned, open connections, malformed input) is covered by the e2e
+    tests, which need a device."""
+
+    def test_network_monitoring_is_permitted_and_registered(self):
+        name = "{http://schemas.android.com/apk/res/android}name"
+        granted = {p.get(name) for p in ET.parse(MANIFEST).getroot().iter("uses-permission")}
+        self.assertIn("android.permission.ACCESS_NETWORK_STATE", granted)
+        host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
+        self.assertIn(".registerNetworkCallback(", host)
+        self.assertIn(".unregisterNetworkCallback(", host)
+        self.assertIn("removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)", host)
+
+    def test_retiring_a_listener_takes_its_connections(self):
+        host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
+        retire = host.split("fun retire()", 1)[1].split("\n        }\n", 1)[0]
+        for step in ("Access.exclusive {", "generation.retire()", "server.close()", "client.close()",
+                     "workers.shutdownNow()"):
+            self.assertIn(step, retire)
+        close = host.split("private fun closeListener()", 1)[1].split("\n    }\n", 1)[0]
+        self.assertIn("listener?.retire()", close)
+
+    def test_requests_act_only_through_a_permit(self):
+        # every surface hands its permit on to the command core.
+        for name, permit in (("HostService.kt", "permit"), ("Mcp.kt", "permit"), ("CommandReceiver.kt", "client")):
+            text = (KOTLIN / name).read_text(encoding="utf-8")
+            self.assertRegex(text, rf"Commands\.runGuarded\(.*_MS, {permit}\)", name)
+        self.assertIn("val client = permit.forClient(ctx, record)", text)
+        # a command runs after a check (if exempt from approval), after the commit that
+        # decides, or after the commit that remembers the answer.
+        guarded = (KOTLIN / "Commands.kt").read_text(encoding="utf-8").split("fun runGuarded(", 1)[1]
+        self.assertEqual(guarded.count("run(ctx, action, get)"), 3)
+        self.assertRegex(guarded, r"permit\.check\(\)\n\s+return run\(ctx, action, get\)")
+        decide = guarded.split("val decision = permit.commit {", 1)[1].split("\n        }\n", 1)[0]
+        for step in ("TokenStore.current(ctx, record) ?: throw Access.Revoked()",
+                     "AppState.requireApproval(ctx)", "client.mode"):
+            self.assertIn(step, decide)
+        self.assertNotIn("record.mode", guarded)  # as old as the token check
+        ask =guarded.split("private fun ask(", 1)[1].split("\n    }\n", 1)[0]
+        order = [ask.index(s) for s in ("permit.await {", "permit.commit {", "Permissions.remember(", "admitted()")]
+        self.assertEqual(order, sorted(order))
+        # a code is redeemed only inside a commit, and a surface changes only in set().
+        tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
+        self.assertIn("permit.commit { redeemNow(ctx, code, nowMs, label) }", tokens)
+        self.assertEqual(tokens.count("redeemNow("), 2)
+        state = (KOTLIN / "AppState.kt").read_text(encoding="utf-8")
+        self.assertIn("= Access.switch(surface) {", state)
+        self.assertNotRegex(state, r"putBoolean\(KEY_(INTENTS|HTTP|MCP)\b")
+
+    def test_token_list_changes_only_under_the_lock(self):
+        tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
+        for change in ("fun startPairing(", "fun mintLegacy(", "fun setMode("):
+            self.assertRegex(tokens.split(change, 1)[1], r"\A[^{]*=\s+Access\.exclusive \{", change)
+        for change in ("fun revoke(", "fun clear("):  # these also stop requests in progress
+            self.assertRegex(tokens.split(change, 1)[1], r"\A[^{]*=\s+Access\.revoking \{", change)
+        # nothing else writes: revoke, setMode, mint, and the definition; redeemNow and mintLegacy mint.
+        self.assertEqual(len(re.findall(r"\bsave\(ctx", tokens)), 4)
+        self.assertEqual(len(re.findall(r"\bmint\(ctx", tokens)), 3)
+        self.assertEqual(tokens.count(".edit()"), 2)
+        # grants go in the same step as the token, not in one of the ui's own.
+        ui = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
+        self.assertNotIn("Permissions.clear", ui)
+        self.assertIn("Permissions.clearForToken(ctx, id)", tokens)
+        self.assertIn("Permissions.clearAll(ctx)", tokens)
+
+    def test_responses_are_admitted_by_the_clients_permit(self):
+        host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
+        for surface in ("MCP", "HTTP"):
+            self.assertIn(f"arrival.permit(this, Surface.{surface})?.forClient(this, record)", host)
+        for answer in ("respond(client, status, body, permit)",
+                       "respondBytes(client, \"200 OK\", data, imageMime(get(Extras.FORMAT)), permit)",
+                       "respond(client, \"200 OK\", result.toJson().toString(), permit)",
+                       "respond(client, \"200 OK\", answer, permit.forClient(this, rec))"):
+            self.assertIn(answer, host)
+        # one place writes, after serializing, and only once admitted.
+        self.assertEqual(host.count("getOutputStream()"), 1)
+        write = host.split("internal fun respondBytes(", 1)[1]
+        order = [write.index(s) for s in ("toByteArray(", "val send = {", "getOutputStream()", "permit.deliver(")]
+        self.assertEqual(order, sorted(order))
+        intents = (KOTLIN / "CommandReceiver.kt").read_text(encoding="utf-8")
+        self.assertIn("reply.permit.deliver(cancel = {}) { send(pending, reply) }", intents)
+        self.assertIn("permit.forClient(ctx, rec))", intents)
+        self.assertIn("envelope(result), client)", intents)
+        # sending, and cancelling, happen outside the lock.
+        access = (KOTLIN / "Access.kt").read_text(encoding="utf-8")
+        deliver = access.split("fun deliver(", 1)[1]
+        self.assertIn("commit { delivering.add(delivery) }\n            try {\n                send()\n", deliver)
+        self.assertIn("\n        for (delivery in cancelled) delivery.cancel()\n", access)
+
+    def test_test_hooks_are_debug_only_and_need_a_shell_permission(self):
+        for path in (ROOT / "app/src/main").rglob("*"):
+            if path.suffix in (".kt", ".xml"):
+                self.assertNotIn("TestHooks", path.read_text(encoding="utf-8"), path)
+        self.assertTrue((DEBUG / "kotlin/com/khimaros/mimic/TestHooks.kt").is_file())
+        android = "{http://schemas.android.com/apk/res/android}"
+        receivers = list(ET.parse(DEBUG / "AndroidManifest.xml").getroot().iter("receiver"))
+        self.assertEqual([r.get(android + "name") for r in receivers], [".TestHooks"])
+        self.assertEqual(receivers[0].get(android + "permission"), "android.permission.DUMP")
+
+    def test_request_bodies_are_parsed_in_one_guarded_place(self):
+        host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
+        mcp = (KOTLIN / "Mcp.kt").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"JSONObject\((?:req\.)?body\)", host + mcp), ["JSONObject(body)"])
+        helper = host.split("fun parseJsonObject(", 1)[1]
+        self.assertIn("JSONObject(body)", helper)
+        self.assertIn("catch (_: StackOverflowError)", helper)
+        self.assertIn("if (length !in 0..Host.MAX_BODY_BYTES) return null", host)
+
+    def test_status_and_address_report_the_effective_bind(self):
+        commands = (KOTLIN / "Commands.kt").read_text(encoding="utf-8")
+        self.assertIn('.put("bind", HostService.boundAddress', commands)
+        self.assertIn('.put("bind_saved", AppState.bindAddress(ctx))', commands)
+        ui = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
+        self.assertIn("fun addressValue(): String? = HostService.boundAddress", ui)
+        self.assertNotIn("http://$currentBind", ui)
 
 
 class BumpScriptTest(unittest.TestCase):

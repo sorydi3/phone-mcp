@@ -41,20 +41,22 @@ object Permissions {
     }
 
     // persist a remembered answer, replacing any rule for the same (class, target).
+    // call only in a commit of the client's permit, so that no revoked client gets one.
     fun remember(ctx: Context, tokenId: String, cls: String, target: String, allow: Boolean) {
         val rules = load(ctx, tokenId).filterNot { it.cls == cls && it.target == target }.toMutableList()
         rules.add(Rule(shortId(), cls, target, allow))
         save(ctx, tokenId, rules)
     }
 
-    fun revoke(ctx: Context, tokenId: String, ruleId: String): Boolean {
+    fun revoke(ctx: Context, tokenId: String, ruleId: String): Boolean = Access.exclusive {
         val rules = load(ctx, tokenId).toMutableList()
-        if (!rules.removeAll { it.id == ruleId }) return false
-        save(ctx, tokenId, rules)
-        return true
+        val found = rules.removeAll { it.id == ruleId }
+        if (found) save(ctx, tokenId, rules)
+        found
     }
 
-    // drop all rules for a token (called when the token itself is revoked).
+    // drop all rules for a token. TokenStore calls this, and clearAll, in the same
+    // step that revokes the token.
     fun clearForToken(ctx: Context, tokenId: String) =
         prefs(ctx).edit().remove(KEY_PREFIX + tokenId).apply()
 

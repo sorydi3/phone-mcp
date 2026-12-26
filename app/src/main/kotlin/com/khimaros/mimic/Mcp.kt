@@ -12,19 +12,16 @@ import org.json.JSONObject
 object Mcp {
 
     // returns (http status line, response body). the verified token's record
-    // authorizes tool calls.
-    fun handle(ctx: Context, body: String, record: TokenStore.Record): Pair<String, String> {
-        val req = try {
-            JSONObject(body)
-        } catch (_: Exception) {
-            return "200 OK" to rpcError(JSONObject.NULL, -32700, "parse error")
-        }
+    // authorizes tool calls; permit is as in Commands.runGuarded.
+    fun handle(ctx: Context, body: String, record: TokenStore.Record, permit: Access.Permit): Pair<String, String> {
+        val req = parseJsonObject(body)
+            ?: return "200 OK" to rpcError(JSONObject.NULL, -32700, "parse error")
         val id = if (req.has("id") && !req.isNull("id")) req.get("id") else null
         return when (val method = req.optString("method")) {
             "initialize" -> "200 OK" to rpcResult(id, initializeResult(req.optJSONObject("params")))
             "ping" -> "200 OK" to rpcResult(id, JSONObject())
             "tools/list" -> "200 OK" to rpcResult(id, JSONObject().put("tools", TOOLS))
-            "tools/call" -> "200 OK" to rpcResult(id, callTool(ctx, req.optJSONObject("params"), record))
+            "tools/call" -> "200 OK" to rpcResult(id, callTool(ctx, req.optJSONObject("params"), record, permit))
             "" -> "400 Bad Request" to rpcError(id ?: JSONObject.NULL, -32600, "invalid request")
             else ->
                 // notifications (no id) need no response; other unknowns are errors.
@@ -41,13 +38,13 @@ object Mcp {
             .put("serverInfo", JSONObject().put("name", Host.SERVER_NAME).put("version", Host.VERSION))
     }
 
-    private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record): JSONObject {
+    private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record, permit: Access.Permit): JSONObject {
         val name = params?.optString("name") ?: ""
         val action = TOOL_ACTION[name]
             ?: return toolResult("unknown tool: $name", isError = true)
         val args = params?.optJSONObject("arguments") ?: JSONObject()
         val get = { k: String -> if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
-        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_HTTP_MS)
+        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_HTTP_MS, permit)
         val data = result.data
         if (result.ok && data is ByteArray) {
             return imageResult(data, get(Extras.FORMAT))

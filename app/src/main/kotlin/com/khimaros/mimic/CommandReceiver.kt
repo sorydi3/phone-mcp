@@ -18,19 +18,45 @@ class CommandReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
         val ctx = context.applicationContext
+        val arrival = Access.Arrival()  // before queueing: time spent waiting counts
         EXECUTOR.execute {
-            val (code, payload) = try {
-                handle(ctx, intent)
+            val reply = try {
+                handle(ctx, intent, arrival)
             } catch (t: Throwable) {
-                GENERIC_ERROR to envelope(Commands.Result(false, null, t.message ?: t.toString()))
+                failure(GENERIC_ERROR, t.message ?: t.toString())
             }
-            pending.setResultCode(code)
-            pending.setResultData(payload)
-            pending.finish()
+            try {
+                // the permit admits the reply before it is sent. finish() then hands it
+                // to android in one call: there is nothing to cancel in between, and it
+                // cannot be recalled.
+                if (reply.permit == null) send(pending, reply)
+                else reply.permit.deliver(cancel = {}) { send(pending, reply) }
+            } catch (e: Access.Revoked) {
+                // only admission throws this, so the reply itself was not sent.
+                send(pending, failure(GENERIC_ERROR, e.message ?: "revoked"))
+            }
         }
     }
 
-    private fun handle(ctx: Context, intent: Intent): Pair<Int, String> {
+    // a serialized result, and the permit it is sent on (null for a refusal).
+    private class Reply(val code: Int, val payload: String, val permit: Access.Permit?)
+
+    private fun failure(code: Int, message: String) =
+        Reply(code, envelope(Commands.Result(false, null, message)), null)
+
+    private fun send(pending: PendingResult, reply: Reply) {
+        pending.setResultCode(reply.code)
+        pending.setResultData(reply.payload)
+        pending.finish()
+    }
+
+    // throws Access.Revoked if the surface was switched off since the request arrived,
+    // even if it is on again, or if the client was revoked; the broadcast then finishes
+    // with that error.
+    private fun handle(ctx: Context, intent: Intent, arrival: Access.Arrival): Reply {
+        // a broadcast can already be on its way when the receiver is disabled.
+        val permit = arrival.permit(ctx, Surface.INTENTS)
+            ?: return failure(GENERIC_ERROR, "intents surface disabled")
         val get = { k: String ->
             val v = intent.getStringExtra(k)
             // keep a wait under the broadcast window so the receiver does not anr;
@@ -44,17 +70,19 @@ class CommandReceiver : BroadcastReceiver() {
         // pairing is intent-specific and unauthenticated (it is how a client
         // obtains the token). everything else, status included, needs a valid token.
         if (action == Cmd.PAIR) {
-            val rec = TokenStore.redeem(ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), get(Extras.LABEL))
-                ?: return AUTH_FAILED to envelope(Commands.Result(false, null, "invalid or expired pairing code"))
+            val rec = TokenStore.redeem(permit, ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), get(Extras.LABEL))
+                ?: return failure(AUTH_FAILED, "invalid or expired pairing code")
             val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label)
-            return OK to envelope(Commands.Result(true, data, null))
+            // on the new client's own permit, as in HostService.pair.
+            return Reply(OK, envelope(Commands.Result(true, data, null)), permit.forClient(ctx, rec))
         }
 
         val record = TokenStore.find(ctx, get(Extras.TOKEN))
-            ?: return AUTH_FAILED to envelope(Commands.Result(false, null, "unauthorized: bad or missing token"))
+            ?: return failure(AUTH_FAILED, "unauthorized: bad or missing token")
 
-        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_INTENTS_MS)
-        return (if (result.ok) OK else GENERIC_ERROR) to envelope(result)
+        val client = permit.forClient(ctx, record)
+        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_INTENTS_MS, client)
+        return Reply(if (result.ok) OK else GENERIC_ERROR, envelope(result), client)
     }
 
     private fun envelope(r: Commands.Result): String =

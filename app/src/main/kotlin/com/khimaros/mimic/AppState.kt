@@ -23,20 +23,39 @@ object AppState {
     private const val KEY_APPROVAL = "require_approval"
     private const val KEY_KILL = "kill_restore"   // surfaces to restore after a kill
 
-    fun intents(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_INTENTS, false)
-    fun http(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_HTTP, false)
-    fun mcp(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_MCP, false)
+    fun intents(ctx: Context): Boolean = enabled(ctx, Surface.INTENTS)
+    fun http(ctx: Context): Boolean = enabled(ctx, Surface.HTTP)
+    fun mcp(ctx: Context): Boolean = enabled(ctx, Surface.MCP)
+
+    fun enabled(ctx: Context, surface: Surface): Boolean = prefs(ctx).getBoolean(key(surface), false)
+
+    private fun key(surface: Surface): String = when (surface) {
+        Surface.INTENTS -> KEY_INTENTS
+        Surface.HTTP -> KEY_HTTP
+        Surface.MCP -> KEY_MCP
+    }
+
+    // every surface change goes through here, so that it also revokes the requests
+    // that came in on the surface before it (see Access).
+    private fun set(ctx: Context, surface: Surface, value: Boolean) = Access.switch(surface) {
+        val changed = enabled(ctx, surface) != value
+        if (changed) prefs(ctx).edit().putBoolean(key(surface), value).apply()
+        changed
+    }
+
     fun startOnBoot(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_BOOT, false)
 
-    // the interface the http/mcp server binds; loopback by default. a saved address
-    // off the allowlist (e.g. from an older version) reads back as loopback.
-    fun bindAddress(ctx: Context): String = Net.allowedOrLoopback(prefs(ctx).getString(KEY_BIND, null))
+    // the saved choice of address for the http/mcp server; loopback by default. a
+    // saved address out of range (e.g. from an older version) reads back as loopback.
+    // the server may be elsewhere: HostService checks the interface before and after
+    // it binds (see Net.isBindAllowed), and reports where it is in boundAddress.
+    fun bindAddress(ctx: Context): String = Net.candidateOrLoopback(prefs(ctx).getString(KEY_BIND, null))
 
     // change the bind interface and re-apply: the running server rebinds because
-    // onStartCommand notices the address differs. an address off the allowlist is
+    // onStartCommand notices the address differs. an address out of range is
     // saved as loopback.
     fun setBindAddress(ctx: Context, value: String) {
-        prefs(ctx).edit().putString(KEY_BIND, Net.allowedOrLoopback(value)).apply()
+        prefs(ctx).edit().putString(KEY_BIND, Net.candidateOrLoopback(value)).apply()
         applyHost(ctx)
     }
 
@@ -59,7 +78,7 @@ object AppState {
     // the intents surface is gated at the component level: disabling the receiver
     // removes the intent endpoint entirely rather than relying on a runtime flag.
     fun setIntents(ctx: Context, value: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_INTENTS, value).apply()
+        set(ctx, Surface.INTENTS, value)
         val state = if (value) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
         else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         ctx.applicationContext.packageManager.setComponentEnabledSetting(
@@ -70,12 +89,12 @@ object AppState {
     }
 
     fun setHttp(ctx: Context, value: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_HTTP, value).apply()
+        set(ctx, Surface.HTTP, value)
         applyHost(ctx)
     }
 
     fun setMcp(ctx: Context, value: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_MCP, value).apply()
+        set(ctx, Surface.MCP, value)
         applyHost(ctx)
     }
 

@@ -17,9 +17,9 @@ of capabilities to external automation, over one or more local surfaces:
 
 nothing else: no notification reading, and no contact, phone, or storage access.
 the one networking facility is a local http server, bound to loopback (127.0.0.1)
-by default so data stays on-device; the user may opt to bind the device's tailscale
-address to reach it from another machine on the tailnet, still gated by the token.
-it never binds a lan address or all interfaces. the permission surface stays as small as the accessibility framework and
+by default so data stays on-device; the user may opt to bind a vpn tunnel address
+(meant for tailscale) to reach it from another machine, still gated by the token.
+it never binds a lan or cellular address, or all interfaces. the permission surface stays as small as the accessibility framework and
 that local server require.
 
 ## R1 view
@@ -93,11 +93,26 @@ that local server require.
   - **mcp**: an in-app model context protocol server (streamable http, json-rpc)
     on the same port (`/mcp`), exposing the commands as mcp tools.
 - R3.1a the http/mcp server binds loopback (127.0.0.1) by default. the only other
-  address it may bind is an ipv4 address in tailscale's range (100.64.0.0/10), to
-  reach it from another machine; this is enforced in code, not only in the ui, and
-  anything else falls back to loopback. the server rebinds on change and the token
+  address it may bind is an ipv4 address in 100.64.0.0/10 (the range tailscale
+  uses) on a vpn tunnel interface and on no other kind of interface, to reach it
+  from another machine; this is
+  enforced in code, not only in the ui, and anything else, a carrier cgnat address
+  included, falls back to loopback. it keeps being enforced while the server runs:
+  when the vpn goes away or another interface takes the address, the server leaves
+  it for loopback without the app being opened, and answers no new request on it
+  meanwhile. leaving an address, for any reason, closes the connections made on it:
+  no request from one starts a command afterwards, including one that was waiting
+  for approval. status, the ui, and the copied address give the address in use, never a
+  saved one that is not. neither the range nor the interface proves
+  tailscale, and the ui and docs must not claim that it does. the server rebinds on change and the token
   still gates every request. action results returned to mcp clients are unambiguous: a clear
   affirmative on success, the error text with isError on failure.
+- R3.1b no request may crash the app. a malformed or oversized http request, or a
+  `/v1` body that is not a json object, gets a 400.
+- R3.1c a request whose listener was closed or whose surface was switched off changes
+  nothing afterwards: it uses no pairing code or attempt, gets no token, leaves no
+  remembered approval, and starts no command. this holds for each surface on its own,
+  while the others stay on, and switching it back on does not revive the request.
 - R3.2 the intents result must survive `am`/`termux-am` output parsing and need
   no storage permission; the localhost surfaces return plain json.
 - R3.3 every command reports a clear status and error message on failure
@@ -129,10 +144,13 @@ that local server require.
 - R4.4 tokens are stored only in app-private storage (unreadable by other apps
   without root) and compared in constant time against every issued token.
 - R4.5 the user can revoke a specific client, or all of them, from the app; a
-  revoked client is rejected immediately while the rest keep working. minting a
-  token outside pairing (the legacy token) and all revocation are gui-only, so
-  they require physical access to the device -- a remote client cannot mint extra
-  tokens or revoke peers.
+  revoked client is rejected immediately while the rest keep working. that includes
+  its requests in progress: none of them starts a command, leaves a grant, or begins a
+  response after that, even if the user approves its prompt, and nothing done at the
+  same time (another client pairing) brings it back. what was already started or sent
+  cannot be undone. minting a token outside pairing (the legacy token) and all
+  revocation are gui-only, so they require physical access to the device -- a remote
+  client cannot mint extra tokens or revoke peers.
 
 ## R5 clients
 
@@ -165,7 +183,8 @@ that local server require.
   pair; it copies the code and token to the clipboard when shown and the bind
   address on demand, so the common path needs no manual selection.
 - R7.5 the bind interface is chosen in the ui from loopback and each detected
-  tailscale address; a non-loopback choice is flagged as plain http on the tailnet.
+  vpn tunnel address, shown with its interface name; a non-loopback choice is
+  flagged as plain http over a vpn that mimic cannot identify.
 - R7.6 the general tab offers a global kill switch that disables every surface at
   once (the intents receiver and the http/mcp server) and restores them when turned
   back on; it is kept in sync with the per-surface toggles. while the server runs it

@@ -77,16 +77,17 @@ class MimicService : AccessibilityService() {
     // thread) until the user answers or the timeout elapses. one prompt at a time;
     // null means no answer in time. uses an application overlay when the optional
     // "draw over other apps" permission is granted, else an accessibility overlay.
+    // interrupting the caller (its request was revoked) takes the prompt down.
     fun promptPermission(label: String, id: String, cls: String, target: String, timeoutMs: Long): PromptOutcome? {
-        promptLock.lock()
+        promptLock.lockInterruptibly()
         try {
             val latch = CountDownLatch(1)
             val result = AtomicReference<PromptOutcome?>(null)
             mainHandler.post { showPrompt(label, id, cls, target) { result.set(it); latch.countDown() } }
             val answered = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
-            mainHandler.post { removePrompt() }
             return if (answered) result.get() else null
         } finally {
+            mainHandler.post { removePrompt() }
             promptLock.unlock()
         }
     }

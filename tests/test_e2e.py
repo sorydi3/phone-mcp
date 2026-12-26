@@ -9,6 +9,7 @@ import ipaddress
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import adb
 import pytest
@@ -21,7 +22,8 @@ def test_http_status(token):
     assert s == 200 and b["ok"]
     assert b["data"]["service_enabled"] is True
     assert b["data"]["http"] is True
-    assert b["data"]["bind"] == "127.0.0.1"  # loopback by default
+    assert b["data"]["bind"] == "127.0.0.1"  # listening on loopback by default
+    assert b["data"]["bind_saved"] == "127.0.0.1"
     assert b["data"]["require_auth"] is True  # token always required
     assert b["data"]["require_approval"] is True  # fine-grained on by default
 
@@ -42,19 +44,216 @@ def test_http_ignores_token_in_query(token):
     assert s == 401
 
 
-def test_bind_options_are_loopback_or_tailscale(token):
-    # the spinner must not offer a lan address or all interfaces.
+def test_bind_options_are_loopback_or_vpn_tunnel(token):
+    # the spinner must not offer a lan address, all interfaces, or a carrier cgnat
+    # address: 100.64.0.0/10 counts only on a vpn tunnel interface.
     adb.select_tab("surfaces")
     spinner = adb.find_scrolling("this device only")
     assert spinner is not None, "bind spinner not found"
     adb.tap_node(spinner)
     texts = [n.get("text") or "" for n in adb.ui().iter("node")]
     adb.shell("input", "keyevent", "KEYCODE_BACK")  # close the dropdown
-    options = [m.group(1) for t in texts if (m := re.match(r"(\d+\.\d+\.\d+\.\d+) \(", t))]
+    options = dict(m.groups() for t in texts if (m := re.match(r"(\d+\.\d+\.\d+\.\d+) \((.*)\)$", t)))
     assert "127.0.0.1" in options, texts
-    tailnet = ipaddress.ip_network("100.64.0.0/10")
-    for ip in options:
-        assert ip == "127.0.0.1" or ipaddress.ip_address(ip) in tailnet, options
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    for ip, label in options.items():
+        if ip == "127.0.0.1":
+            continue
+        assert ipaddress.ip_address(ip) in cgnat, options
+        assert re.fullmatch(r"(tun|tailscale)\d+, vpn", label), options
+
+
+# ---- the listener follows the interfaces ----
+# these need root to add interfaces, so they skip on a normal phone. status is read
+# over intents, since `adb forward` only reaches a loopback listener.
+
+LOOPBACK = "127.0.0.1"
+VPN_IP = "100.100.77.7"
+VPN_IF = "tun77"
+OTHER_IF = "mimictest0"  # any name that is not a tunnel's
+
+
+@pytest.fixture
+def vpn(token):
+    """a stand-in vpn tunnel, chosen in the ui, with the server listening on it."""
+    if not adb.has_root():
+        pytest.skip("needs root (e.g. a userdebug emulator) to add interfaces")
+    if adb.root(adb.add_link_cmd(VPN_IF, VPN_IP)).returncode != 0:
+        adb.root(adb.del_link_cmd(VPN_IF))
+        pytest.skip("this device cannot add a dummy interface")
+    try:
+        adb.choose_bind(VPN_IP)
+        adb.wait_listening(VPN_IP)
+        _assert_reported(token, VPN_IP)
+        yield
+    finally:
+        adb.root(adb.del_link_cmd(VPN_IF))
+        adb.root(adb.del_link_cmd(OTHER_IF))
+        adb.choose_bind("this device only")
+        adb.wait_listening(LOOPBACK)
+
+
+def _assert_reported(token, ip):
+    """status and the ui give the address in use, not the saved one."""
+    data = adb.broadcast("STATUS", token=token)["data"]
+    assert data["bind"] == ip and data["bind_saved"] == VPN_IP, data
+    adb.select_tab("surfaces")
+    line = adb.find_scrolling("address:")
+    assert line is not None and line.get("text") == f"address: http://{ip}:{adb.PORT}"
+    for label in ("local http", "mcp server"):
+        node = adb.find_scrolling(label)
+        assert node is not None and f"http://{ip}:{adb.PORT}/" in node.get("text"), label
+
+
+def test_listener_leaves_when_vpn_disappears(vpn, token):
+    assert adb.root(adb.del_link_cmd(VPN_IF)).returncode == 0
+    adb.wait_listening(LOOPBACK)
+    _assert_reported(token, LOOPBACK)
+    # the choice is kept, so the server returns with the vpn.
+    assert adb.root(adb.add_link_cmd(VPN_IF, VPN_IP)).returncode == 0
+    adb.wait_listening(VPN_IP)
+    _assert_reported(token, VPN_IP)
+
+
+def test_listener_leaves_when_address_is_reassigned(vpn, token):
+    assert '"ok":true' in adb.root(adb.healthz_cmd(VPN_IP)).stdout  # it does answer
+    # the vpn goes and another interface takes its address in one step, then a
+    # request follows at once: no recheck has to have run for it to go unanswered.
+    moved = adb.root(" && ".join([
+        adb.del_link_cmd(VPN_IF),
+        adb.add_link_cmd(OTHER_IF, VPN_IP),
+        "echo moved",
+        adb.healthz_cmd(VPN_IP),
+    ]))
+    assert moved.stdout.strip() == "moved", moved
+    adb.wait_listening(LOOPBACK)
+    _assert_reported(token, LOOPBACK)
+
+
+def test_address_also_on_another_interface_is_refused(vpn, token):
+    assert adb.root(adb.add_link_cmd(OTHER_IF, VPN_IP)).returncode == 0
+    adb.wait_listening(LOOPBACK)  # the tunnel is still up, but not the only one
+    _assert_reported(token, LOOPBACK)
+    # still listed as the saved choice, but no longer as a vpn address.
+    options = adb.open_bind_options()
+    adb.shell("input", "keyevent", "KEYCODE_BACK")  # close the dropdown
+    assert adb.node_with(options, f"({VPN_IF}, vpn)") is None
+
+
+def test_open_connection_dies_with_its_listener(vpn, token):
+    # half a request is in when the user switches to loopback. the vpn stays up, so
+    # its address is still an allowed one: only the revocation can stop the rest.
+    head = b"GET /healthz HTTP/1.1\r\n"
+    control = adb.open_conn(VPN_IP, head)
+    assert b'"ok":true' in adb.finish_conn(control, b"\r\n")  # normally answered
+    held = adb.open_conn(VPN_IP, head)
+    try:
+        adb.choose_bind("this device only")
+        adb.wait_listening(LOOPBACK)
+        assert VPN_IP not in adb.connected()
+        assert adb.finish_conn(held, b"\r\n") == b""
+    finally:
+        held.kill()
+
+
+def test_request_awaiting_approval_dies_with_its_listener(vpn, approval_on, token):
+    # paired over intents, since `adb forward` cannot reach the vpn listener.
+    paired = adb.broadcast("PAIR", code=adb.start_pairing(), label="heldclient")
+    ask_token, ask_id = paired["data"]["token"], paired["data"]["id"]
+    held = adb.open_conn(VPN_IP, (
+        f"POST /v1/packages HTTP/1.1\r\nx-mimic-token: {ask_token}\r\n\r\n").encode())
+    try:
+        time.sleep(2)
+        assert VPN_IP in adb.connected(), "the request did not wait for approval"
+        # the address stops being allowed but stays routable, so the close is seen.
+        assert adb.root(adb.add_link_cmd(OTHER_IF, VPN_IP)).returncode == 0
+        adb.wait_listening(LOOPBACK)
+        # closed now, with no answer, and not when the 120s prompt times out.
+        assert VPN_IP not in adb.connected()
+        assert adb.finish_conn(held) == b""
+        assert adb.rules(ask_id) == []
+        adb.wait_prompt(shown=False)
+    finally:
+        held.kill()
+
+
+def test_pairing_dies_with_its_listener(vpn, token):
+    before = adb.broadcast("STATUS", token=token)["data"]["tokens"]
+    code = adb.start_pairing()
+    held = adb.open_conn(VPN_IP, f"POST /pair?code={code} HTTP/1.1\r\n".encode())
+    try:
+        adb.choose_bind("this device only")
+        adb.wait_listening(LOOPBACK)
+        assert adb.finish_conn(held, b"\r\n") == b""
+    finally:
+        held.kill()
+    after = adb.broadcast("STATUS", token=token)["data"]
+    assert after["tokens"] == before and after["pairing"] is True, after
+    assert adb.http_pair(code)[0] == 200  # the code was not used up
+
+
+# ---- malformed input is refused and does not crash the app ----
+
+@pytest.fixture
+def same_process(token):
+    """the app must be the same process, still answering, after the test."""
+    before = adb.app_pid()
+    assert before
+    yield
+    time.sleep(0.5)
+    assert adb.http("GET", "/healthz", "")[0] == 200
+    assert adb.app_pid() == before, "the app crashed and was restarted"
+
+
+# the last one overflows the stack of a recursive parser.
+NOT_JSON_OBJECTS = [b"{", b"nope", b"[]", b'{"x": }', b'{"x":' + b"[" * 200_000]
+
+
+@pytest.mark.parametrize("body", NOT_JSON_OBJECTS, ids=["cut", "word", "array", "no-value", "deep"])
+def test_malformed_json(same_process, token, body):
+    s, b = adb.http_body("/v1/status", token, body)
+    assert s == 400 and b["ok"] is False and "json" in b["error"], b
+    assert adb.http_body("/v1/status", "WRONGTOKEN", body)[0] == 401  # auth comes first
+    assert adb.http_body("/pair", "", body)[0] == 401  # no code in it
+    s, b = adb.http_body("/mcp", token, body)
+    assert s == 200 and b["error"]["code"] == -32700, b  # the json-rpc parse error
+
+
+@pytest.mark.parametrize("number", [b"NaN", b"Infinity", b"-Infinity", b"1e999"])
+def test_non_finite_number_is_malformed(same_process, token, number):
+    # nested in an array too: org.json only checks some of the places by itself.
+    for body in (b'{"x":%s}' % number, b'{"x":[{"y":[%s]}]}' % number):
+        s, b = adb.http_body("/v1/status", token, body)
+        assert s == 400 and b["ok"] is False and "json" in b["error"], b
+    for rid in (number, b"[%s]" % number):
+        s, b = adb.http_body("/mcp", token, b'{"jsonrpc":"2.0","id":%s,"method":"ping"}' % rid)
+        assert s == 200 and b["error"]["code"] == -32700, b
+
+
+def test_unexpected_error_is_a_500(same_process, token):
+    # no request is known to cause one, so a pref of the wrong type does: reading it
+    # throws, outside anything that handles bad arguments.
+    call = {"name": "mimic_packages", "arguments": {}}
+    try:
+        adb.hook("break_approval", value="true")
+        for s, b in (adb.http("POST", "/v1/packages", token, {}), adb.mcp(token, "tools/call", call)):
+            assert s == 500 and b == {"ok": False, "error": "internal error"}, b
+    finally:
+        adb.hook("break_approval", value="false")
+    s, b = adb.http("POST", "/v1/packages", token, {})
+    assert s == 200 and b["ok"], b
+
+
+@pytest.mark.parametrize("length", ["2000000000", "99999999999", "-1", "x"])
+def test_bad_content_length(same_process, length):
+    # /pair takes no token, so this is open to anyone who can connect.
+    resp = adb.http_bytes(f"POST /pair HTTP/1.1\r\nContent-Length: {length}\r\n\r\n".encode())
+    assert resp.startswith(b"HTTP/1.1 400 "), resp
+
+
+def test_overlong_gesture_is_an_error(same_process, token):
+    s, b = adb.http("POST", "/v1/tap", token, {"x": 10, "y": 10, "duration": 10_000_000})
+    assert s == 200 and b["ok"] is False, b
 
 
 def test_http_rejects_bad_token(token):
@@ -619,9 +818,10 @@ def test_intents_dump(token):
 
 
 # ---- authorization (per-token approval, on by default) ----
-# the suite stays non-interactive: the session token is set to allow-all so no
-# on-device prompt needs an answer. the interactive prompt (block/allow/deny/remember/grant-revoke)
-# is verified by hand -- the service overlay is not visible to uiautomator.
+# the session token is set to allow-all, so most tests raise no prompt. the ones that
+# do answer it through uiautomator, which sees it only as an application overlay
+# (install() grants that); the accessibility overlay it falls back to, and denying
+# and revoking grants, are verified by hand.
 
 def test_approval_allow_all_mode_bypasses(approval_on, token):
     # the session token is set to allow-all at setup, so even with approval on a
@@ -645,6 +845,213 @@ def test_auth_cannot_be_disabled(token):
     assert adb.find_scrolling("require authentication") is None  # no such switch
     s, b = adb.http("POST", "/v1/packages", "")  # no token
     assert s == 401 and b["ok"] is False
+
+
+# ---- a revoked request changes nothing ----
+# a request can be revoked at any moment (its listener retired, its surface switched
+# off, its client revoked), and what matters is the state afterwards, not that the
+# connection closed. the debug build's TestHooks put the revocation exactly between a
+# check and the action after it. do not send an intent while the lock is held: its
+# receiver needs the lock on the main thread, which is also what releases it.
+
+CODE_ATTEMPTS = 5  # Defaults.CODE_ATTEMPTS
+
+
+def _status(token):
+    s, b = adb.http("POST", "/v1/status", token)
+    assert s == 200, b
+    return b["data"]
+
+
+def _ask_client(label):
+    """pair a client that needs approval for everything; returns (token, id)."""
+    s, b = adb.http_pair(adb.start_pairing(), label)
+    assert s == 200, b
+    return b["data"]["token"], b["data"]["id"]
+
+
+def _assert_code_untouched(token, code, tokens_before):
+    now = _status(token)
+    assert now["tokens"] == tokens_before and now["pairing"] is True, now
+    # the good code comes on the last attempt, so it fails if any was used before.
+    for _ in range(CODE_ATTEMPTS - 1):
+        assert adb.http_pair(_wrong_code(code))[0] == 401
+    assert adb.http_pair(code)[0] == 200
+    assert _status(token)["tokens"] == tokens_before + 1
+
+
+@pytest.mark.parametrize("revoke", ["listener", "surface"])
+def test_pairing_revoked_after_its_first_check(token, revoke):
+    before = _status(token)["tokens"]
+    code = adb.start_pairing()
+    for attempt in (_wrong_code(code), code):
+        assert adb.hook("late_pair", revoke=revoke, code=attempt) == {"revoked": True, "minted": False}
+    _assert_code_untouched(token, code, before)
+
+
+def test_pairing_not_revoked_mints(token):
+    # the control for the test above: the same path does mint when nothing revokes it.
+    before = _status(token)["tokens"]
+    code = adb.start_pairing()
+    assert adb.hook("late_pair", revoke="none", code=code) == {"revoked": False, "minted": True}
+    assert _status(token)["tokens"] == before + 1
+
+
+def test_pairing_request_does_not_survive_surface_restart(token):
+    # over the wire: accepted before every surface it could serve went off and on.
+    before = _status(token)["tokens"]
+    code = adb.start_pairing()
+    request = adb.post_bytes("/pair", "", {"code": code})
+    try:
+        adb.set_surface("mcp", False)
+        time.sleep(1)
+        conn = adb.connect(request[:10])
+        time.sleep(1)  # let the server accept it
+        adb.hook("hold")
+        conn.sendall(request[10:])
+        time.sleep(1)  # let the request reach the lock
+        adb.hook("release", surface="http")
+        assert adb.drain(conn) == b""
+    finally:
+        adb.set_surface("mcp", True)
+    adb.wait_http()
+    _assert_code_untouched(token, code, before)
+
+
+@pytest.mark.parametrize("revoke", ["surface", "client", "none"])
+def test_remembered_answer_needs_a_live_request(approval_on, token, revoke):
+    # the user allows and remembers, but before the answer is acted on, http goes off
+    # and on, or the client is revoked. "none" is the control: the same without
+    # either, so it shows the answer counts.
+    ask_token, ask_id = _ask_client("raceclient")
+    adb.launch()  # our own ui in front, not settings
+    conn = adb.connect(adb.post_bytes("/v1/launch", ask_token, {"package": "com.android.settings"}))
+    allow = adb.wait_prompt()
+    adb.hook("hold")
+    adb.tap_node(allow)  # "remember for this app" is preselected
+    time.sleep(1)  # let the answer reach the lock
+    adb.hook("release", **{"surface": {"surface": "http"}, "client": {"client": ask_id}, "none": {}}[revoke])
+    answer = adb.drain(conn)
+    time.sleep(1.5)
+    top = adb.top_activity()
+    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    if revoke == "none":
+        assert b'"launched":true' in answer, answer
+        assert adb.rules(ask_id) == ["true launch com.android.settings"]
+        assert "com.android.settings" in top
+    else:
+        assert answer == b""
+        assert adb.rules(ask_id) == []
+        assert "com.android.settings" not in top
+    # only revoking the client ends its token.
+    assert adb.http("POST", "/v1/status", ask_token)[0] == (401 if revoke == "client" else 200)
+
+
+def test_revoking_a_client_revokes_its_pending_approval(approval_on, token):
+    ask_token, ask_id = _ask_client("goneclient")
+    conn = adb.connect(adb.post_bytes("/v1/packages", ask_token, {}))
+    adb.wait_prompt()
+    assert adb.hook("revoke", id=ask_id) == {"found": True}
+    adb.wait_prompt(shown=False, timeout=5)  # well before it would time out
+    assert adb.drain(conn) == b""
+    assert adb.rules(ask_id) == []
+    assert adb.http("POST", "/v1/status", ask_token)[0] == 401
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]  # others keep working
+
+
+@pytest.mark.parametrize("revoked", [True, False], ids=["revoked", "control"])
+def test_command_needs_a_live_client(approval_on, token, revoked):
+    # no prompt here: the client may do anything, and is revoked after its token was
+    # matched and before its command is admitted.
+    client_token, client_id = _ask_client("lateclient")
+    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    adb.launch()  # our own ui in front, not settings
+    ran = adb.hook("late_run", id=client_id, revoke="true" if revoked else "false",
+                   package="com.android.settings")
+    time.sleep(1.5)
+    top = adb.top_activity()
+    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    assert ran == {"revoked": revoked, "ran": not revoked}
+    assert ("com.android.settings" in top) is not revoked, top
+    assert adb.http("POST", "/v1/status", client_token)[0] == (401 if revoked else 200)
+
+
+def test_revoked_client_stays_revoked_while_another_pairs(token):
+    # both edit the one token list. "lost" is the control: the new client is there.
+    before = _status(token)["tokens"]
+    result = adb.hook("race_pair")
+    assert result["races"] > 0 and result["back"] == 0 and result["lost"] == 0, result
+    assert _status(token)["tokens"] == before
+
+
+def test_token_changes_wait_for_the_lock(token):
+    # why the race above cannot happen, without relying on luck. each is true only if
+    # the change waited for the lock and then took effect.
+    before = _status(token)["tokens"]
+    assert adb.hook("locked_changes") == {"mint": True, "mode": True, "revoke": True}
+    assert _status(token)["tokens"] == before
+
+
+@pytest.mark.parametrize("at, outcome", [("before", "refused"), ("after", "cancelled")])
+@pytest.mark.parametrize("revoke", ["client", "listener", "surface"])
+def test_pairing_answer_is_not_sent_once_revoked(token, revoke, at, outcome):
+    # around the response-admission point: revoked before it, sending never starts;
+    # after it, but before the first byte, sending is cut off.
+    before = _status(token)["tokens"]
+    result = adb.hook("late_answer", revoke=revoke, at=at, code=adb.start_pairing())
+    assert result == {"outcome": outcome, "delivered": False}
+    # the client was made, so only revoking the client itself takes it off the list.
+    assert _status(token)["tokens"] == before + (0 if revoke == "client" else 1)
+
+
+def test_pairing_answer_is_sent_if_not_revoked(token):
+    # the control for the test above.
+    before = _status(token)["tokens"]
+    result = adb.hook("late_answer", revoke="none", at="after", code=adb.start_pairing())
+    assert result == {"outcome": "sent", "delivered": True}
+    assert _status(token)["tokens"] == before + 1
+
+
+@pytest.mark.parametrize("surface", ["http", "mcp"])
+def test_surface_off_revokes_its_pending_approval(approval_on, token, surface):
+    # the other surface keeps the listener up, so the listener does not revoke it.
+    ask_token, ask_id = _ask_client("pendingclient")
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "mimic_packages", "arguments": {}}}
+    path, body = ("/v1/packages", {}) if surface == "http" else ("/mcp", call)
+    conn = adb.connect(adb.post_bytes(path, ask_token, body))
+    try:
+        adb.wait_prompt()
+        adb.set_surface(surface, False)
+        adb.wait_prompt(shown=False)
+        assert adb.drain(conn) == b""
+        assert adb.http_body(path, token, b"{}")[0] == 403
+        if surface == "http":
+            assert "result" in adb.mcp(token, "ping")[1]
+        else:
+            assert adb.http("POST", "/v1/status", token)[0] == 200
+    finally:
+        adb.set_surface(surface, True)
+    time.sleep(1)
+    assert adb.prompt_allow() is None  # on again, but the request is not back
+    assert adb.rules(ask_id) == []
+
+
+def test_intents_off_and_on_revokes_its_pending_approval(approval_on, token):
+    ask_token, ask_id = _ask_client("intentclient")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(adb.broadcast, "PACKAGES", token=ask_token)
+        try:
+            adb.wait_prompt(timeout=7)  # the prompt gives up by itself after 8s
+            adb.set_surface("intents", False)
+        finally:
+            adb.set_surface("intents", True)
+        resp = pending.result(timeout=20)
+    # not the timeout's "permission_required". android may drop the result of a
+    # receiver that was disabled meanwhile.
+    assert resp is None or (resp["ok"] is False and "revoked" in resp["error"]), resp
+    assert adb.prompt_allow() is None
+    assert adb.rules(ask_id) == []
 
 
 # ---- general-tab global kill switch ----

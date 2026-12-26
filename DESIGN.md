@@ -64,20 +64,96 @@ three off.
 - **http** and **mcp**: toggling starts/stops the foreground `HostService`, which
   runs while either is on; each route also checks its own toggle, so the two can
   be enabled independently while sharing the socket. the bind interface is a pref
-  (`bindAddress`, loopback by default); `onStartCommand` rebinds when it changes,
-  falling back to loopback if a saved address is gone. `Net.isBindAllowed` is the
-  allowlist: loopback, or an ipv4 address in tailscale's cgnat range
-  `100.64.0.0/10`. it is enforced when the pref is written, when it is read, and
-  again in `HostService` before the socket opens; anything else (lan, all
-  interfaces) becomes loopback. a tailscale bind is plain http, encrypted only by
-  the tailnet tunnel. the range alone does not prove an interface is tailscale's
-  (mobile carriers use it too), so the ui shows the interface name.
+  (`AppState.bindAddress`, loopback by default). `Net.isBindCandidate`
+  limits what the pref can hold, on write and on read: loopback, or an ipv4
+  address in `100.64.0.0/10`, the range tailscale uses. `Net.isBindAllowed` is the
+  allowlist for the socket: loopback, or such an address that is on a vpn tunnel
+  interface (`tunN` or `tailscaleN`), and on no other kind of interface, at that
+  moment. anything else (lan, cellular, all interfaces) becomes loopback. the
+  two are separate so a saved address survives the vpn being down.
+
+  that answer goes stale, so `HostService.reconcile` keeps the listener in line with
+  it: on the saved address while allowed, on loopback while not, and back again
+  once it is. it runs at start, on every network callback
+  (`ConnectivityManager`, which needs the install-time `ACCESS_NETWORK_STATE`), and
+  every `Host.BIND_RECHECK_MS` while a vpn address is saved, because android does
+  not report every interface to every app. moving closes the old listener and
+  clears its state before binding, and a listener that dies on its own is cleared
+  and retried.
+
+  each `Listener` is one generation: the listening socket, every connection it
+  accepted, and its own workers. closing it retires all of them, so a connection
+  opened on the old address cannot be used after a move, even if that address is
+  still a valid one. retiring closes the sockets and interrupts the workers, which
+  also takes down a prompt the request was waiting on (see revocation, below).
+
+  nothing a client sends may crash the app, since the accessibility service shares
+  the process. `parseRequest` limits line, header, and body size before the token
+  check. bodies are parsed only by `parseJsonObject`; one that is not a json object,
+  or has a non-finite number in it (which org.json may read but will not write),
+  gets a 400 on `/v1`, and the json-rpc parse error on `/mcp`. arguments android
+  refuses are a failed result, and anything else unexpected is a 500.
+
+  `HostService.boundAddress` is where the server is listening now, null if nowhere.
+  the ui labels, the copied address, the notification, and `bind` in status use it;
+  status gives the saved choice separately as `bind_saved`.
+
+  none of this proves tailscale: carriers and other vpns share the range, and
+  android does not tell an app which vpn owns a tunnel. the name check rules out
+  carrier interfaces only, so the ui shows the interface name and says the vpn is
+  unidentified. it is also a check on the address, not on the interface each
+  connection arrives by. a vpn bind is plain http, encrypted only by that vpn.
 
 why three: `am` from a non-shell uid (plain termux, or termux inside proot) sends
 a broadcast but cannot wait for the result, so reads fail there. the localhost
 http/mcp surfaces are reachable from proot, native termux, and the host (via
 `adb forward`), and return data reliably. intents remain ideal when a shell-uid
 `am` is available (adb, including wireless, or rooted `su`).
+
+### revocation
+
+a request loses its right to act when its listener is retired, its surface is
+switched off, or its client is revoked, which can happen at any moment, including
+between a check and the action it was for. `Access` closes that gap with one
+process-wide lock, taken both by whatever revokes (`Listener.retire`, the surface
+setters in `AppState`, `TokenStore.revoke` and `clear`) and by a request each time it
+is about to act:
+
+- an `Access.Arrival` is made when a connection is accepted or a broadcast received,
+  before any queueing. it records its listener's generation and a counter per
+  surface that goes up on every change, so switching a surface off and on again does
+  not revive a request from before.
+- an `Access.Permit` is that arrival's right to act for a surface: http for `/v1`,
+  mcp for `/mcp`, intents for broadcasts, and either of http and mcp for `/pair`.
+  once a token is matched, `Permit.forClient` narrows it to that client, and it ends
+  when the client is revoked.
+- `Permit.commit` checks and acts under the lock. redeeming a pairing code (the
+  attempt count, the code, the new token), and remembering an approval together with
+  admitting its command, each happen in one commit: all of it, or none. a command
+  that needs no prompt is admitted in the commit that decides so, from the client's
+  mode and grants at that moment.
+- `Permit.await` is for the approval prompt: it waits without the lock, and
+  revocation interrupts it, which takes the prompt down.
+- `Permit.deliver` sends a response that is already serialized. its commit is the
+  **response-admission point**: a request revoked before it sends nothing. the sending
+  itself blocks, so it is done without the lock, and a revocation meanwhile cancels it
+  before returning: for http and mcp by closing the socket, so what is not yet written
+  never is. bytes already handed to the transport cannot be recalled. a broadcast
+  result goes to android in a single call right after admission, so there is nothing
+  to cancel, and a revocation after admission does not stop it. the answer to `/pair`
+  carries a token, so it is sent on the new client's own permit.
+
+every change to the token list (pairing, minting, modes, revoking) rewrites all of it,
+so each holds the same lock from read to write; otherwise a pairing could save the
+list it read before a revocation, and bring the revoked client back. a client's grants
+go in the same step as its token.
+
+nothing under the lock blocks, since the main thread takes it. the interfaces are read
+before it is taken and the generation is checked after, under it. a revoked http or
+mcp request is dropped unanswered; a broadcast gets an error. a command already
+admitted counts as started: retiring its listener interrupts it, but switching off
+only its surface, or revoking its client, lets it finish and drops the result, and an
+action already handed to android, such as a tap in progress, cannot be undone.
 
 ## command core and protocol
 

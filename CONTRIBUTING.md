@@ -7,6 +7,7 @@ app/                kotlin android app (the accessibility service + receiver)
   src/main/kotlin/com/khimaros/mimic/
   src/main/res/
   src/main/AndroidManifest.xml
+  src/debug/          e2e test hooks, in debug builds only (adb shell can call them)
 cli/mimic            posix shell cli for termux / adb
 scripts/bump.py     file-only version bumper (used by `make bump`)
 tests/              python end-to-end tests (driven over adb)
@@ -83,7 +84,8 @@ after the tag. it refuses to publish rather than ship something unusable:
 - `MIMIC_KEYSTORE_BASE64` must be set, and the built apk must not carry a debug
   key, or every install would be un-upgradable.
 
-repository secrets, already set on `khimaros/mimic`:
+repository secrets, to be set on this fork's own repository with the fork's own
+key (upstream's key and secrets are not available here):
 
 | secret | holds |
 | --- | --- |
@@ -147,6 +149,10 @@ with more than one device, point it at one rather than letting it pick:
 ```
 ANDROID_ADB_SERVER_PORT=<port> ANDROID_SERIAL=<serial> make test-e2e
 ```
+
+the tests for the listener leaving a vpn address add network interfaces, so they need
+root and skip without it. run them on a userdebug emulator (a `google_apis` image,
+not a play store one).
 
 the suite installs and configures from scratch each run, so it needs no prepared
 device state -- but it does revoke existing clients, so do not aim it at a device

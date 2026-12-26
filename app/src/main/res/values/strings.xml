@@ -33,10 +33,14 @@
     <string name="sw_intents">intents (broadcast receiver)</string>
     <string name="sw_http">local http api: %1$s/v1</string>
     <string name="sw_mcp">mcp server: %1$s/mcp</string>
+    <string name="sw_http_none">local http api (not listening)</string>
+    <string name="sw_mcp_none">mcp server (not listening)</string>
 
     <string name="bind_title">bind interface (http/mcp)</string>
-    <string name="address_fmt">address: http://%1$s:%2$d</string>
-    <string name="bind_warning">reachable from your tailnet over plain http: only the tailscale tunnel encrypts it, so check that the interface above is tailscale.</string>
+    <string name="address_fmt">address: %1$s</string>
+    <string name="address_none">address: not listening</string>
+    <string name="bind_warning">reachable over this vpn by plain http. mimic cannot tell which vpn this is: an address in 100.64.0.0/10 is not proof of tailscale. check in your vpn app that this is its address; only that vpn encrypts the traffic.</string>
+    <string name="bind_unavailable">the server cannot use %1$s right now and falls back to 127.0.0.1. either no vpn tunnel has that address, another interface has it too, or its port is taken. the server moves back by itself once that clears.</string>
 
     <string name="boot">restart surfaces on boot</string>
 

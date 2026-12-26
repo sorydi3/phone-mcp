@@ -32,8 +32,9 @@ object Commands {
     private fun fail(message: String) = Result(false, null, message)
 
     // run a short-named command (see Cmd). `get` resolves named arguments to
-    // strings (intent extras, query params, json fields). throws nothing -- bad
-    // arguments come back as a failed Result.
+    // strings (intent extras, query params, json fields). bad arguments come back as
+    // a failed Result, including ones android refuses (an overlong gesture is an
+    // IllegalStateException). an interrupt is not caught: it means stop.
     fun run(ctx: Context, action: String, get: (String) -> String?): Result = try {
         when (action) {
             Cmd.STATUS -> ok(status(ctx))
@@ -41,45 +42,64 @@ object Commands {
             Cmd.LAUNCH -> launch(ctx, get)       // launching does not need the mimic service
             else -> withService { service -> dispatch(service, action, get) }
         }
-    } catch (e: IllegalArgumentException) {
+    } catch (e: RuntimeException) {
         fail(e.message ?: "bad arguments")
     }
 
     // authorization wrapper around run(). with approval enforcement off (it is on by
-    // default) or for an exempt command, it falls straight through. otherwise it
+    // default) or for an exempt command, only the permit is checked. otherwise it
     // resolves the per-token grant for this (class, target app), prompting the user
-    // when unknown and waiting up to the surface's timeout.
+    // when unknown and waiting up to the surface's timeout. a command is admitted in a
+    // commit right before it runs, after any wait for approval. that commit goes by the
+    // client's token, mode, and grants as they are then, not as they were when the
+    // token was matched. if the request or its client was revoked by then, this throws
+    // Access.Revoked and nothing runs. a command already admitted counts as started.
+    // permit must be the client's own (see Access.Permit.forClient).
     fun runGuarded(
         ctx: Context,
         action: String,
         get: (String) -> String?,
         record: TokenStore.Record,
         promptTimeoutMs: Long,
+        permit: Access.Permit,
     ): Result {
-        if (!AppState.requireApproval(ctx)) return run(ctx, action, get)
-        val cls = ActionClass.of(action) ?: return run(ctx, action, get)
-        val target = targetOf(get, cls)
-        return when (Permissions.decision(ctx, record.id, record.mode, cls, target)) {
+        val cls = ActionClass.of(action)
+        if (cls == null) {
+            permit.check()
+            return run(ctx, action, get)
+        }
+        val target = targetOf(get, cls)  // asks android, so before the commit
+        val decision = permit.commit {
+            val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
+            if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
+            else Permissions.decision(ctx, client.id, client.mode, cls, target)
+        }
+        return when (decision) {
             Permissions.Decision.ALLOW -> run(ctx, action, get)
             Permissions.Decision.DENY -> denied(cls, target)
-            Permissions.Decision.ASK -> ask(ctx, action, get, record, cls, target, promptTimeoutMs)
+            Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit) { run(ctx, action, get) }
         }
     }
 
     private fun ask(
-        ctx: Context, action: String, get: (String) -> String?,
-        record: TokenStore.Record, cls: String, target: String, timeoutMs: Long,
+        ctx: Context, record: TokenStore.Record, cls: String, target: String, timeoutMs: Long,
+        permit: Access.Permit, admitted: () -> Result,
     ): Result {
         val service = MimicService.instance
             ?: return fail("permission_required: enable the mimic accessibility service to approve")
         // blocks until the user answers the on-device prompt or the window closes.
-        val outcome = service.promptPermission(record.label, record.id, cls, target, timeoutMs)
+        val outcome = permit.await { service.promptPermission(record.label, record.id, cls, target, timeoutMs) }
             ?: return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
-        if (outcome.scope != Permissions.Scope.ONCE) {
-            val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
-            Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
+        // remembering the answer and admitting the command are one step, so a revoked
+        // request or client gets neither: no grant is left behind for a command that was
+        // refused.
+        permit.commit {
+            if (outcome.scope != Permissions.Scope.ONCE) {
+                val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
+                Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
+            }
         }
-        return if (outcome.allowed) run(ctx, action, get) else denied(cls, target)
+        return if (outcome.allowed) admitted() else denied(cls, target)
     }
 
     private fun denied(cls: String, target: String): Result =
@@ -106,7 +126,10 @@ object Commands {
         .put("intents", AppState.intents(ctx))
         .put("http", AppState.http(ctx))
         .put("mcp", AppState.mcp(ctx))
-        .put("bind", AppState.bindAddress(ctx))
+        // where the server listens now (null if it does not), and the saved choice,
+        // which differs while the server has fallen back to loopback.
+        .put("bind", HostService.boundAddress ?: JSONObject.NULL)
+        .put("bind_saved", AppState.bindAddress(ctx))
         .put("require_auth", AppState.requireAuth())
         .put("require_approval", AppState.requireApproval(ctx))
         .put("port", Host.PORT)

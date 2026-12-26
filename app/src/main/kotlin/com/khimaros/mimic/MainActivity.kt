@@ -52,14 +52,19 @@ class MainActivity : Activity() {
     private lateinit var swMcp: Switch
     private var syncing = false
 
-    // the bind options and the currently selected interface.
+    // the bind options and the selected (saved) address. the server may be on
+    // another one, or none: see HostService.boundAddress.
     private var bindOptions: List<String> = emptyList()
     private var currentBind: String = Net.LOOPBACK
 
+    // the server starts, stops, and falls back on its own time; follow it.
+    private val boundListener: () -> Unit = { updateAddress() }
+
     // a client pairing over http mints a token from a server worker thread, off
-    // the ui; refresh the list live so it does not require an exit/reopen.
+    // the ui; refresh the list live so it does not require an exit/reopen. always
+    // posted: a change made on the main thread calls this with Access's lock held.
     private val authListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        runOnUiThread { refresh() }
+        clients.post { refresh() }
     }
 
     // ticks down the visible pairing code, clearing it once used or expired.
@@ -97,7 +102,6 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.clear_paired).setOnClickListener {
             stopCountdown()
             TokenStore.clear(this)
-            Permissions.clearAll(this)
             creds.text = getString(R.string.cleared)
             refresh()
         }
@@ -144,8 +148,8 @@ class MainActivity : Activity() {
         }
     }
 
-    // populate the bind-interface spinner (loopback, then each detected tailscale
-    // ip) and reflect the selection in the copyable address line.
+    // populate the bind-interface spinner (loopback, then each detected vpn
+    // tunnel ip). the copyable address line below it shows where the server is.
     private fun setupBind() {
         address = findViewById(R.id.address)
         bindWarning = findViewById(R.id.bind_warning)
@@ -153,7 +157,7 @@ class MainActivity : Activity() {
 
         val opts = LinkedHashMap<String, String>()
         opts[Net.LOOPBACK] = "${Net.LOOPBACK} (this device only)"
-        for ((ip, name) in Net.tailscaleAddresses()) opts[ip] = "$ip ($name)"
+        for ((ip, name) in Net.tunnelAddresses()) opts[ip] = "$ip ($name, vpn)"
         opts.putIfAbsent(currentBind, currentBind)  // a saved ip that is gone now
         bindOptions = opts.keys.toList()
 
@@ -178,14 +182,25 @@ class MainActivity : Activity() {
         updateAddress()
     }
 
-    private fun addressValue(): String = "http://$currentBind:${Host.PORT}"
+    // where the server listens now, which is not always the selected address; null
+    // when it does not listen.
+    private fun addressValue(): String? = HostService.boundAddress?.let { "http://$it:${Host.PORT}" }
 
     private fun updateAddress() {
-        address.text = getString(R.string.address_fmt, currentBind, Host.PORT)
-        bindWarning.visibility = if (Net.isLoopback(currentBind)) View.GONE else View.VISIBLE
         val base = addressValue()
-        findViewById<Switch>(R.id.sw_http).text = getString(R.string.sw_http, base)
-        findViewById<Switch>(R.id.sw_mcp).text = getString(R.string.sw_mcp, base)
+        address.text = if (base == null) getString(R.string.address_none) else getString(R.string.address_fmt, base)
+        findViewById<Button>(R.id.copy_address).isEnabled = base != null
+        swHttp.text = if (base == null) getString(R.string.sw_http_none) else getString(R.string.sw_http, base)
+        swMcp.text = if (base == null) getString(R.string.sw_mcp_none) else getString(R.string.sw_mcp, base)
+
+        // warn about the vpn if the server is on one, or would be once turned on;
+        // otherwise say why the selected address is not in use.
+        val effective = HostService.boundAddress ?: currentBind.takeIf { Net.isBindAllowed(it) } ?: Net.LOOPBACK
+        bindWarning.visibility =
+            if (Net.isLoopback(currentBind) && Net.isLoopback(effective)) View.GONE else View.VISIBLE
+        bindWarning.text =
+            if (Net.isLoopback(effective)) getString(R.string.bind_unavailable, currentBind)
+            else getString(R.string.bind_warning)
     }
 
     private fun copy(value: String?) {
@@ -204,11 +219,13 @@ class MainActivity : Activity() {
         showState(serviceStatus, R.string.service_state, MimicService.isEnabled())
         showState(overlayState, R.string.overlay_state, Settings.canDrawOverlays(this))
         refresh()
+        HostService.onBoundChanged = boundListener
         updateAddress()
         TokenStore.observe(this, authListener)
     }
 
     override fun onPause() {
+        if (HostService.onBoundChanged === boundListener) HostService.onBoundChanged = null
         TokenStore.unobserve(this, authListener)
         stopCountdown()
         super.onPause()
@@ -295,7 +312,6 @@ class MainActivity : Activity() {
             palette.styleButton(this, compact = true)
             setOnClickListener {
                 TokenStore.revoke(this@MainActivity, r.id)
-                Permissions.clearForToken(this@MainActivity, r.id)
                 refresh()
             }
         })

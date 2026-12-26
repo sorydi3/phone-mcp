@@ -81,11 +81,18 @@ object Actions {
     fun shortName(action: String?): String = (action ?: "").removePrefix(PREFIX)
 }
 
-// the host surface (rest + mcp) binds loopback, or a tailscale address (see Net).
+// the host surface (rest + mcp) binds loopback, or a vpn tunnel address (see Net).
 object Host {
     const val ADDR = "127.0.0.1"
     const val PORT = 8473
+    // how often the listener is rechecked against the live interfaces while a vpn
+    // address is chosen, for changes android does not report (see HostService).
+    const val BIND_RECHECK_MS = 5_000L
     const val TOKEN_HEADER = "x-mimic-token"
+    // request limits, applied before the token check. far above any real command.
+    const val MAX_BODY_BYTES = 1 shl 20
+    const val MAX_LINE_CHARS = 64 * 1024
+    const val MAX_HEADERS = 100
     const val MCP_PROTOCOL = "2025-06-18"
     const val SERVER_NAME = "mimic"
 

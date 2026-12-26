@@ -19,6 +19,10 @@ import java.security.SecureRandom
 //   legacy  -- the user reveals a long-lived token in the ui and pastes it into a
 //              client that cannot pair (mcp config, etc).
 // minting outside pairing and all revocation are gui-only (physical access).
+//
+// every change is a read, an edit, and a write of the whole list, so each one runs
+// under Access's lock: two at once would each save what they read, and the later save
+// could bring back a client the earlier one revoked.
 object TokenStore {
     private const val PREFS = "auth"
     private const val KEY_TOKENS = "tokens"
@@ -71,16 +75,20 @@ object TokenStore {
 
     // open a pairing window and return its one-time code. no token is created yet;
     // redeeming the code mints one. replaces any code already pending.
-    fun startPairing(nowMs: Long): String {
+    fun startPairing(nowMs: Long): String = Access.exclusive {
         val code = "%06d".format(rng.nextInt(1_000_000))
         pending = Pairing(code, nowMs + Defaults.PAIRING_WINDOW_MS, Defaults.CODE_ATTEMPTS)
-        return code
+        code
     }
 
     // redeem a one-time code for a fresh per-client token. valid only inside an
     // open window; consumed on success. null on a closed window, or a bad,
-    // expired, or attempt-exhausted code.
-    fun redeem(ctx: Context, code: String, nowMs: Long, label: String?): Record? {
+    // expired, or attempt-exhausted code. throws Access.Revoked, with nothing changed
+    // (no attempt used, code still good, no token), if the request was revoked.
+    fun redeem(permit: Access.Permit, ctx: Context, code: String, nowMs: Long, label: String?): Record? =
+        permit.commit { redeemNow(ctx, code, nowMs, label) }
+
+    private fun redeemNow(ctx: Context, code: String, nowMs: Long, label: String?): Record? {
         val p = pending ?: return null
         if (nowMs > p.expiresAt || p.attempts <= 0) { pending = null; return null }
         if (!constantEquals(code, p.code)) { p.attempts -= 1; return null }
@@ -89,19 +97,23 @@ object TokenStore {
     }
 
     // gui-only: mint a long-lived token to paste into a client that cannot pair.
-    fun mintLegacy(ctx: Context, label: String?): Record = mint(ctx, Defaults.KIND_LEGACY, label)
+    fun mintLegacy(ctx: Context, label: String?): Record =
+        Access.exclusive { mint(ctx, Defaults.KIND_LEGACY, label) }
 
-    // gui-only: drop one token by id; that client is rejected, others keep working.
-    fun revoke(ctx: Context, id: String): Boolean {
+    // gui-only: drop one token by id, and its grants; that client is rejected, its
+    // requests in progress are revoked, and others keep working.
+    fun revoke(ctx: Context, id: String): Boolean = Access.revoking {
         val records = load(ctx).toMutableList()
-        if (!records.removeAll { it.id == id }) return false
-        save(ctx, records)
-        return true
+        val found = records.removeAll { it.id == id }
+        if (found) save(ctx, records)
+        Permissions.clearForToken(ctx, id)
+        found
     }
 
-    // forget every token and close any open window.
-    fun clear(ctx: Context) {
+    // forget every token and grant, and close any open window.
+    fun clear(ctx: Context) = Access.revoking {
         prefs(ctx).edit().remove(KEY_TOKENS).apply()
+        Permissions.clearAll(ctx)
         pending = null
     }
 
@@ -119,16 +131,22 @@ object TokenStore {
 
     fun verify(ctx: Context, candidate: String?): Boolean = find(ctx, candidate) != null
 
+    // the record as it is now (its mode may have changed), or null once revoked.
+    fun current(ctx: Context, record: Record): Record? =
+        load(ctx).firstOrNull { it.id == record.id && it.token == record.token }
+
     // change a token's authorization mode (gui only).
-    fun setMode(ctx: Context, id: String, mode: String): Boolean {
+    fun setMode(ctx: Context, id: String, mode: String): Boolean = Access.exclusive {
         val records = load(ctx).toMutableList()
         val i = records.indexOfFirst { it.id == id }
-        if (i < 0) return false
-        records[i] = records[i].copy(mode = mode)
-        save(ctx, records)
-        return true
+        if (i >= 0) {
+            records[i] = records[i].copy(mode = mode)
+            save(ctx, records)
+        }
+        i >= 0
     }
 
+    // call with the lock held.
     private fun mint(ctx: Context, kind: String, label: String?): Record {
         val records = load(ctx).toMutableList()
         val token = Base64.encodeToString(ByteArray(Defaults.TOKEN_BYTES).also { rng.nextBytes(it) }, B64)
@@ -162,6 +180,7 @@ object TokenStore {
         }
     }
 
+    // call with the lock held, and since before the load that records came from.
     private fun save(ctx: Context, records: List<Record>) {
         val arr = JSONArray()
         for (r in records) {

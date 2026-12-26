@@ -267,7 +267,11 @@ most clients take a json entry; the exact keys vary by client, but the shape is:
 if the client runs on a different host than the phone, forward the port with
 `adb forward tcp:8473 tcp:8473`, or, with both on the same tailnet, set the bind
 interface to the phone's tailscale address in the app and use that ip (the app shows
-and copies the address). no other interface can be bound.
+and copies the address). mimic only offers 100.64.0.0/10 addresses on a vpn tunnel,
+but it cannot tell tailscale from another vpn, so first check that the ip matches
+the one in the tailscale app. no other interface can be bound. while the vpn is down
+the server falls back to `127.0.0.1`: in `status`, `bind` is the address in use (null
+if the server is off) and `bind_saved` is the chosen one.
 the tools are `mimic_dump`, `mimic_find`, `mimic_wait`, `mimic_tap`,
 `mimic_long_press`, `mimic_swipe`, `mimic_scroll`, `mimic_click`, `mimic_set_text`,
 `mimic_global`, `mimic_packages`, `mimic_launch`, `mimic_status`; their arguments
