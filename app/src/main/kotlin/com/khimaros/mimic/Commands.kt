@@ -45,7 +45,7 @@ object Commands {
         fail(e.message ?: "bad arguments")
     }
 
-    // authorization wrapper around run(). with approval enforcement off (the
+    // authorization wrapper around run(). with approval enforcement off (it is on by
     // default) or for an exempt command, it falls straight through. otherwise it
     // resolves the per-token grant for this (class, target app), prompting the user
     // when unknown and waiting up to the surface's timeout.
@@ -53,10 +53,10 @@ object Commands {
         ctx: Context,
         action: String,
         get: (String) -> String?,
-        record: TokenStore.Record?,
+        record: TokenStore.Record,
         promptTimeoutMs: Long,
     ): Result {
-        if (record == null || !AppState.requireApproval(ctx)) return run(ctx, action, get)
+        if (!AppState.requireApproval(ctx)) return run(ctx, action, get)
         val cls = ActionClass.of(action) ?: return run(ctx, action, get)
         val target = targetOf(get, cls)
         return when (Permissions.decision(ctx, record.id, record.mode, cls, target)) {
@@ -107,7 +107,7 @@ object Commands {
         .put("http", AppState.http(ctx))
         .put("mcp", AppState.mcp(ctx))
         .put("bind", AppState.bindAddress(ctx))
-        .put("require_auth", AppState.requireAuth(ctx))
+        .put("require_auth", AppState.requireAuth())
         .put("require_approval", AppState.requireApproval(ctx))
         .put("port", Host.PORT)
 

@@ -43,18 +43,13 @@ parse it as json -- that is the intended interface, and it needs no extra tools.
 for `--format compact` (newline-joined lines; json-escaped, so a parser restores
 the tabs/newlines), and `{"performed":true}` for actions.
 
-don't have the cli yet? with the **local http** surface on, the server serves it
-(no token needed):
+don't have the cli yet? copy it from a checkout of the mimic repo (the app does not
+serve it). from the repo root:
 ```
-curl -s http://127.0.0.1:8473/cli/mimic -o mimic && chmod +x mimic
+cp cli/mimic ~/.local/bin/mimic && chmod +x ~/.local/bin/mimic
 ```
-later, `mimic update` re-downloads the latest from the same server.
-
-the server also serves this skill doc, so you can refresh it to match the
-installed app version (also no token needed) -- write it over your local copy:
-```
-curl -s http://127.0.0.1:8473/SKILL.md -o SKILL.md
-```
+to update the cli or this skill doc, copy them again from a checkout that matches
+the installed app version.
 
 ## keep context small (do this for agent use)
 
@@ -168,7 +163,6 @@ screenshot (LAST RESORT -- see below):
 setup (tap "start pairing" in the app first):
   mimic pair [CODE] [LABEL]             exchange a one-time code for a per-client token
   mimic set-token [TOKEN]               save a legacy token revealed in the app
-  mimic update [DEST]                   re-download this script from the server
 ```
 
 ## screenshot is a last resort
@@ -240,8 +234,8 @@ app's **http** surface and the cli will use it.
 - `accessibility service not enabled`: enable it in accessibility settings.
 - `no node matched query`: widen the query or `--match contains`; confirm with
   `mimic find`.
-- `permission_required`: the device has "fine-grained permissions" on and a prompt
-  is waiting on screen. the command blocks until the user answers; if it times out
+- `permission_required`: the device has "fine-grained permissions" on (the default)
+  and a prompt is waiting on screen. the command blocks until the user answers; if it times out
   first you get this -- the user approves the prompt (optionally "remember"), then
   run the command again. `permission_denied` means the user (or a saved rule)
   rejected it; do not retry blindly.
@@ -271,8 +265,9 @@ most clients take a json entry; the exact keys vary by client, but the shape is:
 ```
 
 if the client runs on a different host than the phone, forward the port with
-`adb forward tcp:8473 tcp:8473`, or set the bind interface to a lan address /
-0.0.0.0 in the app and use the device ip (the app shows and copies the address).
+`adb forward tcp:8473 tcp:8473`, or, with both on the same tailnet, set the bind
+interface to the phone's tailscale address in the app and use that ip (the app shows
+and copies the address). no other interface can be bound.
 the tools are `mimic_dump`, `mimic_find`, `mimic_wait`, `mimic_tap`,
 `mimic_long_press`, `mimic_swipe`, `mimic_scroll`, `mimic_click`, `mimic_set_text`,
 `mimic_global`, `mimic_packages`, `mimic_launch`, `mimic_status`; their arguments

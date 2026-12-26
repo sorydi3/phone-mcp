@@ -21,7 +21,6 @@ object AppState {
     private const val KEY_BOOT = "start_on_boot"
     private const val KEY_BIND = "bind_address"
     private const val KEY_APPROVAL = "require_approval"
-    private const val KEY_AUTH = "require_auth"
     private const val KEY_KILL = "kill_restore"   // surfaces to restore after a kill
 
     fun intents(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_INTENTS, false)
@@ -29,33 +28,33 @@ object AppState {
     fun mcp(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_MCP, false)
     fun startOnBoot(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_BOOT, false)
 
-    // the interface the http/mcp server binds; loopback by default.
-    fun bindAddress(ctx: Context): String = prefs(ctx).getString(KEY_BIND, Net.LOOPBACK) ?: Net.LOOPBACK
+    // the interface the http/mcp server binds; loopback by default. a saved address
+    // off the allowlist (e.g. from an older version) reads back as loopback.
+    fun bindAddress(ctx: Context): String = Net.allowedOrLoopback(prefs(ctx).getString(KEY_BIND, null))
 
     // change the bind interface and re-apply: the running server rebinds because
-    // onStartCommand notices the address differs.
+    // onStartCommand notices the address differs. an address off the allowlist is
+    // saved as loopback.
     fun setBindAddress(ctx: Context, value: String) {
-        prefs(ctx).edit().putString(KEY_BIND, value).apply()
+        prefs(ctx).edit().putString(KEY_BIND, Net.allowedOrLoopback(value)).apply()
         applyHost(ctx)
     }
 
     fun setStartOnBoot(ctx: Context, value: Boolean) =
         prefs(ctx).edit().putBoolean(KEY_BOOT, value).apply()
 
-    // when off, every authenticated request runs (the token is the only gate).
-    // when on, the per-token authorization rules apply (see Permissions).
-    fun requireApproval(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_APPROVAL, false)
+    // on by default: the per-token authorization rules apply (see Permissions), so
+    // a token alone cannot drive the device. when off, every authenticated request
+    // runs (the token is the only gate).
+    fun requireApproval(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_APPROVAL, true)
 
     fun setRequireApproval(ctx: Context, value: Boolean) =
         prefs(ctx).edit().putBoolean(KEY_APPROVAL, value).apply()
 
-    // on by default: every command must carry a valid token. when off, the token
-    // gate is bypassed entirely (any local client may act) -- intended for trusted,
-    // isolated setups only.
-    fun requireAuth(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTH, true)
-
-    fun setRequireAuth(ctx: Context, value: Boolean) =
-        prefs(ctx).edit().putBoolean(KEY_AUTH, value).apply()
+    // always on: every command must carry a valid token and nothing can turn that
+    // off. it remains only so status can report it; a pref saved by an older
+    // version is ignored.
+    fun requireAuth(): Boolean = true
 
     // the intents surface is gated at the component level: disabling the receiver
     // removes the intent endpoint entirely rather than relying on a runtime flag.

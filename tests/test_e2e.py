@@ -5,7 +5,9 @@ interact (tap/swipe/global/set-text), the token gate, and parity across the
 intents, http, and mcp surfaces.
 """
 
+import ipaddress
 import json
+import re
 import time
 
 import adb
@@ -20,20 +22,39 @@ def test_http_status(token):
     assert b["data"]["service_enabled"] is True
     assert b["data"]["http"] is True
     assert b["data"]["bind"] == "127.0.0.1"  # loopback by default
-    assert b["data"]["require_auth"] is True  # token required by default
-    assert b["data"]["require_approval"] is False  # fine-grained off by default
+    assert b["data"]["require_auth"] is True  # token always required
+    assert b["data"]["require_approval"] is True  # fine-grained on by default
 
 
 def test_http_healthz_unauthenticated(token):
     s, b = adb.http("GET", "/healthz", "")  # no token
-    assert s == 200 and b["ok"]
+    assert s == 200 and b == {"ok": True}  # liveness only: no name, no version
 
 
-def test_bootstrap_serves_cli_and_skill(token):
-    s, body = adb.http_text("/cli/mimic")  # unauthenticated
-    assert s == 200 and body.startswith("#!") and "mimic --" in body
-    s, body = adb.http_text("/SKILL.md")
-    assert s == 200 and "mimic" in body.lower()
+@pytest.mark.parametrize("path", ["/", "/cli/mimic", "/mimic", "/SKILL.md", "/skill"])
+def test_no_unauthenticated_bootstrap(token, path):
+    assert adb.http_text(path)[0] == 401  # no token: not even a "no such route"
+    assert adb.http("GET", path, token)[0] == 404  # and gone, not just gated
+
+
+def test_http_ignores_token_in_query(token):
+    s, _ = adb.http_text(f"/v1/status?token={token}")  # valid token, wrong place
+    assert s == 401
+
+
+def test_bind_options_are_loopback_or_tailscale(token):
+    # the spinner must not offer a lan address or all interfaces.
+    adb.select_tab("surfaces")
+    spinner = adb.find_scrolling("this device only")
+    assert spinner is not None, "bind spinner not found"
+    adb.tap_node(spinner)
+    texts = [n.get("text") or "" for n in adb.ui().iter("node")]
+    adb.shell("input", "keyevent", "KEYCODE_BACK")  # close the dropdown
+    options = [m.group(1) for t in texts if (m := re.match(r"(\d+\.\d+\.\d+\.\d+) \(", t))]
+    assert "127.0.0.1" in options, texts
+    tailnet = ipaddress.ip_network("100.64.0.0/10")
+    for ip in options:
+        assert ip == "127.0.0.1" or ipaddress.ip_address(ip) in tailnet, options
 
 
 def test_http_rejects_bad_token(token):
@@ -576,8 +597,14 @@ def test_mcp_unknown_tool_is_error(token):
 # ---- intents surface (over adb shell am, shell uid returns results) ----
 
 def test_intents_status(token):
-    resp = adb.broadcast("STATUS")
+    resp = adb.broadcast("STATUS", token=token)
     assert resp and resp["ok"] and resp["data"]["service_enabled"] is True
+
+
+def test_intents_status_requires_token(token):
+    resp = adb.broadcast("STATUS")  # no token extra
+    assert resp is not None and resp["ok"] is False
+    assert "unauthorized" in resp["error"] and "data" not in resp
 
 
 def test_intents_unauthorized(token):
@@ -591,9 +618,9 @@ def test_intents_dump(token):
     assert resp["ok"] and isinstance(resp["data"], dict)
 
 
-# ---- authorization (per-token approval) -- runs last; restores approval off ----
-# the suite stays non-interactive: tokens are set to allow-all so no on-device
-# prompt appears. the interactive prompt (block/allow/deny/remember/grant-revoke)
+# ---- authorization (per-token approval, on by default) ----
+# the suite stays non-interactive: the session token is set to allow-all so no
+# on-device prompt needs an answer. the interactive prompt (block/allow/deny/remember/grant-revoke)
 # is verified by hand -- the service overlay is not visible to uiautomator.
 
 def test_approval_allow_all_mode_bypasses(approval_on, token):
@@ -603,16 +630,21 @@ def test_approval_allow_all_mode_bypasses(approval_on, token):
     assert s == 200 and b["ok"] and isinstance(b["data"], list)
 
 
-def test_auth_off_allows_no_token(token):
-    # require-authentication off: a gated command runs without any token.
-    adb.set_auth(False)
-    try:
-        s, b = adb.http("POST", "/v1/packages", "")  # no token
-        assert s == 200 and b["ok"] and isinstance(b["data"], list), b
-    finally:
-        adb.set_auth(True)
-    s, b = adb.http("POST", "/v1/packages", "")  # auth back on -> rejected
-    assert s == 401
+def test_token_alone_needs_approval(approval_on, token):
+    # a freshly paired token (mode ask) is valid but runs nothing until the user
+    # answers on the device. intents gives up after ~8s, so this needs no tap.
+    s, b = adb.http_pair(adb.start_pairing(), "askclient")
+    assert s == 200, b
+    resp = adb.broadcast("PACKAGES", token=b["data"]["token"])
+    assert resp is not None and resp["ok"] is False, resp
+    assert "permission_required" in resp["error"], resp
+
+
+def test_auth_cannot_be_disabled(token):
+    adb.select_tab("general")
+    assert adb.find_scrolling("require authentication") is None  # no such switch
+    s, b = adb.http("POST", "/v1/packages", "")  # no token
+    assert s == 401 and b["ok"] is False
 
 
 # ---- general-tab global kill switch ----

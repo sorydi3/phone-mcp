@@ -22,10 +22,11 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 // foreground service hosting the localhost surfaces. it binds a single token-
-// gated http server on 127.0.0.1 and routes by path: /v1/* is the rest surface,
-// /mcp is the in-app mcp endpoint. each route also checks its surface's toggle,
-// so the two can be enabled independently while sharing one socket. zero deps:
-// a tiny hand-rolled http/1.1 over java.net.
+// gated http server on loopback (or a tailscale address, never anything else; see
+// Net) and routes by path: /v1/* is the rest surface, /mcp is the in-app mcp
+// endpoint. each route also checks its surface's toggle, so the two can be enabled
+// independently while sharing one socket. zero deps: a tiny hand-rolled http/1.1
+// over java.net.
 class HostService : Service() {
 
     @Volatile private var server: ServerSocket? = null
@@ -62,7 +63,7 @@ class HostService : Service() {
     }
 
     // (re)bind on the chosen interface, falling back to loopback if that address
-    // is unavailable (e.g. a saved lan ip that has since changed).
+    // is unavailable (e.g. tailscale is down) or off the allowlist.
     private fun startServer(addr: String) {
         try { server?.close() } catch (_: Exception) {}
         val (socket, bound) = bind(addr) ?: bind(Net.LOOPBACK) ?: return
@@ -76,7 +77,8 @@ class HostService : Service() {
         }.also { it.isDaemon = true; it.start() }
     }
 
-    private fun bind(addr: String): Pair<ServerSocket, String>? = try {
+    // the last check before a socket opens, wherever the address came from.
+    private fun bind(addr: String): Pair<ServerSocket, String>? = if (!Net.isBindAllowed(addr)) null else try {
         ServerSocket().apply {
             reuseAddress = true
             bind(InetSocketAddress(InetAddress.getByName(addr), Host.PORT))
@@ -95,24 +97,15 @@ class HostService : Service() {
     }
 
     private fun route(req: Request, out: OutputStream) {
-        // unauthenticated static routes: liveness, and the cli/skill so a client
-        // can bootstrap or update itself before it has a token.
-        if (req.method == "GET") when (req.path) {
-            "/healthz" ->
-                return respond(out, "200 OK", JSONObject().put("ok", true).put("server", Host.SERVER_NAME).toString())
-            "/" -> return respond(out, "200 OK", indexText(), "text/plain; charset=utf-8")
-            "/cli/mimic", "/mimic" -> return serveAsset(out, "mimic", "text/x-shellscript; charset=utf-8")
-            "/SKILL.md", "/skill" -> return serveAsset(out, "SKILL.md", "text/markdown; charset=utf-8")
-        }
+        // unauthenticated liveness; it does not say what is listening.
+        if (req.method == "GET" && req.path == "/healthz")
+            return respond(out, "200 OK", JSONObject().put("ok", true).toString())
         // pairing is unauthenticated by design: it is how a client without a token
         // obtains one, and it only succeeds while a gui-opened window is active.
         if (req.method == "POST" && req.path == "/pair") return pair(req, out)
-        // when auth is required, resolve the token to a record; when it is off, the
-        // token gate is bypassed and the request runs anonymously (record = null).
-        val record = if (AppState.requireAuth(this)) {
-            TokenStore.find(this, req.token())
-                ?: return respond(out, "401 Unauthorized", error("unauthorized: bad or missing token"))
-        } else null
+        // everything past here needs a valid token, unknown routes included.
+        val record = TokenStore.find(this, req.token())
+            ?: return respond(out, "401 Unauthorized", error("unauthorized: bad or missing token"))
         when {
             req.path == "/mcp" && req.method == "POST" -> {
                 if (!AppState.mcp(this)) return respond(out, "403 Forbidden", error("mcp surface disabled"))
@@ -130,7 +123,7 @@ class HostService : Service() {
     // /v1/status (GET) or /v1/<cmd> (POST with a json body of arguments). binary
     // payloads (screenshot) are returned as raw image bytes; everything else as
     // the json envelope.
-    private fun rest(req: Request, out: OutputStream, record: TokenStore.Record?) {
+    private fun rest(req: Request, out: OutputStream, record: TokenStore.Record) {
         val cmd = req.path.removePrefix("/v1/").uppercase()
         val args = if (req.body.isNotBlank()) JSONObject(req.body) else JSONObject()
         val get = { k: String -> req.query[k] ?: if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
@@ -168,7 +161,8 @@ class HostService : Service() {
         val headers: Map<String, String>,
         val body: String,
     ) {
-        fun token(): String? = headers[Host.TOKEN_HEADER] ?: query["token"]
+        // header only: a token in the url would leak into logs and history.
+        fun token(): String? = headers[Host.TOKEN_HEADER]
     }
 
     private fun parseRequest(input: InputStream): Request? {
@@ -222,38 +216,14 @@ class HostService : Service() {
         return String(buf, 0, off, Charsets.UTF_8)
     }
 
-    private fun respond(out: OutputStream, status: String, body: String, contentType: String = "application/json") =
-        respondBytes(out, status, body.toByteArray(Charsets.UTF_8), contentType)
+    private fun respond(out: OutputStream, status: String, body: String) =
+        respondBytes(out, status, body.toByteArray(Charsets.UTF_8), "application/json")
 
     private fun respondBytes(out: OutputStream, status: String, bytes: ByteArray, contentType: String) {
         val head = "HTTP/1.1 $status\r\nContent-Type: $contentType\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
         out.write(head.toByteArray(Charsets.UTF_8))
         out.write(bytes)
         out.flush()
-    }
-
-    // serve a bundled asset (the cli script or skill doc) verbatim.
-    private fun serveAsset(out: OutputStream, name: String, contentType: String) {
-        val bytes = try {
-            assets.open(name).use { it.readBytes() }
-        } catch (_: Exception) {
-            return respond(out, "404 Not Found", error("missing asset: $name"))
-        }
-        respondBytes(out, "200 OK", bytes, contentType)
-    }
-
-    private fun indexText(): String {
-        val host = Net.displayHost(boundAddress ?: Net.LOOPBACK)
-        return """
-        mimic host server.
-
-        bootstrap the cli:
-          curl -s http://$host:${Host.PORT}/cli/mimic -o mimic && chmod +x mimic
-        docs:
-          http://$host:${Host.PORT}/SKILL.md
-        mcp endpoint:
-          http://$host:${Host.PORT}/mcp  (header x-mimic-token)
-        """.trimIndent() + "\n"
     }
 
     private fun error(message: String): String =
@@ -275,7 +245,7 @@ class HostService : Service() {
             if (AppState.http(this@HostService)) add("http")
             if (AppState.mcp(this@HostService)) add("mcp")
         }.joinToString("+").ifEmpty { "idle" }
-        val host = Net.displayHost(boundAddress ?: AppState.bindAddress(this))
+        val host = boundAddress ?: AppState.bindAddress(this)
         // tapping the notification opens the app (to toggle surfaces, pair, etc).
         val openApp = PendingIntent.getActivity(
             this, 0,

@@ -17,11 +17,10 @@ exposed over three independent **surfaces**, each separately toggleable:
   envelope in the broadcast result data.
 - **HostService** (http + mcp surfaces) -- a foreground service running a token-
   gated http server on `127.0.0.1`. `/v1/<cmd>` is the rest surface; `/mcp` is an
-  in-app mcp (json-rpc) endpoint. both share one socket. it also serves a few
-  unauthenticated routes a client needs before it has a token: the static `/`,
-  `/cli/mimic`, `/SKILL.md` from bundled assets (bootstrap/update), and `POST
-  /pair` (redeem a one-time code for a token). bundled assets are copied from the
-  repo root at build time (gradle `syncBootstrap`) so they always match the source.
+  in-app mcp (json-rpc) endpoint. both share one socket. only two routes work
+  without a token: `POST /pair` (redeem a one-time code for a token) and `GET
+  /healthz`, which returns `{"ok":true}` and nothing else. the cli and `SKILL.md`
+  are not served; clients copy them from the repo.
   it posts an ongoing notification while serving (tapping it opens the app), and
   self-stops -- dropping the notification -- whenever no surface (http or mcp) is
   enabled, so a stale "serving" notice never lingers.
@@ -66,8 +65,13 @@ three off.
   runs while either is on; each route also checks its own toggle, so the two can
   be enabled independently while sharing the socket. the bind interface is a pref
   (`bindAddress`, loopback by default); `onStartCommand` rebinds when it changes,
-  falling back to loopback if a saved address is gone. binding a lan address or
-  0.0.0.0 exposes the surfaces on the network, still token-gated.
+  falling back to loopback if a saved address is gone. `Net.isBindAllowed` is the
+  allowlist: loopback, or an ipv4 address in tailscale's cgnat range
+  `100.64.0.0/10`. it is enforced when the pref is written, when it is read, and
+  again in `HostService` before the socket opens; anything else (lan, all
+  interfaces) becomes loopback. a tailscale bind is plain http, encrypted only by
+  the tailnet tunnel. the range alone does not prove an interface is tailscale's
+  (mobile carriers use it too), so the ui shows the interface name.
 
 why three: `am` from a non-shell uid (plain termux, or termux inside proot) sends
 a broadcast but cannot wait for the result, so reads fail there. the localhost
@@ -107,7 +111,7 @@ each surface maps its transport onto this:
   reply = `base64(json)` in the ordered-broadcast result data (no quotes/newlines,
   so a single regex extracts it from `am` output; needs no storage permission).
 - rest: `POST /v1/<cmd>` with a json body of arguments (or query params), token in
-  the `x-mimic-token` header (or `?token=`). reply = plain json.
+  the `x-mimic-token` header only (never the url). reply = plain json.
 - mcp: `tools/call` with `{name, arguments}`; the tool name maps to a command and
   the arguments object to the getter. reply = mcp tool content.
 
@@ -188,7 +192,9 @@ action as a failure.
 two independent gates protect the device: the user must enable the accessibility
 service in settings, and every command on every surface must carry the secret
 token (the localhost socket is reachable by any local app, so the token, not the
-loopback bind, is the real gate).
+loopback bind, is the real gate). there is no setting that turns the token gate
+off, and `STATUS` is behind it on every surface, intents included; only pairing and
+`/healthz` are not.
 
 `TokenStore` keeps a set of per-client tokens in app-private shared preferences (a
 json array, unreadable by other apps without root) and verifies a candidate in
@@ -207,15 +213,16 @@ revokes one by `id` (others keep working) or all at once.
 
 ## authorization
 
-a second, optional gate sits above the token: per-token approval (`AppState.
-requireApproval`, off by default). when on, `Commands.runGuarded` -- which every
+a further gate sits above the token: per-token approval (`AppState.
+requireApproval`, on by default, so a fresh install cannot be driven by a token
+alone; the user can turn it off in the ui). when on, `Commands.runGuarded` -- which every
 surface calls with the verified token record -- resolves a decision for the
 command's (`ActionClass`, target app) before running it. `Permissions` stores
 allow/deny rules per token id; an exact (class, app) rule beats a (class, `*`)
 wildcard, and with no rule the token's `mode` decides (`allow_all` -> allow,
 `ask` -> prompt). the target is the launched package for launch, the foreground
 app (`rootInActiveWindow.packageName`) for reads/input/screenshot, and `*` for the
-listing; `status`/`pair` are exempt.
+listing; `status`/`pair` are exempt from approval (`status` still needs a token).
 
 an `ask` decision calls `MimicService.promptPermission`, which posts an allow/deny
 overlay to the main thread and blocks the request thread on a latch until the user

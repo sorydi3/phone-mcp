@@ -37,7 +37,7 @@ class MainActivity : Activity() {
     private lateinit var creds: TextView
     private lateinit var clients: LinearLayout
     private lateinit var address: TextView
-    private lateinit var lanWarning: TextView
+    private lateinit var bindWarning: TextView
     private lateinit var overlayState: TextView
     private lateinit var pages: List<View>
     private lateinit var tabs: List<Button>
@@ -113,10 +113,6 @@ class MainActivity : Activity() {
         wireSurface(swHttp, AppState.http(this), true) { AppState.setHttp(this, it); syncMaster() }
         wireSurface(swMcp, AppState.mcp(this), true) { AppState.setMcp(this, it); syncMaster() }
         wireSurface(swMaster, AppState.anySurface(this), true) { AppState.setAllSurfaces(this, it); syncSurfaceSwitches() }
-        findViewById<Switch>(R.id.sw_auth).apply {
-            isChecked = AppState.requireAuth(this@MainActivity)
-            setOnCheckedChangeListener { _, checked -> AppState.setRequireAuth(this@MainActivity, checked) }
-        }
         findViewById<Switch>(R.id.sw_approval).apply {
             isChecked = AppState.requireApproval(this@MainActivity)
             setOnCheckedChangeListener { _, checked -> AppState.setRequireApproval(this@MainActivity, checked) }
@@ -148,17 +144,16 @@ class MainActivity : Activity() {
         }
     }
 
-    // populate the bind-interface spinner (loopback, each detected lan ip, then
-    // 0.0.0.0) and reflect the selection in the copyable address line.
+    // populate the bind-interface spinner (loopback, then each detected tailscale
+    // ip) and reflect the selection in the copyable address line.
     private fun setupBind() {
         address = findViewById(R.id.address)
-        lanWarning = findViewById(R.id.lan_warning)
+        bindWarning = findViewById(R.id.bind_warning)
         currentBind = AppState.bindAddress(this)
 
         val opts = LinkedHashMap<String, String>()
         opts[Net.LOOPBACK] = "${Net.LOOPBACK} (this device only)"
-        for ((ip, name) in Net.lanAddresses()) opts[ip] = "$ip ($name)"
-        opts[Net.ALL] = "${Net.ALL} (all interfaces)"
+        for ((ip, name) in Net.tailscaleAddresses()) opts[ip] = "$ip ($name)"
         opts.putIfAbsent(currentBind, currentBind)  // a saved ip that is gone now
         bindOptions = opts.keys.toList()
 
@@ -183,11 +178,11 @@ class MainActivity : Activity() {
         updateAddress()
     }
 
-    private fun addressValue(): String = "http://${Net.displayHost(currentBind)}:${Host.PORT}"
+    private fun addressValue(): String = "http://$currentBind:${Host.PORT}"
 
     private fun updateAddress() {
-        address.text = getString(R.string.address_fmt, Net.displayHost(currentBind), Host.PORT)
-        lanWarning.visibility = if (Net.isLoopback(currentBind)) View.GONE else View.VISIBLE
+        address.text = getString(R.string.address_fmt, currentBind, Host.PORT)
+        bindWarning.visibility = if (Net.isLoopback(currentBind)) View.GONE else View.VISIBLE
         val base = addressValue()
         findViewById<Switch>(R.id.sw_http).text = getString(R.string.sw_http, base)
         findViewById<Switch>(R.id.sw_mcp).text = getString(R.string.sw_mcp, base)

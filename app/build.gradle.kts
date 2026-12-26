@@ -92,14 +92,3 @@ android {
 // directly. this also keeps the merged manifest to just our own components.
 dependencies {
 }
-
-// bundle the cli and skill into assets so the host server can serve them for
-// bootstrapping/updates. copied from the repo root at build time to stay in sync.
-val bootstrapDir = layout.buildDirectory.dir("generated/bootstrap")
-val syncBootstrap by tasks.registering(Copy::class) {
-    from(rootProject.file("cli/mimic"))
-    from(rootProject.file("SKILL.md"))
-    into(bootstrapDir)
-}
-android.sourceSets.getByName("main").assets.srcDir(bootstrapDir)
-tasks.named("preBuild") { dependsOn(syncBootstrap) }

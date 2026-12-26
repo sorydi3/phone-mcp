@@ -45,7 +45,7 @@ def main():
 
     print("\n== http ==")
     s, b = adb.http("GET", "/healthz", "")
-    check("healthz", s == 200 and b.get("ok"), str(b))
+    check("healthz", s == 200 and b == {"ok": True}, str(b))
     s, b = adb.http("POST", "/v1/status", token)
     check("status", s == 200 and b.get("ok") and b["data"]["service_enabled"], json.dumps(b.get("data", {})))
     s, b = adb.http("POST", "/v1/dump", token, {"filter": "interactive", "format": "compact"})
@@ -63,8 +63,10 @@ def main():
     check("tools/call mimic_status", b.get("result", {}).get("isError") is False, "")
 
     print("\n== intents ==")
-    r = adb.broadcast("STATUS")
+    r = adb.broadcast("STATUS", token=token)
     check("broadcast status", bool(r and r.get("ok")), "")
+    r = adb.broadcast("STATUS")
+    check("broadcast status rejects no token", bool(r and r.get("ok") is False), "")
 
     print(f"\n{sum(results)}/{len(results)} checks passed")
     sys.exit(0 if all(results) else 1)

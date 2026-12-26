@@ -27,7 +27,8 @@ object Cmd {
 
 // the authorization class of each command. medium granularity: typing and screen
 // capture are split from generic input because they are more sensitive. status and
-// pair are exempt (no class) -- a client needs them to bootstrap and check state.
+// pair are exempt (no class) -- a client needs them to pair and check state. status
+// still needs a token; only pair works without one.
 object ActionClass {
     const val READ = "read"
     const val INTERACT = "interact"
@@ -80,7 +81,7 @@ object Actions {
     fun shortName(action: String?): String = (action ?: "").removePrefix(PREFIX)
 }
 
-// the localhost host surface (rest + mcp) binds loopback only.
+// the host surface (rest + mcp) binds loopback, or a tailscale address (see Net).
 object Host {
     const val ADDR = "127.0.0.1"
     const val PORT = 8473

@@ -270,12 +270,6 @@ def set_approval(value):
     ensure_switch("fine-grained permissions", value)
 
 
-def set_auth(value):
-    """toggle the 'require authentication' switch (general tab)."""
-    select_tab("general")
-    ensure_switch("require authentication", value)
-
-
 def set_master(value):
     """toggle the global 'enable mimic' kill switch (general tab); off disables
     every surface."""
@@ -359,7 +353,7 @@ def top_activity():
 
 
 def http_text(path):
-    """GET a static (unauthenticated) route, returning (status, body text)."""
+    """GET a route with no token header, returning (status, body text)."""
     req = urllib.request.Request(BASE + path, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=5) as r:

@@ -36,6 +36,7 @@
 - [x] app reconciles the host server with prefs on resume (fix found by e2e)
 - [x] compact format sanitizes whitespace in labels (fix found by e2e)
 - [x] http surface serves the cli + SKILL for bootstrap/update (`mimic update`)
+      (removed in the fork's slice 1)
 - [x] activity launcher (LAUNCH) on all surfaces + cli `launch` + mcp mimic_launch
 
 ## milestone 3: screenshot, output, pairing controls (done; verified on device)
@@ -68,8 +69,9 @@
 
 ## milestone 5: bind interface, copy ux, package listing (done; verified on device)
 
-- [x] configurable http/mcp bind interface (loopback, a lan address, or 0.0.0.0);
-      the server rebinds live and falls back to loopback if an address is gone
+- [x] configurable http/mcp bind interface; the server rebinds live and falls back to
+      loopback if an address is gone (limited to loopback or tailscale in the fork's
+      slice 1)
 - [x] ui copies the code/token on reveal and the address on demand; lists clients
       live; flags a non-loopback bind as network-exposed
 - [x] `packages` lists launchable apps (package, label, component) over cli, mcp,
@@ -82,7 +84,7 @@
 
 ## milestone 6: per-token fine-grained authorization (done; verified on device)
 
-- [x] global "require approval" toggle (default off; current behavior preserved)
+- [x] global "require approval" toggle (on by default since the fork's slice 1)
 - [x] per-token mode (ask | allow-all); paired clients default to ask, legacy to
       allow-all (headless clients cannot answer prompts)
 - [x] action classes (medium): read, interact, type, launch, screenshot, packages;
@@ -154,6 +156,21 @@
       (HostService self-stops + removes the notification on a surfaceless start)
 - [x] docs updated (requirements R7.6, design, readme) + python e2e (kill switch
       disables intents + http + notification, then restores them)
+
+## fork slice 1: safe defaults (code complete; not yet built or run on a device)
+
+see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
+
+- [x] approval on by default
+- [x] auth cannot be disabled: toggle removed, every command needs a valid token
+- [x] bind allowlist (loopback or 100.64.0.0/10), enforced in `AppState` and again in
+      `HostService` before binding
+- [x] token accepted only in the `x-mimic-token` header
+- [x] unauthenticated cli/skill/index routes and `mimic update` removed; `/healthz`
+      returns only `{"ok":true}`
+- [x] intents `STATUS` needs a token
+- [x] docs and python e2e updated
+- [ ] build, lint, and e2e on a host with the android sdk and a device
 
 ## backlog
 

@@ -146,7 +146,7 @@ send_intents() {
 }
 
 cmd_status() {
-    [ "$TRANSPORT" = http ] && need_token
+    need_token
     [ -f "$ID_FILE" ] && echo "mimic: this client id: $(cat "$ID_FILE") (revoke in the app)" >&2
     send STATUS
 }
@@ -165,22 +165,6 @@ cmd_set_token() {
     [ -n "$_t" ] || { printf 'paste token: ' >&2; read -r _t; }
     save_token "$_t" ""
     echo "mimic: token saved to $TOKEN_FILE"
-}
-
-# re-download this script from the host server (served unauthenticated). default
-# destination is this script's own path. needs curl and the http surface on.
-cmd_update() {
-    have curl || die "update needs curl"
-    _dest="${1:-$0}"
-    _url="http://$HOST/cli/mimic"
-    _tmp="$_dest.new.$$"
-    if curl -sS -f "$_url" -o "$_tmp" 2>/dev/null; then
-        chmod +x "$_tmp" 2>/dev/null || true
-        mv "$_tmp" "$_dest" && echo "mimic: updated $_dest from $_url"
-    else
-        rm -f "$_tmp"
-        die "could not fetch $_url (is the http surface on?)"
-    fi
 }
 
 # pair: exchange a one-time code (shown in the app after "start pairing") for a
@@ -500,7 +484,6 @@ transport: $TRANSPORT (http host $HOST; intents via $AM)
 setup (start pairing in the app first to get a code):
   mimic pair [CODE] [LABEL]   exchange a one-time code for a per-client token
   mimic set-token [TOKEN]     save a legacy token revealed in the app (manual path)
-  mimic update [DEST]         re-download this script from the host server
   mimic status                service enabled? which surfaces are on?
 
 view (filter/query run on-device to keep output small):
@@ -551,7 +534,6 @@ case "$cmd" in
     status) cmd_status "$@" ;;
     pair) cmd_pair "$@" ;;
     set-token) cmd_set_token "$@" ;;
-    update) cmd_update "$@" ;;
     dump|view) cmd_view "$@" ;;
     find) cmd_find "$@" ;;
     tap) cmd_tap "$@" ;;

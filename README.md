@@ -13,8 +13,8 @@ driving an Android device from a script or agent usually means slow screenshots,
 - **on-device tree filtering and naming**: dump the active window as JSON or compact tab-separated rows, combine `interactive`, `visible`, and `text` filters or regex queries on-device, and inherit labels from child `TextView`s so clickable rows stay named.
 - **stateless UI interaction**: tap, long-press, swipe, click by text or resource-id, set text, scroll until a node appears, wait for elements, list and launch apps, or capture a fallback screenshot.
 - **three independent surfaces**: reach the same command core over Android broadcast intents (`am` / `termux-am` / `adb`), a local HTTP REST API (`/v1/<cmd>`), or a built-in streamable HTTP MCP server (`/mcp`).
-- **per-client tokens and fine-grained prompts**: pair clients with one-time 6-digit codes, revoke individual tokens from the app, and optionally prompt per `(client, action class, app)` with remember scopes.
-- **self-contained POSIX CLI and agent skill**: bootstrap the zero-dependency `mimic` shell CLI and [SKILL.md](SKILL.md) directly from the running HTTP surface (`curl .../cli/mimic`, `mimic update`).
+- **per-client tokens and fine-grained prompts**: pair clients with one-time 6-digit codes, revoke individual tokens from the app, and approve on-device per `(client, action class, app)` with remember scopes (on by default).
+- **self-contained POSIX CLI and agent skill**: copy the zero-dependency `mimic` shell CLI ([cli/mimic](cli/mimic)) and [SKILL.md](SKILL.md) from this repo.
 
 ## quick start
 
@@ -25,10 +25,10 @@ sha256sum -c SHA256SUMS --ignore-missing
 adb install -r mimic-*.apk
 ```
 
-open **mimic**, enable the accessibility service in system settings, turn on **local http** (plus **mcp** or **intents** as needed) on the **surfaces** tab, and tap **start pairing** on **clients**. then bootstrap the CLI and run your first screen dump (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first):
+open **mimic**, enable the accessibility service in system settings, turn on **local http** (plus **mcp** or **intents** as needed) on the **surfaces** tab, and tap **start pairing** on **clients**. then copy the CLI from a checkout of this repo and run your first screen dump (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first). the dump waits for you to approve it on the device:
 
 ```sh
-curl -s http://127.0.0.1:8473/cli/mimic -o mimic && chmod +x mimic
+cp cli/mimic ./mimic && chmod +x mimic
 ./mimic pair <code>
 ./mimic status
 ./mimic --pretty dump --filter interactive,visible --format compact
@@ -61,7 +61,7 @@ CLI / curl / MCP / am  ->  token + permission gate  ->  MimicService (Accessibil
                               or exported broadcast)       scroll, launch, screenshot)
 ```
 
-two independent gates protect the device: Android's system accessibility toggle and per-client secret tokens stored in app-private storage. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default (LAN or `0.0.0.0` binds are opt-in and flagged in the UI). turning on **enable fine-grained permissions** adds per-`(token, action class, target app)` approval overlays over the foreground app.
+three gates protect the device: Android's system accessibility toggle, per-client secret tokens stored in app-private storage (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is a Tailscale one (`100.64.0.0/10`), flagged in the UI because it is plain HTTP inside the tailnet; LAN and all-interface binds are refused. **enable fine-grained permissions**, on by default, shows per-`(token, action class, target app)` approval overlays over the foreground app.
 
 caveats: Android rate-limits accessibility screenshots to roughly one per second, background-activity-launch restrictions can block `launch` on locked screens, and `am` broadcast results from non-shell UIDs require the HTTP surface or ADB. see [DESIGN.md](DESIGN.md) for the full HTTP, MCP, and intent protocol specification.
 

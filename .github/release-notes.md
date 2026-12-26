@@ -11,10 +11,10 @@ adb install -r mimic-*.apk
 ## quick start
 
 1. open **mimic** on Android, enable the accessibility service in system settings, and turn on the surfaces you want (`intents`, `local http`, `mcp`).
-2. tap **start pairing** in the app, then bootstrap the CLI and pair (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first):
+2. tap **start pairing** in the app, then copy the CLI from a checkout of the repo and pair (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first). approve the dump on the device when prompted:
 
 ```sh
-curl -s http://127.0.0.1:8473/cli/mimic -o mimic && chmod +x mimic
+cp cli/mimic ./mimic && chmod +x mimic
 ./mimic pair <code>
 ./mimic status
 ./mimic dump --filter interactive,visible --format compact

@@ -44,7 +44,5 @@ def token(installed):
 
 @pytest.fixture
 def approval_on(token):
-    """turn on global approval enforcement for one test, restoring off after."""
+    """make sure global approval enforcement is on. it is the default, so it stays on."""
     adb.set_approval(True)
-    yield
-    adb.set_approval(False)

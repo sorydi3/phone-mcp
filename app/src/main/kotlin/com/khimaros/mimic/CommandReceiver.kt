@@ -42,20 +42,16 @@ class CommandReceiver : BroadcastReceiver() {
         val action = Actions.shortName(intent.action)
 
         // pairing is intent-specific and unauthenticated (it is how a client
-        // obtains the token); status is unauthenticated too.
+        // obtains the token). everything else, status included, needs a valid token.
         if (action == Cmd.PAIR) {
             val rec = TokenStore.redeem(ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), get(Extras.LABEL))
                 ?: return AUTH_FAILED to envelope(Commands.Result(false, null, "invalid or expired pairing code"))
             val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label)
             return OK to envelope(Commands.Result(true, data, null))
         }
-        if (action == Cmd.STATUS) return OK to envelope(Commands.run(ctx, action, get))
 
-        // auth on: a valid token is required; auth off: run anonymously.
-        val record = if (AppState.requireAuth(ctx)) {
-            TokenStore.find(ctx, get(Extras.TOKEN))
-                ?: return AUTH_FAILED to envelope(Commands.Result(false, null, "unauthorized: bad or missing token"))
-        } else null
+        val record = TokenStore.find(ctx, get(Extras.TOKEN))
+            ?: return AUTH_FAILED to envelope(Commands.Result(false, null, "unauthorized: bad or missing token"))
 
         val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_INTENTS_MS)
         return (if (result.ok) OK else GENERIC_ERROR) to envelope(result)

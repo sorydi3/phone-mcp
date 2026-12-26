@@ -346,7 +346,6 @@ def capture_live_frames(dev: AdbDevice, frames_dir: pathlib.Path, host_port: int
     try:
         # configure general state cleanly and turn on all surfaces.
         select_tab(dev, "general")
-        ensure_switch(dev, "require authentication", True)
         ensure_switch(dev, "fine-grained permissions", True)
         ensure_switch(dev, "restart surfaces on boot", False)
         ensure_switch(dev, "enable mimic", True)

@@ -11,9 +11,9 @@ import org.json.JSONObject
 // 202 with no body. enough for request/response tool use by an mcp client.
 object Mcp {
 
-    // returns (http status line, response body). the record (null when auth is off)
+    // returns (http status line, response body). the verified token's record
     // authorizes tool calls.
-    fun handle(ctx: Context, body: String, record: TokenStore.Record?): Pair<String, String> {
+    fun handle(ctx: Context, body: String, record: TokenStore.Record): Pair<String, String> {
         val req = try {
             JSONObject(body)
         } catch (_: Exception) {
@@ -41,7 +41,7 @@ object Mcp {
             .put("serverInfo", JSONObject().put("name", Host.SERVER_NAME).put("version", Host.VERSION))
     }
 
-    private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record?): JSONObject {
+    private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record): JSONObject {
         val name = params?.optString("name") ?: ""
         val action = TOOL_ACTION[name]
             ?: return toolResult("unknown tool: $name", isError = true)

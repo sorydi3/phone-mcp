@@ -155,7 +155,6 @@ data class Palette(
         )
         private val COMPACT_BUTTONS = intArrayOf(R.id.copy_address)
         private val SWITCH_IDS = intArrayOf(
-            R.id.sw_auth,
             R.id.sw_approval,
             R.id.sw_boot,
             R.id.sw_master,

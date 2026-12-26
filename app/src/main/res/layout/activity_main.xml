@@ -95,14 +95,6 @@
                     android:layout_marginBottom="10dp">
 
                     <Switch
-                        android:id="@+id/sw_auth"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="@string/auth"
-                        android:textColor="@color/fg"
-                        android:paddingVertical="6dp" />
-
-                    <Switch
                         android:id="@+id/sw_approval"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -295,10 +287,10 @@
                     </LinearLayout>
 
                     <TextView
-                        android:id="@+id/lan_warning"
+                        android:id="@+id/bind_warning"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="@string/lan_warning"
+                        android:text="@string/bind_warning"
                         android:textColor="@color/warn"
                         android:paddingTop="10dp"
                         android:visibility="gone" />

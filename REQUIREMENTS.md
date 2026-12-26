@@ -17,9 +17,9 @@ of capabilities to external automation, over one or more local surfaces:
 
 nothing else: no notification reading, and no contact, phone, or storage access.
 the one networking facility is a local http server, bound to loopback (127.0.0.1)
-by default so data stays on-device; the user may opt to bind a chosen network
-interface (or all interfaces) to reach it from another machine, still gated by the
-token. the permission surface stays as small as the accessibility framework and
+by default so data stays on-device; the user may opt to bind the device's tailscale
+address to reach it from another machine on the tailnet, still gated by the token.
+it never binds a lan address or all interfaces. the permission surface stays as small as the accessibility framework and
 that local server require.
 
 ## R1 view
@@ -92,10 +92,11 @@ that local server require.
   - **http**: a token-gated rest api (`/v1/<cmd>`), json in/out.
   - **mcp**: an in-app model context protocol server (streamable http, json-rpc)
     on the same port (`/mcp`), exposing the commands as mcp tools.
-- R3.1a the http/mcp server binds loopback (127.0.0.1) by default. the user may
-  choose another interface address, or all interfaces (0.0.0.0), to reach it from
-  another machine; the server rebinds on change and the token still gates every
-  request. action results returned to mcp clients are unambiguous: a clear
+- R3.1a the http/mcp server binds loopback (127.0.0.1) by default. the only other
+  address it may bind is an ipv4 address in tailscale's range (100.64.0.0/10), to
+  reach it from another machine; this is enforced in code, not only in the ui, and
+  anything else falls back to loopback. the server rebinds on change and the token
+  still gates every request. action results returned to mcp clients are unambiguous: a clear
   affirmative on success, the error text with isError on failure.
 - R3.2 the intents result must survive `am`/`termux-am` output parsing and need
   no storage permission; the localhost surfaces return plain json.
@@ -111,7 +112,11 @@ that local server require.
   this is the first, non-bypassable gate.
 - R4.2 every command on every surface must carry a secret token. requests without
   a valid token are rejected, so other apps on the device cannot read the screen
-  or inject input (the localhost socket is reachable by any local app).
+  or inject input (the localhost socket is reachable by any local app). this
+  cannot be turned off, and covers status. the only exceptions are redeeming a
+  pairing code and a liveness check (`/healthz`) that returns only `{"ok":true}`.
+- R4.2a over http the token is accepted only in the `x-mimic-token` header, never in
+  the url, where it would leak into logs and history.
 - R4.3 tokens are per-client: each client holds its own secret, so one can be
   revoked without disturbing the others. a client obtains a token two ways:
   - **pairing**: the user taps "start pairing" in the app, which opens an
@@ -136,9 +141,8 @@ that local server require.
   termux-am/am) and stores the token mode 600.
 - R5.2 a `SKILL.md` documenting the surfaces, the cli, and mcp client config, with
   explicit guidance on using filtering/query to minimize context for agents.
-- R5.3 the http surface serves the cli and `SKILL.md` (unauthenticated) so a
-  client can bootstrap (`curl .../cli/mimic`) or self-update (`mimic update`); the
-  served copies are bundled from the repo at build time so they match the source.
+- R5.3 the cli and `SKILL.md` are distributed from the repo. the app does not serve
+  them, so an unauthenticated client learns nothing from the port.
 
 ## R6 build and test
 
@@ -160,8 +164,8 @@ that local server require.
 - R7.4 the ui lists active clients (label, id, kind) and updates live as clients
   pair; it copies the code and token to the clipboard when shown and the bind
   address on demand, so the common path needs no manual selection.
-- R7.5 the bind interface is chosen in the ui from loopback, each detected lan
-  address, or all interfaces; a non-loopback choice is flagged as network-exposed.
+- R7.5 the bind interface is chosen in the ui from loopback and each detected
+  tailscale address; a non-loopback choice is flagged as plain http on the tailnet.
 - R7.6 the general tab offers a global kill switch that disables every surface at
   once (the intents receiver and the http/mcp server) and restores them when turned
   back on; it is kept in sync with the per-surface toggles. while the server runs it
@@ -170,9 +174,9 @@ that local server require.
 
 ## R8 authorization (fine-grained, per-token)
 
-- R8.1 an optional global "fine-grained permissions" mode, off by default (the
-  token is then the only gate). when on, every command is authorized per token
-  before it runs.
+- R8.1 a global "fine-grained permissions" mode, on by default: every command is
+  authorized per token before it runs, so a fresh install cannot be driven by a
+  token alone. the user may turn it off (the token is then the only gate).
 - R8.2 authorization is keyed by (token, action class, target app). classes:
   read (dump/find/wait), interact (tap/long-press/swipe/click/scroll/global), type
   (set-text), launch, screenshot, packages; status and pair are exempt. the target
