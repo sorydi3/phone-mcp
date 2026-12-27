@@ -27,8 +27,13 @@ import java.security.MessageDigest
 object Storage {
     class NotSaved : RuntimeException("could not save the change to storage")
 
-    // the clients, and the rules of each by its id. never modified, only replaced.
-    data class State(val clients: List<TokenStore.Record>, val rules: Map<String, List<Permissions.Rule>>)
+    // the clients, the rules of each by its id, and the user's changes to the blocklist.
+    // never modified, only replaced.
+    data class State(
+        val clients: List<TokenStore.Record>,
+        val rules: Map<String, List<Permissions.Rule>>,
+        val blocks: Blocklist.Edits,
+    )
 
     // a change that would give access. a later change to the same subject of the same
     // client replaces it, even while it is being saved, and so does a later denial that
@@ -63,7 +68,7 @@ object Storage {
 
     private const val VERSION = 1
     private const val DIGEST_CHARS = 64  // sha-256 in hex
-    private val EMPTY = State(emptyList(), emptyMap())
+    private val EMPTY = State(emptyList(), emptyMap(), Blocklist.Edits())
 
     // the preference files that had the clients and their rules before there was StateFile.
     // they are never read: that they are there is all that counts, and only without a
@@ -343,6 +348,7 @@ object Storage {
         for ((id, list) in state.rules) rules.put(id, Permissions.encode(list))
         val json = JSONObject().put("version", VERSION)
             .put("clients", TokenStore.encode(state.clients)).put("rules", rules)
+            .put(Blocklist.KEY, Blocklist.encode(state.blocks))
             .toString().toByteArray(Charsets.UTF_8)
         return (digest(json) + "\n").toByteArray(Charsets.UTF_8) + json
     }
@@ -360,7 +366,7 @@ object Storage {
         Permissions.requireDistinct(rules)
         val clients = TokenStore.decode(all.getJSONArray("clients"))
         TokenStore.requireDistinct(clients)
-        return State(clients, rules)
+        return State(clients, rules, Blocklist.decode(all))
     }
 
     private fun digest(bytes: ByteArray): String =

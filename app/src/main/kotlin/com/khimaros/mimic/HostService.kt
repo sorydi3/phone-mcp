@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -273,7 +274,8 @@ class HostService : Service() {
         val args = if (req.body.isBlank()) JSONObject() else parseJsonObject(req.body)
             ?: return respond(client, "400 Bad Request", error("malformed json: expected an object"))
         val get = { k: String -> req.query[k] ?: if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
-        val result = Commands.runGuarded(this, cmd, get, record, Defaults.PROMPT_TIMEOUT_HTTP_MS, permit)
+        val promptBy = SystemClock.uptimeMillis() + Defaults.PROMPT_TIMEOUT_HTTP_MS
+        val result = Commands.runGuarded(this, cmd, get, record, promptBy, permit)
         val data = result.data
         if (result.ok && data is ByteArray) {
             respondBytes(client, "200 OK", data, imageMime(get(Extras.FORMAT)), permit)

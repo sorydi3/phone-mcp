@@ -127,6 +127,7 @@ data class Palette(
         root.findViewById<View>(R.id.prompt_card)?.let { styleCard(it) }
         root.findViewById<TextView>(R.id.prompt_title)?.setTextColor(fg)
         root.findViewById<TextView>(R.id.prompt_text)?.setTextColor(accent)
+        root.findViewById<TextView>(R.id.prompt_intent)?.setTextColor(fg)
         for (id in PROMPT_RADIOS) {
             root.findViewById<RadioButton>(id)?.let { styleRadio(it) }
         }
@@ -152,6 +153,7 @@ data class Palette(
             R.id.grant_overlay,
             R.id.legacy_token,
             R.id.clear_paired,
+            R.id.block_add,
         )
         private val COMPACT_BUTTONS = intArrayOf(R.id.copy_address)
         private val SWITCH_IDS = intArrayOf(
@@ -162,7 +164,7 @@ data class Palette(
             R.id.sw_http,
             R.id.sw_mcp,
         )
-        private val TAB_IDS = intArrayOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients)
+        private val TAB_IDS = intArrayOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked)
         private val PROMPT_RADIOS = intArrayOf(R.id.scope_once, R.id.scope_this_app, R.id.scope_all)
 
         fun of(ctx: Context): Palette {

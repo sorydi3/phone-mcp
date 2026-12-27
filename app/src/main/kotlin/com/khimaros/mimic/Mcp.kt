@@ -1,6 +1,7 @@
 package com.khimaros.mimic
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,7 +45,8 @@ object Mcp {
             ?: return toolResult("unknown tool: $name", isError = true)
         val args = params?.optJSONObject("arguments") ?: JSONObject()
         val get = { k: String -> if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
-        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_HTTP_MS, permit)
+        val promptBy = SystemClock.uptimeMillis() + Defaults.PROMPT_TIMEOUT_HTTP_MS
+        val result = Commands.runGuarded(ctx, action, get, record, promptBy, permit)
         val data = result.data
         if (result.ok && data is ByteArray) {
             return imageResult(data, get(Extras.FORMAT))
@@ -174,7 +176,7 @@ object Mcp {
             schema(emptyList(), mapOf(
                 "query" to prop("string", "filter by package or label substring"),
                 "fuzzy" to prop("boolean", "approximate (edit-distance) match, tolerating typos")))),
-        tool("mimic_launch", "launch an app or activity (by package, component, or action/uri); with wait=true, block until the app is foreground",
+        tool("mimic_launch", "launch an app (by package, or a component from mimic_packages); with wait=true, block until the app is foreground. any other component, action, or uri is put to the user for approval every time",
             schema(emptyList(), mapOf(
                 "package" to prop("string", "launch this app's main activity"),
                 "component" to prop("string", "explicit 'pkg/.Activity'"),

@@ -200,6 +200,30 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] follow-up: make the security settings (surface toggles, the kill switch above all,
       approval, bind address) durable too
 
+## fork slice 2: blocked apps and password fields (code complete; not yet built or run on a device)
+
+- [x] blocklist above modes, grants, and the approval switch; checked at admission and right
+      before every act, read, and screenshot, against every window on screen
+- [x] seeded with authenticators, password managers, and es/eu banks; edited only in the ui,
+      saved in `access.json`
+- [x] mimic takes no input from clients on its own screen
+- [x] password fields masked in every output and query; typing and screenshots refused
+- [x] static checks, debug hooks, e2e tests, and docs
+- [x] commands on the screen bound to the app they were authorized for, also after an approval
+      and between the steps of a long command
+- [x] intents other than an app's launcher entry always ask, with the full intent shown
+- [x] review findings: keyboard, "paste", and stale nodes for passwords; taps that open a blocked
+      app; incomplete window lists; screenshots during a change; names in errors
+- [x] re-review findings: launch by package goes to the launcher entry, never `CATEGORY_INFO`;
+      gestures and prompts exclude each other; blocked before "too long"; a waiting prompt does
+      not interrupt an approved command
+- [x] third review findings: a gesture keeps prompts away until it has really ended; one deadline
+      for the line and the prompt; a prompt is not taken for mimic's own screen; own token masked
+- [x] final review findings: a scroll whose finger was not lifted counts as a gesture that has not
+      ended; over intents, default durations and scroll steps count towards the broadcast window
+- [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
+- [ ] check the seeded package names against the play store (see how sure each is in DESIGN.md)
+
 ## backlog
 
 - mcp sse / streaming responses and session ids (currently request/response only).

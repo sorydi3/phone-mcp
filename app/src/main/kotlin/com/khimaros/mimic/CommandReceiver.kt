@@ -3,6 +3,7 @@ package com.khimaros.mimic
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.util.Base64
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -18,10 +19,12 @@ class CommandReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
         val ctx = context.applicationContext
-        val arrival = Access.Arrival()  // before queueing: time spent waiting counts
+        // both before queueing: time spent waiting counts.
+        val arrival = Access.Arrival()
+        val arrived = SystemClock.uptimeMillis()
         EXECUTOR.execute {
             val reply = try {
-                handle(ctx, intent, arrival)
+                handle(ctx, intent, arrival, arrived)
             } catch (t: Throwable) {
                 failure(GENERIC_ERROR, t.message ?: t.toString())
             }
@@ -53,17 +56,25 @@ class CommandReceiver : BroadcastReceiver() {
     // throws Access.Revoked if the surface was switched off since the request arrived,
     // even if it is on again, or if the client was revoked; the broadcast then finishes
     // with that error.
-    private fun handle(ctx: Context, intent: Intent, arrival: Access.Arrival): Reply {
+    private fun handle(ctx: Context, intent: Intent, arrival: Access.Arrival, arrived: Long): Reply {
         // a broadcast can already be on its way when the receiver is disabled.
         val permit = arrival.permit(ctx, Surface.INTENTS)
             ?: return failure(GENERIC_ERROR, "intents surface disabled")
+        // what is left of the broadcast window. android may kill the app if it is overrun.
+        val endBy = arrived + Defaults.INTENTS_WINDOW_MS
+        val left = { endBy - SystemClock.uptimeMillis() }
+        if (left() <= 0) return failure(GENERIC_ERROR, "timed out behind other commands; nothing was done")
+        // read when the command gets there, so after any wait for approval. longer waits and
+        // gestures need the http surface. a wait is cut short here; a gesture would then be a
+        // different one, so MimicService refuses it, by endBy, right before it is dispatched.
         val get = { k: String ->
             val v = intent.getStringExtra(k)
-            // keep a wait under the broadcast window so the receiver does not anr;
-            // longer waits need the http surface.
-            if (k == Extras.TIMEOUT && v != null)
-                minOf(v.toDoubleOrNull() ?: Defaults.WAIT_INTENTS_MAX_S, Defaults.WAIT_INTENTS_MAX_S).toString()
-            else v
+            when (k) {
+                Extras.TIMEOUT -> minOf(
+                    v?.toDoubleOrNull() ?: Defaults.WAIT_INTENTS_MAX_S, Defaults.WAIT_INTENTS_MAX_S, left() / 1000.0,
+                ).toString()
+                else -> v
+            }
         }
         val action = Actions.shortName(intent.action)
 
@@ -81,7 +92,8 @@ class CommandReceiver : BroadcastReceiver() {
             ?: return failure(AUTH_FAILED, "unauthorized: bad or missing token")
 
         val client = permit.forClient(ctx, record)
-        val result = Commands.runGuarded(ctx, action, get, record, Defaults.PROMPT_TIMEOUT_INTENTS_MS, client)
+        val promptBy = arrived + Defaults.PROMPT_TIMEOUT_INTENTS_MS
+        val result = Commands.runGuarded(ctx, action, get, record, promptBy, client, endBy)
         return Reply(if (result.ok) OK else GENERIC_ERROR, envelope(result), client)
     }
 

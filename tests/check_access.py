@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""static checks on two authorization guarantees, for hosts without a device: a change to
-who may do what is on disk before it is reported as done, and a launch starts only the app
-it was authorized for. they read the source, so they show how it is written and not that it
-works: the device tests are test_revocation_survives_a_crash and those after it in
-test_e2e.py."""
+"""static checks on authorization guarantees, for hosts without a device: a change to who
+may do what is on disk before it is reported as done, a launch starts only the app it was
+authorized for, a command on the screen acts only on the app it was authorized for, blocked
+apps are out of reach, and passwords are masked. they read the source, so they show how it
+is written and not that it works: the device tests are test_revocation_survives_a_crash and
+those after it in test_e2e.py."""
 
 import pathlib
 import re
@@ -67,8 +68,12 @@ class DurableChangesTest(unittest.TestCase):
         self.assertIn("TokenStore.encode(state.clients)", encode)
         self.assertIn("Permissions.encode(list)", encode)
         tokens = source("TokenStore.kt")
-        self.assertIn("Storage.State(s.clients.filterNot { it.id == id }, s.rules - id)", body(tokens, "drop"))
-        self.assertIn("Storage.State(emptyList(), emptyMap())", body(tokens, "beginClear"))
+        self.assertIn("s.copy(clients = s.clients.filterNot { it.id == id }, rules = s.rules - id)", body(tokens, "drop"))
+        self.assertIn("it.copy(clients = emptyList(), rules = emptyMap())", body(tokens, "beginClear"))
+        # a new state is only made from an old one, so that none loses the blocklist.
+        for path in SRC.glob("*.kt"):
+            if path.name != "Storage.kt":
+                self.assertNotRegex(source(path.name), r"\bState\(emptyList|Storage\.State\(", path.name)
 
     def test_disk_is_first_read_off_the_main_thread_and_without_the_lock(self):
         storage = source("Storage.kt")
@@ -243,7 +248,7 @@ class DurableChangesTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?<!fun )\bread\(ctx\)", storage)), 2)
         # saved clients that are ambiguous count as damaged.
         self.assertOrder(body(storage, "decode"), "TokenStore.decode(", "TokenStore.requireDistinct(clients)",
-                         "return State(clients, rules)")
+                         "return State(clients, rules, Blocklist.decode(all))")
         self.assertIn("check(records.map { it.id }.toSet().size == records.size)", tokens)
 
     def test_late_result_does_not_replace_a_newer_credential(self):
@@ -338,6 +343,8 @@ class DurableChangesTest(unittest.TestCase):
 
 
 class LaunchTargetTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
     def setUp(self):
         self.text = source("Commands.kt")
 
@@ -352,7 +359,7 @@ class LaunchTargetTest(unittest.TestCase):
         self.assertEqual(self.text.count("resolveLaunch("), 2)  # the function and its call
         guarded = body(self.text, "runGuarded")
         self.assertIn("resolveLaunch(ctx, get)", guarded)
-        self.assertIn("val target = launch?.target ?: targetOf(cls)", guarded)
+        self.assertIn("(launch?.target ?: targetOf(cls)).also { requireUnblocked(ctx, cls, it) }", guarded)
         self.assertIn("start(ctx, launch, get)", guarded)
         self.assertEqual(self.text.count("startActivity("), 1)
         self.assertIn("val intent = launch.intent", body(self.text, "start"))
@@ -363,15 +370,353 @@ class LaunchTargetTest(unittest.TestCase):
     def test_mismatch_is_refused_and_the_rest_is_bound_to_the_target(self):
         resolve = body(self.text, "resolveLaunch")
         self.assertRegex(resolve, r"pkg != component\.packageName\)\n\s+throw IllegalArgumentException")
-        self.assertIn("Launch(component.packageName, Intent().setComponent(component))", resolve)
-        self.assertIn("Launch(pkg, intent.setPackage(pkg))", resolve)
-        self.assertIn("Launch(found.packageName, intent.setComponent(found))", body(self.text, "resolveImplicit"))
+        self.assertIn("asked(ctx, component.packageName, Intent().setComponent(component))", resolve)
+        self.assertIn("asked(ctx, pkg, intent.setPackage(pkg))", resolve)
+        self.assertIn("asked(ctx, found.packageName, intent.setComponent(found))", body(self.text, "resolveImplicit"))
+
+    def test_only_a_launcher_entry_starts_without_the_user_seeing_the_intent(self):
+        resolve = body(self.text, "resolveLaunch")
+        # the two that do not go through asked(): what the app offers to launchers.
+        self.assertOrder(resolve, "if (component in launcherEntries(ctx, component.packageName))",
+                         "Launch(component.packageName, launcherEntry(component))", "else asked(")
+        self.assertIn("launcherEntries(ctx, pkg).firstOrNull()?.let { Launch(pkg, launcherEntry(it)) }", resolve)
+        self.assertEqual(len(re.findall(r"\bLaunch\(", resolve + body(self.text, "resolveImplicit"))), 4)
+        self.assertIn("Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)",
+                      body(self.text, "launcherEntries"))
+        # android's own prefers CATEGORY_INFO.
+        for path in SRC.glob("*.kt"):
+            self.assertNotIn("getLaunchIntentForPackage", source(path.name), path.name)
+        # a blocked app is refused before anything about the intent can be.
+        self.assertOrder(body(self.text, "asked"), "if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)",
+                         "Launch(target, intent, shown = describe(intent))")
+        # whatever the mode, the grants, or the approval switch say.
+        self.assertOrder(body(self.text, "runGuarded"), "AppState.requireApproval(ctx)", "Permissions.decision(",
+                         "launch.shown != null",
+                         "if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided")
+        # all of it is shown, and the answer is not remembered.
+        describe = body(self.text, "describe")
+        for part in ("intent.action", "intent.dataString", "intent.`package`", "intent.component", "plain(it)",
+                     "require(text.length <= Defaults.INTENT_SHOWN_MAX)"):
+            self.assertIn(part, describe)
+        self.assertNotRegex(describe, r"take\(|substring|ellipsi")
+        self.assertIn("promptPermission(record.label, record.id, cls, target, shown, promptBy)", body(self.text, "ask"))
+        prompt = body(source("MimicService.kt"), "showPrompt")
+        self.assertIn("getString(R.string.prompt_intent_fmt, intent)", prompt)
+        self.assertRegex(prompt, r"intent != null \|\| .* -> Permissions\.Scope\.ONCE\n")
 
     def test_chooser_is_refused(self):
         # what android would start is not among the matches, so there is no intent to start.
         self.assertRegex(body(self.text, "resolveImplicit"),
                          r"if \(found == null \|\| found !in matches\)\n\s+return Launch\(\"\(intent\)\", null, ")
         self.assertIn("val intent = launch.intent ?: return fail(", body(self.text, "start"))
+
+
+class BlocklistTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_seed(self):
+        seed = re.findall(r'(?m)^        "([^"]+)" to "', source("Blocklist.kt"))
+        self.assertEqual(len(seed), len(set(seed)))
+        for pkg in seed:
+            self.assertRegex(pkg, r"^[A-Za-z]\w*(\.[A-Za-z]\w*)+$")
+        # one of each kind that must be there.
+        for pkg in ("com.google.android.apps.authenticator2", "com.x8bit.bitwarden", "com.bbva.bbvacontigo",
+                    "com.paypal.android.p2pmobile",
+                    # these two have a new app, and the old one may still be installed.
+                    "es.unicajabanco.app", "es.univia.unicajamovil", "com.rsi.nba", "com.rsi"):
+            self.assertIn(pkg, seed)
+        # the docs say of each how sure it is.
+        design = (SRC.parents[6] / "DESIGN.md").read_text(encoding="utf-8")
+        for pkg in seed:
+            self.assertIn(f"`{pkg}`", design)
+
+    def test_checked_before_grants_and_again_before_a_launch(self):
+        commands = source("Commands.kt")
+        # it is outside what depends on approval, the mode, or the grants.
+        self.assertOrder(body(commands, "runGuarded"), "requireUnblocked(ctx, cls, it)",
+                         "AppState.requireApproval(ctx)", "Permissions.decision(")
+        # the very name that prompts and errors have in them, and then the screen.
+        self.assertOrder(body(commands, "requireUnblocked"),
+                         "if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)",
+                         "requireAllowed(target)")
+        self.assertOrder(body(commands, "start"), "if (Blocklist.blocks(ctx, launch.target)) return fail(Blocklist.ERROR)",
+                         "launch.problem", "startActivity(")
+        self.assertIn('ERROR = "blocked"\n', source("Blocklist.kt"))
+
+    def test_blocked_app_is_never_named(self):
+        # it may be blocked, or have come and gone, after the first check.
+        commands, service = source("Commands.kt"), source("MimicService.kt")
+        self.assertOrder(body(commands, "denied"), "if (Blocklist.blocks(ctx, target)) fail(Blocklist.ERROR)",
+                         "targetLabel(target)")
+        self.assertEqual(commands.count("targetLabel(target)"), 1)
+        self.assertIn('if (Blocklist.blocks(ctx, launch.target)) fail(Blocklist.ERROR) else fail("launch failed: ',
+                      body(commands, "start"))
+        self.assertOrder(body(service, "promptPermission"), "screen.tryLock(",
+                         "if (Blocklist.blocks(this, target)) throw", "showPrompt(")
+        # what a refusal says is fixed, whatever is on screen.
+        for path in SRC.glob("*.kt"):
+            for said in re.findall(r"(?<!class )\bRefused\((.*?)\)", source(path.name)):
+                self.assertRegex(said, r"^Blocklist\.([A-Z]+_)?ERROR$", path.name)
+        for name, text in re.findall(r"const val (\w*ERROR) = (.*)", source("Blocklist.kt")):
+            self.assertRegex(text, r'^"[^"$]*"$', name)
+
+    def test_checked_right_before_every_act_and_read(self):
+        service = source("MimicService.kt")
+        for name, check, act in (
+            ("swipe", "requireSteady(app, x1, y1, x2, y2, press = true, meanwhile)", "dispatchSync("),
+            ("dragHold", "requireSteady(app, x1, y1, x2, y2, press = false)", "dispatchSync("),
+            ("globalNav", "requireAllowed(app)", "performGlobalAction("),
+            ("clickNode", "requireClick(app, n)", "n.performAction("),
+            ("setNodeText", "requireTouchable(app)", "node.performAction("),
+            ("activeRoot", "requireAllowed(app)", "rootInActiveWindow"),
+            ("captureScreenshot", "requireCapturable(app)", "shoot("),
+            # and what these go by.
+            ("requireGesture", "requireTouchable(app)", "Blocklist.PASSWORD_ERROR"),
+            ("requireClick", "requireTouchable(app)", "Blocklist.PASSWORD_ERROR"),
+            ("requireTouchable", "allowedRoots(app)", "Blocklist.OWN_ERROR"),
+            ("requireCapturable", "allowedRoots(app)", "Blocklist.PASSWORD_ERROR"),
+        ):
+            with self.subTest(function=name):
+                self.assertOrder(body(service, name), check, act)
+        # there is no other way to act: these are all the calls there are.
+        for call, count in (("performAction(", 2), ("performGlobalAction(", 1), ("takeScreenshot(", 1),
+                            ("dispatchSync(", 4), ("dispatchGesture(", 1), ("shoot(", 2)):
+            self.assertEqual(service.count(call), count, call)
+        self.assertNotRegex(source("Commands.kt"), r"rootInActiveWindow|performAction|dispatchGesture")
+        # every window counts, and one that cannot be told is refused.
+        roots = body(service, "allowedRoots")
+        for part in ("shown.map", "rootInActiveWindow", "Blocklist.blocks(", "Blocklist.UNKNOWN_ERROR",
+                     "front == null || shown.none { it.id == active?.windowId }"):
+            self.assertIn(part, roots)
+        self.assertIn("isOwn(it) }) throw", body(service, "requireTouchable"))
+
+    def test_gestures_and_prompts_take_turns(self):
+        service = source("MimicService.kt")
+        # a gesture has the lock from its checks until it has ended.
+        self.assertRegex(body(service, "swipe"),
+                         r"return withScreen\(lasts, endBy\) \{\n\s+requireSteady\(.*\n\s+dispatchSync\(")
+        self.assertRegex(body(service, "dragHold"),
+                         r"return withScreen\(lasts \+ Defaults\.SCROLL_HOLD_MS, endBy\) \{\n\s+requireSteady\(.*\n"
+                         r"\s+val end = endOf\(lasts \+ Defaults\.SCROLL_HOLD_MS, endBy\)\n\s+val moved = dispatchSync\(")
+        self.assertRegex(body(service, "withScreen"), r"screen\.tryLock\(.*\)\) throw .*\n\s+try \{\n\s+return block\(\)\n"
+                                                      r"\s+\} finally \{\n\s+screen\.unlock\(\)\n")
+        self.assertEqual(service.count("screen.unlock()"), 2)  # there, and in promptPermission
+        # after all other checks, the app in front and the windows are looked at once more.
+        self.assertOrder(body(service, "requireSteady"), "check(screen.isHeldByCurrentThread)",
+                         "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)",
+                         "val before = requireGesture(", "meanwhile()", "requireTouchable(app)", "== before) return",
+                         "throw Blocklist.Refused(Blocklist.MOVING_ERROR)")
+        # only tests put something in between.
+        self.assertNotRegex(source("Commands.kt"), r"meanwhile|service\.(tap|longPress|swipe|scroll)\(.*\) \{")
+        # a prompt counts as up before it is shown, and until it has been taken down.
+        self.assertOrder(body(service, "promptPermission"), "check(promptTurn.isHeldByCurrentThread)",
+                         "screen.tryLock(", "if (gestureUnended() ||", "promptsUp.incrementAndGet()", "screen.unlock()",
+                         "showPrompt(",
+                         "mainHandler.post { removePrompt(); promptsUp.decrementAndGet() }")
+        self.assertEqual(len(re.findall(r"promptsUp\.\w+AndGet\(", service)), 2)
+        self.assertIn("removeViewImmediate(", body(service, "removePrompt"))
+        self.assertIn("!promptUp() &&", body(service, "awaitPromptGone"))
+        # android may replace the service meanwhile.
+        shared = service.split("companion object {", 1)[1].split("\n    }\n", 1)[0]
+        for name in ("promptTurn", "screen", "promptsUp", "unended"):
+            self.assertIn(f"private val {name} = ", shared)
+
+    def test_screen_is_not_let_go_while_a_gesture_may_still_run(self):
+        service, protocol = source("MimicService.kt"), source("Protocol.kt")
+        self.assertOrder(body(service, "swipe"), "require(durationMs <= Defaults.GESTURE_MAX_MS)",
+                         "return withScreen(lasts, endBy) {", "dispatchSync(gesture, endOf(lasts, endBy))")
+        # it waits for as long as the gesture takes, and an interrupt does not cut that short.
+        dispatch = body(service, "dispatchSync")
+        self.assertOrder(dispatch, "check(screen.isHeldByCurrentThread)", "send(gesture, ",
+                         "if (!started) return false", "awaitEnd(latch, deadline)", "unended.set(latch)",
+                         "val up = latch.count == 0L && (lifts || !ok.get())",
+                         "if (up || instance !== this) unended.compareAndSet(latch, null)")
+        self.assertIn("SystemClock.uptimeMillis() + lastsMs + Defaults.GESTURE_MARGIN_MS", body(service, "endOf"))
+        self.assertNotIn(".await(", dispatch)
+        self.assertOrder(body(service, "awaitEnd"), "while (true) {", "return latch.await(deadline - ",
+                         "catch (_: InterruptedException) {", "interrupted = true", "} finally {",
+                         "if (interrupted) Thread.currentThread().interrupt()")
+        self.assertGreater(int(re.search(r"GESTURE_MARGIN_MS = ([\d_]+)L", protocol).group(1)), 0)
+
+    def test_a_scroll_that_was_not_lifted_counts_as_unended(self):
+        service = source("MimicService.kt")
+        # completing the move does not lift the finger, and only what lifts it clears unended.
+        dispatch = body(service, "dispatchSync")
+        self.assertIn("val lifted = { latch.countDown(); unended.compareAndSet(latch, null) }", dispatch)
+        self.assertIn("{ ok.set(true); if (lifts) lifted() else latch.countDown() }", dispatch)
+        self.assertRegex(dispatch, r"fun onCancelled\(.*\) \{ lifted\(\) \}")
+        # besides that, only a service that comes or goes does.
+        self.assertEqual(service.count("unended.set(null)"), 2)
+        self.assertNotIn("unended.set(null)", dispatch)
+        # the hold is tried unless the finger is known to be up.
+        self.assertEqual(service.count("lifts = false"), 1)
+        self.assertOrder(body(service, "dragHold"), "addStroke(move)", "lifts = false)",
+                         "if (!moved && !gestureUnended()) false", "else dispatchSync(", "addStroke(hold)",
+                         "send = lift) && moved")
+
+    def test_no_gesture_outlasts_the_broadcast_window(self):
+        service, commands, receiver = source("MimicService.kt"), source("Commands.kt"), source("CommandReceiver.kt")
+        self.assertIn("val endBy = arrived + Defaults.INTENTS_WINDOW_MS\n", receiver)
+        self.assertIn("promptBy, client, endBy)", receiver)
+        # it goes by what the gesture lasts, also by default, and not by what was asked for.
+        self.assertNotIn("Extras.DURATION", receiver)
+        self.assertIn("if (end > endBy) throw OutOfTime()", body(service, "endOf"))
+        # the wait for the screen leaves enough time, and what the checks took counts too.
+        self.assertIn("minOf(Defaults.GESTURE_WAIT_MS, endBy - endOf(lastsMs, endBy))", body(service, "withScreen"))
+        for name in ("swipe", "dragHold"):
+            self.assertOrder(body(service, name), "requireSteady(", "endOf(")
+        # no command leaves it out.
+        calls = re.findall(r"service\.(?:tap|longPress|swipe|scroll|clickNode)\(.*", commands)
+        self.assertEqual(len(calls), 7)
+        for call in calls:
+            self.assertIn(", endBy)", call)
+        self.assertEqual(commands.count("catch (_: MimicService.OutOfTime)"), 2)  # both kinds of scroll
+
+    def test_time_in_line_counts_towards_the_prompt_deadline(self):
+        service, receiver = source("MimicService.kt"), source("CommandReceiver.kt")
+        # one deadline, for the turn, the screen, and the answer. nothing waits without one.
+        self.assertIn("promptTurn.tryLock(spare(by), TimeUnit.MILLISECONDS)", service)
+        self.assertOrder(body(service, "promptPermission"), "screen.tryLock(spare(by), TimeUnit.MILLISECONDS)",
+                         "spare(by) < 0) throw", "latch.await(by - SystemClock.uptimeMillis(), ")
+        self.assertNotRegex(service, r"lockInterruptibly|withLock|\.lock\(\)")
+        # over intents it runs from the arrival of the broadcast, before it is queued.
+        self.assertOrder(body(receiver, "onReceive"), "val arrived = SystemClock.uptimeMillis()", "EXECUTOR.execute {",
+                         "handle(ctx, intent, arrival, arrived)")
+        self.assertIn("val promptBy = arrived + Defaults.PROMPT_TIMEOUT_INTENTS_MS\n", receiver)
+        self.assertIn("if (left() <= 0) return failure(", receiver)
+        for name in ("HostService.kt", "Mcp.kt"):
+            self.assertIn("val promptBy = SystemClock.uptimeMillis() + Defaults.PROMPT_TIMEOUT_HTTP_MS\n", source(name))
+        limits = {k: int(v.replace("_", "")) for k, v in
+                  re.findall(r"const val (\w+_MS) = ([\d_]+)L", source("Protocol.kt"))}
+        self.assertLess(limits["PROMPT_MIN_MS"], limits["PROMPT_TIMEOUT_INTENTS_MS"])
+        self.assertLess(limits["PROMPT_TIMEOUT_INTENTS_MS"], limits["INTENTS_WINDOW_MS"])
+        self.assertLess(limits["INTENTS_WINDOW_MS"], 10_000)
+
+    def test_prompt_does_not_pass_for_mimics_own_screen(self):
+        service = source("MimicService.kt")
+        # a prompt counts as up before it is in front, so the check comes after the look.
+        self.assertOrder(body(service, "front"), "val root = rootInActiveWindow",
+                         "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)", "!isPrompt(root)) return name")
+        self.assertOrder(body(service, "activeRoot"), "val root = rootInActiveWindow",
+                         "if (app == packageName && (promptUp() || isPrompt(root))) throw", "return root")
+        self.assertIn("if (app == packageName && (promptUp() || !activity)) throw", body(service, "allowedRoots"))
+        self.assertIn("root.window?.type != AccessibilityWindowInfo.TYPE_APPLICATION", body(service, "isPrompt"))
+
+    def test_next_prompt_waits_for_the_approved_command(self):
+        ask = body(source("Commands.kt"), "ask")
+        self.assertOrder(ask, "if (!permit.await { service.takePromptTurn(promptBy) }) return fail(Blocklist.BUSY_ERROR)\n"
+                         "        try {", "service.promptPermission(",
+                         "service.awaitPromptGone()", "permit.commit {", "admitted()", "} finally {",
+                         "service.endPromptTurn()", "Permissions.saveAnswer(")
+        self.assertEqual(source("Commands.kt").count("PromptTurn("), 2)
+
+    def test_bound_to_the_app_that_was_authorized(self):
+        commands, service = source("Commands.kt"), source("MimicService.kt")
+        self.assertIn("if (front != app) throw Blocklist.Refused(Blocklist.FRONT_ERROR)", body(service, "allowedRoots"))
+        self.assertIn("if (front != app) throw Blocklist.Refused(Blocklist.FRONT_ERROR)", body(service, "activeRoot"))
+        self.assertIn("if (owner != app && !system) throw", body(service, "requireGesture"))
+        # it is the one that was authorized, all the way down, and never looked up again.
+        self.assertIn("run(ctx, action, get, target, endBy)", body(commands, "runGuarded"))
+        self.assertEqual(commands.count(".front()"), 1)
+        self.assertIn(".front()", body(commands, "targetOf"))
+        calls = re.findall(r"\bservice\.(\w+)\((\w*)", commands)
+        self.assertGreater(len(calls), 12)
+        for name, first in calls:
+            if name not in ("promptPermission", "awaitPromptGone", "foregroundPackage", "takePromptTurn", "endPromptTurn"):
+                self.assertEqual(first, "app", name)
+        self.assertEqual(commands.count("foregroundPackage()"), body(commands, "waitForeground").count("foregroundPackage()"))
+        # each poll and each step of a long command asks again.
+        for name in ("waitFor", "scrollFor", "awaitChange"):
+            code = commands.split(f"fun {name}(", 1)[1].split("\n    }\n", 1)[0]
+            self.assertIn("service.activeRoot(app)", code.split("while (true) {", 1)[1], name)
+
+    def test_screenshot_is_dropped_if_the_windows_changed(self):
+        service = source("MimicService.kt")
+        self.assertOrder(body(service, "captureScreenshot"), "val changes = windowChanges.get()",
+                         "val before = requireCapturable(app)", "shoot(", "Thread.sleep(Defaults.SCREEN_EVENTS_MS)",
+                         "val after = requireCapturable(app)",
+                         "if (after == before && windowChanges.get() == changes) return shot",
+                         "throw Blocklist.Refused(Blocklist.UNSTEADY_ERROR)")
+        self.assertIn("windowChanges.incrementAndGet()", body(service, "onAccessibilityEvent"))
+        config = (SRC.parents[3] / "res/xml/accessibility_service_config.xml").read_text(encoding="utf-8")
+        self.assertRegex(config, r'EventTypes="[^"]*typeWindowStateChanged[^"]*typeWindowsChanged')
+        delay = int(re.search(r'notificationTimeout="(\d+)"', config).group(1))
+        waits = int(re.search(r"SCREEN_EVENTS_MS = (\d+)L", source("Protocol.kt")).group(1))
+        self.assertGreater(waits, delay)
+
+    def test_opening_a_blocked_app_by_its_name_is_refused(self):
+        service = source("MimicService.kt")
+        for name in ("requireGesture", "requireClick"):
+            self.assertIn("requireNotOpening(", body(service, name))
+        self.assertIn("opensApps(owner) && Blocklist.named(this, names)", body(service, "requireNotOpening"))
+        self.assertIn("Intent.CATEGORY_HOME", body(service, "opensApps"))
+
+    def test_changed_only_in_the_ui_and_saved_like_the_rest(self):
+        blocklist, storage = source("Blocklist.kt"), source("Storage.kt")
+        for path in SRC.glob("*.kt"):
+            if path.name != "MainActivity.kt":
+                self.assertNotIn("Blocklist.begin", source(path.name), path.name)
+        ui = source("MainActivity.kt")
+        self.assertEqual(ui.count("Blocklist.beginRemove("), 1)
+        self.assertOrder(body(ui, "confirmUnblock"), "AlertDialog.Builder(this)", "R.string.unblock_seeded_warning",
+                         "setPositiveButton(", "Blocklist.beginRemove(", ".show()")
+        # blocking is in force at once, unblocking only once it is saved.
+        self.assertOrder(body(blocklist, "beginAdd"), "Access.exclusive {", "Storage.take(", "{ Storage.save(ctx) }")
+        self.assertOrder(body(blocklist, "beginRemove"), "Storage.offer(", "{ Storage.give(ctx, offer) }")
+        self.assertIn("Blocklist.encode(state.blocks)", body(storage, "encode"))
+        self.assertNotIn("catch", body(blocklist, "decode"))
+
+
+class PasswordTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_every_output_and_query_is_masked(self):
+        tree = source("NodeTree.kt")
+        # one place each reads the text, the description, and the children of a node.
+        for name, read in (("textOf", "node.text?"), ("descOf", "node.contentDescription?"),
+                           ("children", "node.getChild(")):
+            self.assertEqual(tree.count(read), 1, read)
+            self.assertOrder(body(tree, name), "if (secret(node))", "else", read)
+        self.assertEqual(len(re.findall(r"(?<!android)\.text\b|\.contentDescription\b|\.getChild\b", tree)), 3)
+        self.assertNotRegex(tree, r"hintText|stateDescription|tooltipText|\.extras")
+        for name in ("Commands.kt", "MimicService.kt"):
+            self.assertNotRegex(source(name), r"\bnode\.(text|contentDescription)\b", name)
+        secret = body(tree, "secret")
+        self.assertIn("node.isPassword ||", secret)
+        self.assertIn("in PASSWORD_TYPES", secret)
+        for kind in ("TEXT_VARIATION_PASSWORD", "TEXT_VARIATION_WEB_PASSWORD", "TEXT_VARIATION_VISIBLE_PASSWORD",
+                     "NUMBER_VARIATION_PASSWORD"):
+            self.assertIn(f"InputType.TYPE_{kind}", tree)
+
+    def test_own_credentials_are_masked(self):
+        tree = source("NodeTree.kt")
+        self.assertIn("node.viewIdResourceName == CREDENTIAL_ID", body(tree, "secret"))
+        self.assertIn('CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"', tree)
+        # it goes by the id of the one view that shows them.
+        layout = (SRC.parents[3] / "res/layout/activity_main.xml").read_text(encoding="utf-8")
+        self.assertIn('android:id="@+id/creds"', layout)
+        self.assertRegex(source("MainActivity.kt"), r"creds = findViewById\(R\.id\.creds\)")
+
+    def test_typing_and_screenshots_are_refused(self):
+        service = source("MimicService.kt")
+        self.assertOrder(body(service, "setNodeText"), "requireFresh(node)", "node.performAction(")
+        # a node that cannot be refreshed is refused, not taken for what it was.
+        self.assertOrder(body(service, "requireFresh"), "if (!node.refresh()) throw", "if (NodeTree.secret(node)) throw")
+        self.assertIn("NodeTree.showsSecret(it)", body(service, "requireCapturable"))
+        self.assertIn("node.isVisibleToUser || node.isFocused", body(source("NodeTree.kt"), "showsSecret"))
+
+    def test_keyboard_and_paste_do_not_fill_in_a_password(self):
+        service = source("MimicService.kt")
+        self.assertOrder(body(service, "requireGesture"), "NodeTree.secretAt(root, x1, y1)", "NodeTree.secretAt(last, x2, y2)",
+                         "TYPE_INPUT_METHOD &&", "if ((onKeyboard || pastes) && typesPassword(roots)) throw")
+        # a click on a node needs no gesture, and gets the same checks.
+        self.assertOrder(body(service, "requireClick"), "requireFresh(node)", "TYPE_INPUT_METHOD && it.id == node.windowId",
+                         "if ((onKeyboard || isPaste(names)) && typesPassword(roots)) throw")
+        # nothing known about the focus counts as a password field having it, if there is one.
+        types = body(service, "typesPassword")
+        self.assertOrder(types, "FOCUS_INPUT", "if (focused.any { !it.refresh() || NodeTree.secret(it) }) return true",
+                         "focused.none { it.isEditable } && roots.any { NodeTree.showsSecret(it) }")
+        self.assertIn("android.R.string.paste", body(service, "isPaste"))
 
 
 if __name__ == "__main__":

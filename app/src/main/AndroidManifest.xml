@@ -20,8 +20,13 @@
     <!-- package visibility (android 11+, target sdk 30+): without this, other
          apps are invisible and `launch` cannot resolve them. declare that we
          query launchable apps and uri handlers (proportionate; avoids the broad
-         QUERY_ALL_PACKAGES permission). -->
+         QUERY_ALL_PACKAGES permission). home apps are for the blocklist: a tap on
+         one opens other apps (see MimicService.opensApps). -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

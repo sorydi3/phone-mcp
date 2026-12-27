@@ -80,8 +80,9 @@ that local server require.
   scroll cap, or when a scroll no longer changes the screen (the end of the
   content). a match already on screen satisfies it immediately (scroll-into-view),
   with an option to instead skip the already-visible matches and stop on the next
-  occurrence. without a query, perform a bounded number of scrolls. the timeout is
-  capped under the broadcast window on the intents surface.
+  occurrence. without a query, perform a bounded number of scrolls. on the intents
+  surface, the timeout and the scrolls are kept within the broadcast window; if not
+  all of the scrolls fit, it fails and says how many were done.
 
 ## R3 surfaces and protocol
 
@@ -234,3 +235,34 @@ that local server require.
   every client must be paired again. if only such data is found, R8.8 applies: no client
   is let in, and the device says that it was found and is not imported. it is deleted only
   when the user starts over. next to data in the current format it is ignored.
+- R8.10 no client can launch, read, screenshot, or act on a blocked app, whatever its mode
+  and grants, and also with fine-grained permissions off. this is checked when a command is
+  admitted, and again against what is on screen right before each act, read, or screenshot.
+  no prompt is shown, and the error says only `blocked`.
+- R8.11 authenticators, password managers, and major es/eu banking and payment apps are
+  blocked by default. the user can add and remove apps, only in the ui; removing one takes a
+  confirmation, with a warning if it is a default. no client can do it, including by
+  operating mimic's own screen. changes are durable as in R8.7, and "revoke all" keeps them.
+- R8.12 the text and description of a password field are masked wherever a client could see
+  them or test for them. typing or pasting into one is refused by every route that can be
+  recognized (set-text, the on-screen keyboard, "paste", by gesture or by node), also if it is
+  not known what has the focus; and so is a screenshot while one is visible or focused.
+- R8.13 a command on the screen acts only on the app it was authorized for. if another app is
+  in front at any read or act, also after an approval or in the middle of a long command, it
+  is refused, and has to be asked for again.
+- R8.14 a client can launch only an app's launcher entry by its mode and grants. any other
+  component, action, or uri needs the user's approval every time, whatever the mode, the
+  grants, and the approval switch, with the full intent in the prompt.
+- R8.15 a click or gesture on a launcher, recents, the notification shade, or a chooser is
+  refused if what is there has the name of a blocked app. this is best effort: R8.10 holds if
+  the app is opened anyway.
+- R8.16 no error or prompt names a blocked app.
+- R8.17 no prompt comes up while a gesture is running, or may be, also if its request was
+  revoked, or if a scroll could not lift the finger. gestures are limited to 8 seconds. over
+  intents, no gesture or scroll step is started unless its duration and a safety margin fit in
+  what is left of the broadcast window. this is a limit on what is dispatched, not a guarantee
+  that android completes the gesture, or reports its end, within the window.
+- R8.18 the time a request waits behind others counts towards its approval timeout. if there is
+  too little left for the user to answer, they are not asked, and the client is told to retry.
+- R8.19 while a prompt is up, no other command on the screen is authorized or prompted for. a
+  token or pairing code on mimic's own screen is masked like a password.

@@ -45,7 +45,7 @@ real phone.
 ## Slice 2 — hard limits approval cannot override
 
 - Hard blocklist of packages (banking, authenticators, payment, password
-  managers; user-editable list, seeded empty + guided setup): read, interact,
+  managers; user-editable list, seeded with known apps): read, interact,
   type, screenshot and launch all denied, no prompt shown.
 - Password-field redaction in NodeTree: `isPassword` nodes serialize text as
   a fixed mask; label inheritance must not leak their content either.

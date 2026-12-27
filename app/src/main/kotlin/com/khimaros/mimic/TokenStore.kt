@@ -147,7 +147,7 @@ object TokenStore {
     // the part of revoke that is in memory: in force at once, but not yet saved.
     internal fun drop(ctx: Context, id: String): Boolean = Access.revoking {
         val found = list(ctx).any { it.id == id }
-        Storage.take(ctx, { it.client == id }) { s -> Storage.State(s.clients.filterNot { it.id == id }, s.rules - id) }
+        Storage.take(ctx, { it.client == id }) { s -> s.copy(clients = s.clients.filterNot { it.id == id }, rules = s.rules - id) }
         found
     }
 
@@ -159,7 +159,8 @@ object TokenStore {
 
     internal fun beginClear(ctx: Context): () -> Unit {
         Access.revoking {
-            Storage.take(ctx, { true }) { Storage.State(emptyList(), emptyMap()) }
+            // the blocklist stays: it is not about clients.
+            Storage.take(ctx, { true }) { it.copy(clients = emptyList(), rules = emptyMap()) }
             pending = null
         }
         return { Storage.save(ctx) }

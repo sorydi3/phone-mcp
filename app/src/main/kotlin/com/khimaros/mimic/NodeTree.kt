@@ -1,6 +1,7 @@
 package com.khimaros.mimic
 
 import android.graphics.Rect
+import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,9 +84,7 @@ object NodeTree {
     ) {
         if (selected(node, cfg)) emit(node)
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { walk(it, cfg, depth + 1, emit) }
-            }
+            for (child in children(node)) walk(child, cfg, depth + 1, emit)
         }
     }
 
@@ -95,9 +94,7 @@ object NodeTree {
         if (node == null) return null
         val children = JSONArray()
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (i in 0 until node.childCount) {
-                treeJson(node.getChild(i), cfg, depth + 1)?.let { children.put(it) }
-            }
+            for (child in children(node)) treeJson(child, cfg, depth + 1)?.let { children.put(it) }
         }
         if (!selected(node, cfg) && children.length() == 0) return null
         return nodeJson(node, cfg.jsonFields).also {
@@ -186,11 +183,63 @@ object NodeTree {
 
     private val WHITESPACE = Regex("[\\t\\r\\n]+")
 
+    // what stands for the text and description of a password field, whatever is in it: not
+    // even its length, or that it is empty, gets out.
+    const val MASK = "[password]"
+
+    private val PASSWORD_TYPES = setOf(
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+    )
+
+    // a password field. isPassword alone is not enough: android clears it while the user has
+    // the password shown. mimic's own token or pairing code counts as one too: a client that
+    // may read mimic's screen could become another client with it.
+    fun secret(node: AccessibilityNodeInfo): Boolean = node.isPassword ||
+        (node.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) in PASSWORD_TYPES ||
+        (node.viewIdResourceName == CREDENTIAL_ID && node.packageName?.toString() == BuildConfig.APPLICATION_ID)
+
+    // R.id.creds, as android reports it.
+    private const val CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"
+
+    // whether a screenshot would show a password field, or is taken while one is typed into.
+    fun showsSecret(node: AccessibilityNodeInfo): Boolean =
+        if (secret(node)) node.isVisibleToUser || node.isFocused else children(node).any { showsSecret(it) }
+
+    // every visible node with this point in its bounds. a node may reach outside its parent.
+    private fun at(node: AccessibilityNodeInfo, x: Int, y: Int): Sequence<AccessibilityNodeInfo> = sequence {
+        if (node.isVisibleToUser && Rect().also { node.getBoundsInScreen(it) }.contains(x, y)) yield(node)
+        for (child in children(node)) yieldAll(at(child, x, y))
+    }
+
+    fun secretAt(root: AccessibilityNodeInfo, x: Int, y: Int): Boolean = at(root, x, y).any { secret(it) }
+
+    // what a touch at a point, or a click on a node, may be about: the texts of what is
+    // there and of all that it is in, short of anything else that can be clicked by itself.
+    fun namesAt(root: AccessibilityNodeInfo, x: Int, y: Int): List<String> =
+        at(root, x, y).toList().flatMap { names(it) }.distinct()
+
+    fun namesAround(node: AccessibilityNodeInfo): List<String> =
+        generateSequence(node) { it.parent }.toList().flatMap { names(it) }.distinct()
+
+    private fun names(node: AccessibilityNodeInfo): List<String> =
+        listOfNotNull(textOf(node), descOf(node)) +
+            children(node).filterNot { it.isClickable }.toList().flatMap { names(it) }
+
+    // the only way down the tree. what is inside a password field stays there.
+    private fun children(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> =
+        if (secret(node)) emptySequence()
+        else (0 until node.childCount).asSequence().mapNotNull { node.getChild(it) }
+
+    // the only two places that read what a node says. queries go through them too, or a
+    // client could guess a password by what matches.
     private fun textOf(node: AccessibilityNodeInfo): String? =
-        node.text?.toString()?.takeIf { it.isNotEmpty() }
+        if (secret(node)) MASK else node.text?.toString()?.takeIf { it.isNotEmpty() }
 
     private fun descOf(node: AccessibilityNodeInfo): String? =
-        node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+        if (secret(node)) MASK else node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
 
     // the node's name: its own text or content-description, else -- for a node
     // that can be acted on -- the text of its descendants. a clickable row whose
@@ -210,9 +259,8 @@ object NodeTree {
     // the summary is often what tells two rows apart.
     private fun gatherText(node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
         if (depth >= LABEL_MAX_DEPTH) return
-        for (i in 0 until node.childCount) {
+        for (child in children(node)) {
             if (out.size >= LABEL_MAX_PARTS) return
-            val child = node.getChild(i) ?: continue
             if (child.isClickable) continue
             val own = textOf(child) ?: descOf(child)
             if (own != null) out.add(own) else gatherText(child, depth + 1, out)

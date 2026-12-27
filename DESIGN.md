@@ -24,7 +24,7 @@ exposed over three independent **surfaces**, each separately toggleable:
   it posts an ongoing notification while serving (tapping it opens the app), and
   self-stops -- dropping the notification -- whenever no surface (http or mcp) is
   enabled, so a stale "serving" notice never lingers.
-- **MainActivity** -- an onboarding ui in three bottom tabs using Android 12+
+- **MainActivity** -- an onboarding ui in four bottom tabs using Android 12+
   Material You dynamic colors (`Palette.kt` + `values-v31`/`values-night-v31`
   built-in platform tokens, zero external dependencies, dark OLED and light
   fallbacks on API < 31). general:
@@ -32,7 +32,8 @@ exposed over three independent **surfaces**, each separately toggleable:
   launch-on-boot, and a global "enable mimic" kill switch at the bottom. clients:
   start pairing or reveal a legacy token (both auto-copied to the clipboard), and a
   live list of clients -- each with its mode, its grants, and revoke. surfaces: the
-  three surface toggles, the bind interface, and the copyable address. the kill
+  three surface toggles, the bind interface, and the copyable address. blocked: the
+  apps no client can reach. the kill
   switch and the three surface toggles drive the same prefs and stay in sync (off
   disables every surface and snapshots them; on restores the set, or the http/mcp
   server by default). it observes `TokenStore` so the client list updates when a
@@ -148,7 +149,8 @@ is replaced only under the same lock; otherwise a pairing could put back the lis
 before a revocation, and the revoked client with it. requests go only by that value.
 
 the disk has a copy, all of it in one app-private file, `access.json`: a line with the
-sha-256 of the rest, then json with the clients, their modes, and their grants. the pairing
+sha-256 of the rest, then json with the clients, their modes, their grants, and the user's
+changes to the blocklist (see blocked apps, below). the pairing
 window is not in it: a restart closes it. the file is only ever replaced as a whole
 (`StateFile`): the new content is written beside it and synced, renamed over it, and the
 directory is synced. **a save either lands whole or not at all**: a restart finds one state
@@ -409,9 +411,147 @@ what starts is what was approved:
 - `action`/`uri` alone: pinned to the one activity android would start, and authorized as
   its package. if android would show its chooser, or no app is visible to mimic, nothing
   is launched, and the client is told to name a package.
-- `package`: its launcher activity.
+- `package`: its launcher activity, looked up as such. android's `getLaunchIntentForPackage`
+  is not used: it prefers an activity of `CATEGORY_INFO`, if the app has one.
+
+only an app's launcher entry (`package`, or a `component` that the app offers to launchers,
+as `PACKAGES` lists them) goes by the mode and the grants. **any other component, action, or
+uri is put to the user every time**, also for an `allow_all` client, with a grant for the
+app, or with approval turned off. the prompt shows all of the intent (`Commands.describe`):
+action, uri, package, and component, scrolling if it is long, with invisible and
+text-reversing characters written out. one of more than `INTENT_SHOWN_MAX` characters is
+refused, not cut short. the answer is for that one time and is not remembered, but a saved
+denial for the app still denies. so these launches need the accessibility service, which
+shows the prompt, and a headless client cannot do them.
 
 that an app is missing or has nothing to launch is reported only after authorization.
+
+### the app in front
+
+a command on the screen is authorized for the app in front at that moment, and is bound to it
+(`app` in `Commands` and `MimicService`). every read, gesture, node action, global action, and
+screenshot checks again, right before it, that this app is still in front, and is refused
+otherwise: after an approval, at every poll of `WAIT`, at every step of `SCROLL`. it does
+not matter whether the client may use the other app too. the error does not name it. so
+`LAUNCH` without `wait`, then `WAIT`, can be refused while the app is still opening; and so can
+a command that needed no prompt and is running while another client's comes up (one that the
+user approved in a prompt is not interrupted: see prompts, below).
+
+- a gesture has to start in a window of that app, not in another app's half of a split
+  screen or its floating window. android's own bars and shade, and the keyboard, count as
+  part of any app. android gives a whole gesture to the window it started in, so one that is
+  long, or the end of a scroll's drag, does not reach an app that comes up meanwhile.
+- right before a gesture is dispatched, after all other checks, the app in front and every
+  window (its id, layer, and bounds) are looked at once more (`requireSteady`). if a window
+  changed, all is checked again, up to `GESTURE_TRIES` times. what other apps do in the instant
+  after that cannot be excluded; that a prompt of mimic's comes up then is (see prompts).
+- if android does not tell enough, for `SCREEN_KNOWN_MS`, the command is refused: no windows, an
+  app's window without an app, an active window that is not among the windows, or a gesture
+  that starts in no known window.
+- a screenshot is of the whole screen, so in split screen it shows the other app as well.
+- before android 13, mimic cannot make android look again, and goes by what its events said.
+
+### blocked apps
+
+`Blocklist` is above all of that: no client can launch, read, or act on an app in it,
+whatever its mode and grants, and also with approval turned off. `Blocklist.SEED` has
+authenticators, password managers, and spanish and other eu banking and payment apps; the
+user adds and removes entries on the **blocked** tab. it cannot know every such app, or a
+changed package name.
+
+- `runGuarded` checks at admission, before any grant or prompt: the app a launch resolved
+  to, or else every window on screen.
+- `MimicService` checks again right before each gesture, node action, global action, read,
+  and screenshot, and after a screenshot was taken; `Commands.start` right before
+  `startActivity`. so a blocked app that comes to the front after admission, while a prompt
+  or `wait` is waiting, or between two scrolls, is refused too. all windows count, not only
+  the active one (split screen, picture-in-picture). if android cannot say which app an app
+  window is of, the command is refused. a gap of an instant between check and act remains:
+  android has no way to do both in one step.
+- the client hears only `blocked`. an intent that is too long for the prompt is refused as
+  such only after this check, or that error would tell the two apart. the prompt is not
+  shown. the name that a prompt or an error would have in it is checked itself, right before,
+  so an app that was in front for a moment, or was blocked just now, is not named either.
+- a screenshot is thrown away, and taken again up to `SCREENSHOT_TRIES` times, if the windows
+  were not the same before and after, or android reported a change to any between.
+
+the user's changes to the seed (`added`, `removed`) are in `access.json`, under the same
+hash, so apps seeded by a later version are blocked as well. blocking takes access away and
+is in force at once; unblocking gives access and is an offer. a file without a blocklist
+(from before there was one) means the seed alone. "revoke all" keeps the list. if the file
+cannot be read, the list cannot be changed, and starting over goes back to the seed.
+
+unblocking needs a confirmation in the ui, with a warning for seeded apps. no command
+changes the list, and **mimic takes no input on its own screen** (its ui and its prompts):
+otherwise a client allowed to control any app could unblock one, or approve itself, there.
+reading mimic's own screen is still up to the grants. the field that shows a token or a pairing
+code counts as a password field: it is masked, and there are no screenshots while it is visible
+(all of the top of the clients tab, also when the field is empty).
+
+**opening one through android.** a client that may control the launcher or the shade can tap
+an icon, a card in recents, a notification, or an entry in a chooser, and android opens the
+app: that is no launch of mimic's. such a click or gesture is refused if the text there, or
+of what it is in, has the name of an installed blocked app in it as a whole word
+(`MimicService.requireNotOpening`: home apps, `com.android.systemui`, android's choosers).
+that is the best that can be done from outside, and it has gaps:
+
+- an icon, card, or notification without the app's name, or with another one (a renamed
+  shortcut, a folder, some launchers' recents), is not recognized. nor is an app without a
+  launcher entry, whose name mimic cannot see.
+- `back` and `recents` (twice, on many phones) may bring one up: which app comes is not
+  known before.
+- links, "open" buttons, and share sheets inside other apps may open one, and so may an app
+  that the user approved an intent for.
+- a word can match by chance, and what is harmless is then refused.
+
+what holds in each of these cases: the app may come to the front, but while it is on screen
+every read, act, and screenshot is refused, by the check above.
+
+also not covered:
+
+- what other apps show about a blocked one, such as its notifications in the shade or its
+  thumbnail in recents; and `PACKAGES` still lists blocked apps.
+- a system overlay that android gives no content for. it cannot be touched, but the rest of
+  the screen can be used, and a screenshot has it in it.
+- a screenshot in which something changed inside a window, or in which a window came and
+  went, and android said so too late (more than `SCREEN_EVENTS_MS`).
+
+**how sure the seeded package names are.** a wrong one protects nothing. none has been looked
+up in a store, or on a phone, for this list: this was written offline. "high" is a name long
+known and in wide use, from memory. "medium" is from memory too, and less sure. check your
+own with `adb shell pm list packages`, or on the blocked tab against the app's store page.
+
+| confidence | package names |
+| --- | --- |
+| reported as the current app by the slice 2 review, not checked here | `es.unicajabanco.app` (Unicaja), `com.rsi.nba` (Ruralvía) |
+| old app, kept since it may still be installed | `es.univia.unicajamovil` (Unicaja), `com.rsi` (Ruralvía), `com.agilebits.onepassword` (1Password 7) |
+| high, authenticators | `com.google.android.apps.authenticator2`, `com.authy.authy`, `com.azure.authenticator` |
+| high, password managers | `com.onepassword.android`, `com.x8bit.bitwarden`, `com.kunzisoft.keepass.free`, `com.kunzisoft.keepass.libre`, `keepass2android.keepass2android`, `keepass2android.keepass2android_nonet`, `com.android.keepass`, `com.lastpass.lpandroid`, `com.dashlane`, `proton.android.pass` |
+| high, banks and payment | `es.lacaixa.mobile.android.newwapicon`, `com.imaginbank.app`, `com.bbva.bbvacontigo`, `es.bancosantander.apps`, `net.inverline.bancosabadell.officelocator.android`, `com.bankinter.launcher`, `www.ingdirect.nativeframe`, `de.ingdiba.bankingapp`, `com.revolut.revolut`, `de.number26.android`, `com.transferwise.android`, `com.paypal.android.p2pmobile` |
+| medium | `com.kunzisoft.keepass.pro`, `com.ing.mobile`, `com.kutxabank.android`, `com.grupocajamar.wefferent`, `es.openbank.mobile`, `es.evobanco.bancamovil` (EVO is being merged into Bankinter, so this app may be on its way out) |
+
+### password fields
+
+a node is a password field if `isPassword` is set or its input type is one of the password
+variations (android clears `isPassword` while the user has the password shown).
+
+- `NodeTree` masks its text and description as `[password]` where it reads them, so that
+  covers every format, borrowed labels, and queries, and does not go into its children. an
+  empty field looks the same. it can still be found by id or class.
+- `SET_TEXT` into one is refused, and so are a tap, long press, swipe, or click on one: it
+  would bring up "paste", or drop dragged text there. the user has to tap it.
+- while one has the focus, the on-screen keyboard and "paste" are refused, for gestures and
+  for clicks on nodes. if no text field is known to have the focus, but a password field is
+  on screen, it is taken to have it.
+- a node is asked for again right before it is clicked or typed into. if android no longer has
+  it, that is refused.
+- a screenshot is refused while one is visible or focused in any window.
+
+not covered: an app that draws its own password or pin entry, without telling android; a
+"paste" button without android's word for it; and what fills in a password without typing,
+such as an autofill suggestion.
+
+### prompts
 
 an `ask` decision calls `MimicService.promptPermission`, which posts an allow/deny
 overlay to the main thread and blocks the request thread on a latch until the user
@@ -423,6 +563,51 @@ remembering "this app"/"all apps" writes a rule; on timeout the request returns
 `permission_required` so the client retries after approval. every token defaults to
 `ask`; a headless client that cannot answer a prompt is set to `allow_all` from its
 row in the ui so it never blocks.
+
+prompts, gestures, and approved commands are kept apart by two locks in `MimicService`, both
+of the process, since android may replace the service while requests are running:
+
+- `promptTurn`: a request has it from before its prompt until the command approved in it has
+  ended. so the next prompt cannot come up over the app that this command is for. a long
+  command (`WAIT`, `SCROLL` with a query) makes the next prompt wait for that long.
+- `screen`: a gesture has it from its checks until it has ended, and a prompt takes it before it
+  comes up. a prompt counts as up (`promptsUp`) from then until its window is removed, and
+  gestures are refused meanwhile, whatever android's list of windows says. so a tap meant for
+  an app cannot land on "allow".
+
+a request has one deadline for the wait for its turn, the wait for `screen`, and the user's
+answer: `PROMPT_TIMEOUT_HTTP_MS` from when its command begins, or `PROMPT_TIMEOUT_INTENTS_MS`
+from when the broadcast arrived. if less than `PROMPT_MIN_MS` of it would be left for the user,
+the prompt is not shown, and the client hears that the device is busy (`BUSY_ERROR`). over
+intents, a wait is also cut to what is left of `INTENTS_WINDOW_MS`, counted from when the
+broadcast arrived, and a command that only gets its turn after that does not run.
+
+over intents, a gesture is dispatched only if its duration, given or default, and
+`GESTURE_MARGIN_MS` fit in what is left of that window (`endBy`). the wait for `screen` is cut to
+leave room for both, and the time is looked at again after the last checks, right before the
+dispatch. so a gesture can last about 6 seconds at most, and no gesture or scroll step starts in the
+last 3, also not one that the user has just approved. a scroll step that has started may still
+dispatch its continuation (the hold that lifts the finger, see below) in that time, to finish: its
+duration was counted before the drag. `SCROLL` begins no step that does not fit; if it runs out
+of time it fails, and says how many scrolls were done. this covers gestures and waits. reading a
+very large screen, or a screenshot that is slow or has to be taken again, has no such limit.
+
+a gesture keeps `screen` until android says that it was completed or cancelled. a client may ask
+for `GESTURE_MAX_MS` at most, and the wait is for the gesture's own duration and
+`GESTURE_MARGIN_MS`. a revocation interrupts the request, but not the gesture, so not this wait
+either: the request stops afterwards. if android has said nothing by then, the gesture counts as
+`unended`, and no prompt comes up until android does say so, a later gesture has ended (android
+cancels the earlier one for it), or the service is disconnected.
+
+a scroll is two gestures: a drag that leaves the finger down, and a hold that continues it and
+lifts the finger. completing the drag does not end the scroll, so it counts as `unended` until the
+hold has ended. if the hold cannot be dispatched, the scroll fails and is still `unended` when
+`screen` is let go: prompts are refused then, but other gestures are not, since the next one ends it.
+
+while a prompt is up, no command on the screen is authorized at all (`MimicService.front`): the
+prompt is in front, and is of mimic's own package, so the user would be asked about mimic's
+screen, or a grant for that would cover the prompt. a client that already has access to
+mimic's screen cannot read a prompt either.
 
 ## clients
 

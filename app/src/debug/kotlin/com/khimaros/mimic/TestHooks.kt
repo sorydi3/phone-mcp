@@ -1,11 +1,16 @@
 package com.khimaros.mimic
 
+import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.util.Base64
+import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -21,6 +26,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 // debug builds only: lets the e2e suite put the app into states no client can reach
 // on cue. it changes surfaces and revokes clients while a prompt covers the ui, stops
@@ -139,6 +146,25 @@ class TestHooks : BroadcastReceiver() {
         "late_answer" -> lateAnswer(ctx, get("revoke"), get("at"), get("code"))
         "race_pair" -> racePair(ctx)
         "locked_changes" -> lockedChanges(ctx)
+        "block" -> {
+            Blocklist.beginAdd(ctx, get("package"))()
+            JSONObject()
+        }
+        "unblock" -> {
+            val fails = step(get("fails"))
+            Blocklist.beginRemove(FaultyStorage(ctx, { step, _ -> step == fails }), get("package"))()
+            JSONObject()
+        }
+        "blocked" -> JSONObject().put("blocked", Blocklist.blocks(ctx, get("package")))
+        "late_block" -> late(ctx, get("command"), get("id")) { Blocklist.beginAdd(ctx, get("package"))() }
+        "late_front" -> late(ctx, get("command"), get("id")) { goHome() }
+        "gesture_meets_prompt" -> gestureMeetsPrompt()
+        "gesture_meets_home" -> gestureMeetsHome()
+        "gesture_runs_on" -> gestureRunsOn(get("ms").toLong(), get("interrupt") == "true")
+        "gesture_unreported" -> gestureUnreported()
+        "scroll_not_lifted" -> scrollNotLifted()
+        "gesture_in_time" -> gestureInTime(ctx, get("command"), get("left").toLong())
+        "redacted" -> redacted(get("type").toInt(), get("password") == "true")
         else -> throw IllegalArgumentException("unknown op: $op")
     }
 
@@ -626,6 +652,239 @@ class TestHooks : BroadcastReceiver() {
         }
     }
 
+    // leave the app in front, and wait until android says so.
+    private fun goHome() {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        val before = service.front()
+        check(service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) { "could not go home" }
+        val deadline = System.currentTimeMillis() + WAIT_S * 1000
+        while (service.front() == before) {
+            check(System.currentTimeMillis() < deadline) { "still in front" }
+            Thread.sleep(SETTLE_MS)
+        }
+    }
+
+    // run a command on the screen, and change something after the command was admitted: its
+    // arguments are first read then. "admitted": whether it got that far.
+    private fun late(ctx: Context, command: String, id: String, change: () -> Unit): JSONObject {
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, record)
+        var admitted = false
+        val get = { k: String ->
+            if (!admitted) {
+                admitted = true
+                change()
+            }
+            when (k) {
+                Extras.X, Extras.Y -> "10"
+                Extras.DIRECTION -> "down"
+                Extras.NAV -> "back"
+                else -> null
+            }
+        }
+        val result = Commands.runGuarded(ctx, command, get, record, 0, permit)
+        return JSONObject().put("admitted", admitted).put("ok", result.ok).put("error", result.error ?: "")
+    }
+
+    // another request's prompt is to come up when a tap has been checked and not dispatched
+    // yet. "waited": it was held up until then, and nothing was shown. "performed": the tap
+    // went through. "after": what a tap hears once the prompt is up.
+    private fun gestureMeetsPrompt(): JSONObject {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        val app = service.front()
+        val prompt = Thread { ask(service, app, 2 * WAIT_S * 1000) }
+        var waited = false
+        try {
+            val performed = service.swipe(app, 10, 10, 10, 10, Defaults.TAP_DURATION_MS) {
+                if (prompt.state == Thread.State.NEW) {
+                    prompt.start()
+                    // it gets stuck at the lock, or else is up, and waits for an answer.
+                    until { prompt.state == Thread.State.TIMED_WAITING || service.promptUp() }
+                    waited = prompt.state == Thread.State.TIMED_WAITING && !service.promptUp()
+                }
+            }
+            check(until { service.promptUp() }) { "the prompt never came up" }
+            val after = try {
+                service.tap(app, 10, 10, Defaults.TAP_DURATION_MS).toString()
+            } catch (e: Blocklist.Refused) {
+                e.message
+            }
+            return JSONObject().put("waited", waited).put("performed", performed).put("after", after)
+        } finally {
+            takeDown(service, prompt)
+        }
+    }
+
+    // ask for approval as Commands.ask does, giving up after ms. what the client would hear if
+    // the user was not asked, else nothing.
+    private fun ask(service: MimicService, app: String, ms: Long): String {
+        val by = SystemClock.uptimeMillis() + ms
+        try {
+            if (!service.takePromptTurn(by)) return Blocklist.BUSY_ERROR
+            try {
+                service.promptPermission("race", "race", ActionClass.READ, app, null, by)
+            } finally {
+                service.endPromptTurn()
+            }
+        } catch (_: InterruptedException) {
+            // see takeDown.
+        } catch (e: Blocklist.Refused) {
+            return e.message ?: ""
+        }
+        return ""
+    }
+
+    private fun takeDown(service: MimicService, prompt: Thread) {
+        prompt.interrupt()
+        prompt.join(WAIT_S * 1000)
+        until { !service.promptUp() }
+    }
+
+    // a prompt is to come up during a gesture that lasts ms, whose request may be interrupted
+    // meanwhile, as a revocation does. "early": the prompt was up before the gesture could
+    // have ended. "performed": the gesture went through. "kept": its thread is still
+    // interrupted afterwards, so that its request stops.
+    private fun gestureRunsOn(ms: Long, interrupt: Boolean): JSONObject {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        val app = service.front()
+        val checked = AtomicLong()  // just before it is dispatched
+        val kept = AtomicBoolean()
+        val gesture = FutureTask(Callable {
+            service.swipe(app, 10, 10, 10, 10, ms) { checked.set(SystemClock.uptimeMillis()) }
+                .also { kept.set(Thread.interrupted()) }
+        })
+        val thread = Thread(gesture).also { it.start() }
+        val prompt = Thread { ask(service, app, ms + 2 * WAIT_S * 1000) }
+        try {
+            check(until { checked.get() != 0L }) { "the gesture was not dispatched" }
+            Thread.sleep(SETTLE_MS)
+            prompt.start()
+            if (interrupt) thread.interrupt()
+            check(until(ms + WAIT_S * 1000) { service.promptUp() }) { "the prompt never came up" }
+            val early = SystemClock.uptimeMillis() < checked.get() + ms
+            val performed = gesture.get(ms + WAIT_S * 1000, TimeUnit.MILLISECONDS)
+            return JSONObject().put("performed", performed).put("kept", kept.get()).put("early", early)
+        } finally {
+            takeDown(service, prompt)
+        }
+    }
+
+    // android's word that a tap has ended comes only long after it should have, since the main
+    // thread, which it comes on, is busy. "performed": what the tap reports then. "refused":
+    // what a request for approval hears meanwhile. "asked": the user is asked again afterwards.
+    private fun gestureUnreported(): JSONObject {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        val app = service.front()
+        val busy = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val prompt = Thread { ask(service, app, 2 * WAIT_S * 1000) }
+        try {
+            val performed = service.swipe(app, 10, 10, 10, 10, Defaults.TAP_DURATION_MS) {
+                if (busy.count > 0) {
+                    Handler(Looper.getMainLooper()).post {
+                        busy.countDown()
+                        done.await(MAIN_BUSY_MAX_MS, TimeUnit.MILLISECONDS)
+                    }
+                    check(busy.await(WAIT_S, TimeUnit.SECONDS)) { "the main thread did not answer" }
+                }
+            }
+            val refused = ask(service, app, 2 * WAIT_S * 1000)
+            done.countDown()
+            check(until { !service.gestureUnended() }) { "the gesture never ended" }
+            prompt.start()
+            return JSONObject().put("performed", performed).put("refused", refused)
+                .put("asked", until { service.promptUp() })
+        } finally {
+            done.countDown()
+            takeDown(service, prompt)
+        }
+    }
+
+    // android takes the drag of a scroll, and then refuses the hold that lifts the finger.
+    // "performed": what the scroll reports. "refused": what a request for approval hears then.
+    // "kept": the scroll still counts as unended after that. "tapped": a later gesture goes
+    // through. "asked": after that one, the user is asked again.
+    private fun scrollNotLifted(): JSONObject {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        val app = service.front()
+        val prompt = Thread { ask(service, app, 2 * WAIT_S * 1000) }
+        try {
+            val performed = service.scroll(app, "down", Defaults.SCROLL_DURATION_MS) { _, _ -> false }
+            val refused = ask(service, app, 2 * WAIT_S * 1000)
+            val kept = service.gestureUnended()
+            val tapped = service.tap(app, 10, 10, Defaults.TAP_DURATION_MS)
+            prompt.start()
+            return JSONObject().put("performed", performed).put("refused", refused).put("kept", kept)
+                .put("tapped", tapped).put("asked", until { service.promptUp() })
+        } finally {
+            takeDown(service, prompt)
+        }
+    }
+
+    // a command, with its default duration, whose gestures have to have ended in `left` ms.
+    private fun gestureInTime(ctx: Context, command: String, left: Long): JSONObject {
+        val app = checkNotNull(MimicService.instance) { "the service is off" }.front()
+        val args = mapOf(
+            Extras.X to "10", Extras.Y to "10", Extras.X2 to "10", Extras.Y2 to "10", Extras.DIRECTION to "down",
+        )
+        val result = Commands.run(ctx, command, { args[it] }, app, SystemClock.uptimeMillis() + left)
+        return JSONObject().put("ok", result.ok).put("error", result.error ?: "")
+    }
+
+    // the app is left when a tap in it has been checked and not dispatched yet.
+    private fun gestureMeetsHome(): JSONObject {
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        var left = false
+        val result = try {
+            service.swipe(service.front(), 10, 10, 10, 10, Defaults.TAP_DURATION_MS) {
+                if (!left) {
+                    left = true
+                    goHome()
+                }
+            }.toString()
+        } catch (e: Blocklist.Refused) {
+            e.message
+        }
+        return JSONObject().put("left", left).put("result", result)
+    }
+
+    // whether it came true in time.
+    private fun until(ms: Long = WAIT_S * 1000, done: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + ms
+        while (!done()) {
+            if (System.currentTimeMillis() >= deadline) return false
+            Thread.sleep(1)
+        }
+        return true
+    }
+
+    // a field of an input type, with a secret in it, as every output has it, whether queries
+    // can find the secret, and what typing into it does. the field is made up here: android
+    // lets an app fill in a node, and no screen of another app is sure to have such a field.
+    @Suppress("DEPRECATION")  // the constructor needs a newer android
+    private fun redacted(type: Int, password: Boolean): JSONObject {
+        val node = AccessibilityNodeInfo.obtain()
+        node.className = "android.widget.EditText"
+        node.text = "hunter2"
+        node.contentDescription = "hunter2"
+        node.inputType = type
+        node.isPassword = password
+        node.isEditable = true
+        node.isVisibleToUser = true
+        val config = { args: Map<String, String> -> ViewConfig.from { args[it] } }
+        val fields = NODE_FIELDS.joinToString(",")
+        val outputs = listOf("tree", "flat", "compact")
+            .map { NodeTree.render(node, config(mapOf(Extras.FORMAT to it, Extras.FIELDS to fields))).toString() }
+        val found = listOf("text", "desc")
+            .count { NodeTree.firstMatch(node, config(mapOf(Extras.BY to it, Extras.QUERY to "hunter"))) != null }
+        val service = checkNotNull(MimicService.instance) { "the service is off" }
+        // a made up node cannot be refreshed, so typing into it is always refused: but only as
+        // a password field if it is one.
+        val typed = try { service.setNodeText(service.front(), node, "x").toString() } catch (e: RuntimeException) { e.message }
+        return JSONObject().put("outputs", JSONArray(outputs)).put("found", found).put("typed", typed)
+            .put("shows", NodeTree.showsSecret(node))
+    }
+
     // pair, then send the answer the way the server does, over a socket of our own,
     // with a revocation right before the response-admission point, or right after it
     // and before the first byte is written. says how sending ended, and whether the
@@ -742,6 +1001,8 @@ class TestHooks : BroadcastReceiver() {
         const val BLOCK_MAX_S = 180L  // the suite goes through the ui meanwhile, which is slow
         const val WAIT_S = 5L
         const val SETTLE_MS = 300L
+        // longer than a tap and Defaults.GESTURE_MARGIN_MS, shorter than what android puts up with.
+        const val MAIN_BUSY_MAX_MS = 4_500L
         const val RACES = 50
 
         // the preference files of the old format.

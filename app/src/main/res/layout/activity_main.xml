@@ -201,6 +201,46 @@
 
             </LinearLayout>
 
+            <!-- ===== blocked ===== -->
+            <LinearLayout
+                android:id="@+id/page_blocked"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/blocked_intro"
+                    android:textColor="@color/muted"
+                    android:paddingBottom="10dp" />
+
+                <EditText
+                    android:id="@+id/block_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/block_hint"
+                    android:importantForAutofill="no"
+                    android:inputType="textNoSuggestions"
+                    android:textColor="@color/fg"
+                    android:textColorHint="@color/muted" />
+
+                <Button
+                    android:id="@+id/block_add"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/block_add"
+                    android:layout_marginBottom="10dp" />
+
+                <LinearLayout
+                    android:id="@+id/blocked_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+            </LinearLayout>
+
             <!-- ===== surfaces ===== -->
             <LinearLayout
                 android:id="@+id/page_surfaces"
@@ -334,6 +374,15 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/tab_clients"
+            android:textColor="@color/fg" />
+
+        <Button
+            android:id="@+id/tab_blocked"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/tab_blocked"
             android:textColor="@color/fg" />
 
     </LinearLayout>

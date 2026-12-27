@@ -34,6 +34,26 @@
             android:textSize="16sp"
             android:paddingBottom="16dp" />
 
+        <!-- the whole intent of a launch, if it is more than an app's launcher entry. the
+             weight only makes it give way, and scroll, so that the buttons stay on screen. -->
+        <ScrollView
+            android:id="@+id/prompt_intent_box"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fadeScrollbars="false"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/prompt_intent"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/fg"
+                android:textSize="14sp"
+                android:typeface="monospace" />
+
+        </ScrollView>
+
         <RadioGroup
             android:id="@+id/prompt_scope"
             android:layout_width="match_parent"

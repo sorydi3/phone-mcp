@@ -26,7 +26,7 @@
     <string name="loading">reading the saved clients…</string>
     <string name="not_saved">not saved: a change is in force now, but is not safely in storage, so a restart may undo it. free some space, then save again.</string>
     <string name="old_format">clients saved in an old format were found. they are not imported, so every client is rejected. to delete them and start over, tap \"revoke all\", or add a client. every client has to be paired again.</string>
-    <string name="unreadable">the saved clients could not be read, so every client is rejected. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add a client.</string>
+    <string name="unreadable">the saved clients could not be read, so every client is rejected. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add a client. the blocked apps then go back to the default list, so add yours again first thing.</string>
     <string name="storage_problem_toast">mimic has a problem with its saved clients. see its clients tab.</string>
     <string name="not_saved_client">not saved: client %1$s was not added. free some space, then pair it, or reveal a token, again.</string>
     <string name="not_saved_mode">not saved: client %1$s was not set to allow_all, and still asks.</string>
@@ -66,10 +66,25 @@
     <string name="scope_once">just this once</string>
     <string name="scope_this_app">remember for this app</string>
     <string name="scope_all">remember for all apps</string>
+    <string name="prompt_intent_fmt">this time only, with exactly this:\n\n%1$s</string>
     <string name="prompt_allow">allow</string>
     <string name="prompt_deny">deny</string>
     <string name="prompt_allow_desc">mimic allow action</string>
     <string name="prompt_deny_desc">mimic deny action</string>
+
+    <string name="tab_blocked">blocked</string>
+    <string name="blocked_intro">no client can launch, read, or control these apps, or take a screenshot while one is on screen, whatever it is allowed otherwise. the list cannot know every bank or password app: check that yours are on it, and add those that are not.</string>
+    <string name="block_hint">package name, e.g. com.example.bank</string>
+    <string name="block_add">block app</string>
+    <string name="bad_package">that is not a package name.</string>
+    <string name="blocked_row_fmt">%1$s\n%2$s</string>
+    <string name="unblock">unblock</string>
+    <string name="unblock_desc">unblock %1$s</string>
+    <string name="unblock_title">unblock %1$s?</string>
+    <string name="unblock_warning">clients will be able to use this app, as far as their mode and grants allow. a client set to allow_all, or with a grant for all apps, can do so without asking.</string>
+    <string name="unblock_seeded_warning">warning: this app is blocked by default because it holds money, passwords, or login codes. clients will be able to read and control it, as far as their mode and grants allow. a client set to allow_all, or with a grant for all apps, can do so without asking.</string>
+    <string name="keep_blocked">keep blocked</string>
+    <string name="not_saved_unblock">not saved: %1$s is still blocked.</string>
 
     <string name="mode_fmt">mode: %1$s</string>
     <string name="mode_desc">mode %1$s</string>

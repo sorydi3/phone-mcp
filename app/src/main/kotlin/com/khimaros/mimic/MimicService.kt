@@ -10,10 +10,12 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Display
 import android.view.ContextThemeWrapper
@@ -23,6 +25,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
 import android.widget.RadioGroup
 import android.widget.TextView
@@ -31,6 +34,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
@@ -45,24 +49,67 @@ class MimicService : AccessibilityService() {
             private set
 
         fun isEnabled(): Boolean = instance != null
+
+        // android itself: the bars and the shade are windows of these.
+        private val SYSTEM_OWNERS = setOf("com.android.systemui", "android")
+
+        // where a tap opens other apps, besides home apps: the shade and recents, and
+        // android's choosers.
+        private val APP_OPENERS = SYSTEM_OWNERS + "com.android.intentresolver"
+
+        // all of the below are of the process, not of one service: android may replace the
+        // service while requests that began with the old one still go on.
+
+        // one request at a time has the turn: from before its prompt until the command that
+        // the user approved in it has ended. the next prompt would otherwise come up over the
+        // app that this command is for, and the command would be refused.
+        private val promptTurn = ReentrantLock(true)
+
+        // a gesture holds it from its checks until it has ended, and a prompt takes it before
+        // it comes up. so a gesture either ends before the prompt is there, or sees that it
+        // is. taken after promptTurn, never before it, and never on the main thread.
+        private val screen = ReentrantLock(true)
+
+        // prompts that are on screen, or about to be, or not quite gone. raised only with
+        // screen held. android's list of windows is not enough: it may be a moment old.
+        private val promptsUp = AtomicInteger()
+
+        // a gesture that may have left the finger down (its latch), or null: it should long
+        // have ended, but android has not said so, or the part that lifts the finger is yet
+        // to end. set only with screen held. no prompt comes up meanwhile.
+        private val unended = AtomicReference<CountDownLatch?>(null)
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        unended.set(null)  // android tells a new service nothing about the old one's gestures
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (instance === this) instance = null
+        disconnected()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        disconnected()
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    private fun disconnected() {
+        if (instance !== this) return
+        instance = null
+        unended.set(null)
+    }
+
+    // how often a window came, went, or changed: see captureScreenshot.
+    private val windowChanges = AtomicInteger()
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val type = event?.eventType ?: return
+        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            windowChanges.incrementAndGet()
+    }
 
     override fun onInterrupt() {}
 
@@ -71,25 +118,51 @@ class MimicService : AccessibilityService() {
     data class PromptOutcome(val allowed: Boolean, val scope: Permissions.Scope)
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val promptLock = ReentrantLock()
     @Volatile private var overlayView: View? = null
 
+    internal fun promptUp(): Boolean = promptsUp.get() > 0
+
+    internal fun gestureUnended(): Boolean = unended.get() != null
+
+    // by: the request's one deadline (SystemClock.uptimeMillis) for being in line, for the
+    // screen, and for the user's answer. how long it may still wait before its prompt is up.
+    private fun spare(by: Long): Long = by - Defaults.PROMPT_MIN_MS - SystemClock.uptimeMillis()
+
+    // both on the thread that asks. interrupting it ends the wait. false: not in time, and the
+    // turn was not taken.
+    fun takePromptTurn(by: Long): Boolean = promptTurn.tryLock(spare(by), TimeUnit.MILLISECONDS)
+
+    fun endPromptTurn() = promptTurn.unlock()
+
     // show an allow/deny overlay over the foreground app and block (off the main
-    // thread) until the user answers or the timeout elapses. one prompt at a time;
-    // null means no answer in time. uses an application overlay when the optional
-    // "draw over other apps" permission is granted, else an accessibility overlay.
+    // thread) until the user answers or it is too late (by). the caller has the turn, and
+    // keeps it until what was approved has run. null means no answer in time. uses an
+    // application overlay when the optional "draw over other apps" permission is granted,
+    // else an accessibility overlay. refused (BUSY_ERROR) if it could not come up in time.
     // interrupting the caller (its request was revoked) takes the prompt down.
-    fun promptPermission(label: String, id: String, cls: String, target: String, timeoutMs: Long): PromptOutcome? {
-        promptLock.lockInterruptibly()
+    // intent, if given, is shown in full, and the answer is for this one time only: a
+    // remembered one would cover intents that the user has not seen.
+    fun promptPermission(
+        label: String, id: String, cls: String, target: String, intent: String?, by: Long,
+    ): PromptOutcome? {
+        check(promptTurn.isHeldByCurrentThread) { "not this request's turn" }
+        if (!screen.tryLock(spare(by), TimeUnit.MILLISECONDS)) throw Blocklist.Refused(Blocklist.BUSY_ERROR)
+        try {
+            // it may have been blocked during the wait for an earlier prompt or a gesture.
+            if (Blocklist.blocks(this, target)) throw Blocklist.Refused(Blocklist.ERROR)
+            if (gestureUnended() || spare(by) < 0) throw Blocklist.Refused(Blocklist.BUSY_ERROR)
+            promptsUp.incrementAndGet()
+        } finally {
+            screen.unlock()
+        }
         try {
             val latch = CountDownLatch(1)
             val result = AtomicReference<PromptOutcome?>(null)
-            mainHandler.post { showPrompt(label, id, cls, target) { result.set(it); latch.countDown() } }
-            val answered = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            mainHandler.post { showPrompt(label, id, cls, target, intent) { result.set(it); latch.countDown() } }
+            val answered = latch.await(by - SystemClock.uptimeMillis(), TimeUnit.MILLISECONDS)
             return if (answered) result.get() else null
         } finally {
-            mainHandler.post { removePrompt() }
-            promptLock.unlock()
+            mainHandler.post { removePrompt(); promptsUp.decrementAndGet() }
         }
     }
 
@@ -104,7 +177,9 @@ class MimicService : AccessibilityService() {
         mainHandler.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
     }
 
-    private fun showPrompt(label: String, id: String, cls: String, target: String, onResult: (PromptOutcome) -> Unit) {
+    private fun showPrompt(
+        label: String, id: String, cls: String, target: String, intent: String?, onResult: (PromptOutcome) -> Unit,
+    ) {
         removePrompt()
         val wm = getSystemService(WindowManager::class.java)
             ?: return onResult(PromptOutcome(false, Permissions.Scope.ONCE))
@@ -115,9 +190,14 @@ class MimicService : AccessibilityService() {
         view.findViewById<TextView>(R.id.prompt_text).text =
             getString(R.string.prompt_fmt, label, id, ActionClass.verb(cls), targetLabel)
         val scopeGroup = view.findViewById<RadioGroup>(R.id.prompt_scope)
-        fun scope(): Permissions.Scope = when (scopeGroup.checkedRadioButtonId) {
-            R.id.scope_once -> Permissions.Scope.ONCE
-            R.id.scope_all -> Permissions.Scope.ALL_APPS
+        if (intent != null) {
+            view.findViewById<TextView>(R.id.prompt_intent).text = getString(R.string.prompt_intent_fmt, intent)
+            view.findViewById<View>(R.id.prompt_intent_box).visibility = View.VISIBLE
+            scopeGroup.visibility = View.GONE
+        }
+        fun scope(): Permissions.Scope = when {
+            intent != null || scopeGroup.checkedRadioButtonId == R.id.scope_once -> Permissions.Scope.ONCE
+            scopeGroup.checkedRadioButtonId == R.id.scope_all -> Permissions.Scope.ALL_APPS
             else -> Permissions.Scope.THIS_APP
         }
         view.findViewById<Button>(R.id.prompt_allow).setOnClickListener { removePrompt(); onResult(PromptOutcome(true, scope())) }
@@ -144,26 +224,267 @@ class MimicService : AccessibilityService() {
     private fun removePrompt() {
         val v = overlayView ?: return
         overlayView = null
-        try { getSystemService(WindowManager::class.java)?.removeView(v) } catch (_: Exception) {}
+        // at once, since promptsUp says right after this that it is gone.
+        try { getSystemService(WindowManager::class.java)?.removeViewImmediate(v) } catch (_: Exception) {}
     }
+
+    // ---- what may be read and acted on ----
+    // each read and act below checks for itself, right before it, since the screen can change
+    // at any time after a command was admitted. refusals are thrown (Blocklist.Refused). app is
+    // always the one that the command was authorized for: it has to be the one in front.
+
+    // what android remembers for us may be a moment old. before android 13 there is no way
+    // to ask again, only events that keep it up to date.
+    private fun forgetScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) clearCache()
+    }
+
+    // the root of every window on screen, not only the active one: in split screen, or behind
+    // a picture-in-picture window, a blocked app can be seen and touched without being active.
+    // refused if any of them is blocked, if app is not in front, or if android does not tell
+    // all of it: no windows, an app's window with nothing known about it, or an active window
+    // that is not among them. other windows without a root (some system overlays never have
+    // one) are let through here, but may not be touched (see requireGesture).
+    private fun allowedRoots(app: String): List<AccessibilityNodeInfo> {
+        val deadline = System.currentTimeMillis() + Defaults.SCREEN_KNOWN_MS
+        while (true) {
+            forgetScreen()
+            val active = rootInActiveWindow
+            val shown = windows
+            val byWindow = shown.map { it.type to it.root }
+            val roots = (listOfNotNull(active) + byWindow.mapNotNull { it.second }).distinct()
+            if (roots.any { Blocklist.blocks(this, it.packageName?.toString()) }) throw Blocklist.Refused(Blocklist.ERROR)
+            val front = active?.packageName?.toString()
+            val unknown = front == null || shown.none { it.id == active?.windowId } ||
+                byWindow.any { (type, root) -> type == AccessibilityWindowInfo.TYPE_APPLICATION && root?.packageName == null }
+            if (!unknown) {
+                if (front != app) throw Blocklist.Refused(Blocklist.FRONT_ERROR)
+                // whoever may read mimic's own screen may still not read a prompt.
+                val activity = shown.any { it.id == active?.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                if (app == packageName && (promptUp() || !activity)) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+                return roots
+            }
+            if (System.currentTimeMillis() >= deadline) throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+            Thread.sleep(Defaults.SCREEN_POLL_MS)
+        }
+    }
+
+    fun requireAllowed(app: String) {
+        allowedRoots(app)
+    }
+
+    private fun isOwn(root: AccessibilityNodeInfo): Boolean = root.packageName?.toString() == packageName
+
+    // a prompt, and not mimic's activity: both are of mimic's package. a prompt is an overlay,
+    // of either kind, and android may still have it in front for a moment after it is gone. if
+    // android does not say what window it is, it may be one.
+    private fun isPrompt(root: AccessibilityNodeInfo): Boolean =
+        isOwn(root) && root.window?.type != AccessibilityWindowInfo.TYPE_APPLICATION
+
+    // for input. mimic's own screen is for the user alone, or a client could take apps off the
+    // blocklist there, or answer a prompt.
+    private fun requireTouchable(app: String): List<AccessibilityNodeInfo> {
+        val roots = allowedRoots(app)
+        if (roots.any { isOwn(it) }) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+        return roots
+    }
+
+    // for a gesture, by the windows it touches. android gives all of it to the window that it
+    // starts in, whatever comes up meanwhile, so that one has to be known, and of no other
+    // app. android's own windows (the bars, the shade) and the keyboard come with any app.
+    // press: it may be a tap or a long press, which a scroll never is. returns the windows that
+    // it went by.
+    private fun requireGesture(app: String, x1: Int, y1: Int, x2: Int, y2: Int, press: Boolean): List<Shown> {
+        val roots = requireTouchable(app)
+        val shown = windows.sortedByDescending { it.layer }
+        val first = shown.firstOrNull { holds(it, x1, y1) } ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        val root = first.root
+        var pastes = false
+        if (first.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+            if (root == null) throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+            val owner = root.packageName?.toString() ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+            if (Blocklist.blocks(this, owner)) throw Blocklist.Refused(Blocklist.ERROR)
+            if (owner == packageName) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+            val system = first.type != AccessibilityWindowInfo.TYPE_APPLICATION && owner in SYSTEM_OWNERS
+            if (owner != app && !system) throw Blocklist.Refused(Blocklist.OTHER_ERROR)
+            val names = NodeTree.namesAt(root, x1, y1)
+            requireNotOpening(owner, names)
+            pastes = isPaste(names)
+        }
+        // pressing a password field brings up "paste", and dragged text is dropped where the
+        // finger lifts.
+        val last = shown.firstOrNull { holds(it, x2, y2) }?.root
+        if (press && ((root != null && NodeTree.secretAt(root, x1, y1)) || (last != null && NodeTree.secretAt(last, x2, y2))))
+            throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+        val touched = span(x1, y1, x2, y2)
+        val onKeyboard = shown.any { w ->
+            w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                Rect.intersects(Rect().also { w.getBoundsInScreen(it) }, touched)
+        }
+        if ((onKeyboard || pastes) && typesPassword(roots)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+        return shown.map { seen(it) }
+    }
+
+    // a window as far as it matters for where a gesture goes.
+    private data class Shown(val id: Int, val layer: Int, val bounds: Rect)
+
+    private fun seen(window: AccessibilityWindowInfo) =
+        Shown(window.id, window.layer, Rect().also { window.getBoundsInScreen(it) })
+
+    // the last step before a gesture is dispatched, with screen held until it has ended. the
+    // checks in requireGesture take a while, so what they went by is looked at once more: the
+    // app in front, and every window. if a window came, went, or moved, all is checked again.
+    // meanwhile is for tests: it runs between the checks and that last look.
+    private fun requireSteady(
+        app: String, x1: Int, y1: Int, x2: Int, y2: Int, press: Boolean, meanwhile: () -> Unit = {},
+    ) {
+        check(screen.isHeldByCurrentThread) { "a prompt could come up" }
+        if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+        for (i in 1..Defaults.GESTURE_TRIES) {
+            val before = requireGesture(app, x1, y1, x2, y2, press)
+            meanwhile()
+            requireTouchable(app)
+            if (windows.sortedByDescending { it.layer }.map { seen(it) } == before) return
+        }
+        throw Blocklist.Refused(Blocklist.MOVING_ERROR)
+    }
+
+    // for a click on a node, which needs no gesture: it reaches a key on the keyboard, or
+    // "paste", just as well.
+    private fun requireClick(app: String, node: AccessibilityNodeInfo) {
+        val roots = requireTouchable(app)
+        requireFresh(node)
+        val names = NodeTree.namesAround(node)
+        requireNotOpening(node.packageName?.toString() ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR), names)
+        val onKeyboard = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.id == node.windowId }
+        if ((onKeyboard || isPaste(names)) && typesPassword(roots)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+    }
+
+    // the node as it is now: it may have become a password field since it was found. if
+    // android no longer has it, nothing is known about it.
+    private fun requireFresh(node: AccessibilityNodeInfo) {
+        if (!node.refresh()) throw Blocklist.Refused(Blocklist.GONE_ERROR)
+        if (NodeTree.secret(node)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+    }
+
+    // whether what is typed or pasted now may go into a password field. if no text field says
+    // that it has the focus, any password field on screen may have it.
+    private fun typesPassword(roots: List<AccessibilityNodeInfo>): Boolean {
+        val focused = roots.mapNotNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        if (focused.any { !it.refresh() || NodeTree.secret(it) }) return true
+        return focused.none { it.isEditable } && roots.any { NodeTree.showsSecret(it) }
+    }
+
+    // android's own word for it, in the user's language, as the text menu has it.
+    private fun isPaste(names: List<String>): Boolean {
+        val paste = getString(android.R.string.paste)
+        return names.any { it.contains(paste, ignoreCase = true) }
+    }
+
+    // a launcher icon, a card in recents, or a notification opens an app with no launch of
+    // ours. which one is only known by the name on it.
+    private fun requireNotOpening(owner: String, names: List<String>) {
+        if (opensApps(owner) && Blocklist.named(this, names)) throw Blocklist.Refused(Blocklist.ERROR)
+    }
+
+    private fun opensApps(pkg: String): Boolean = pkg in APP_OPENERS ||
+        packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+            .any { it.activityInfo.packageName == pkg }
+
+    private fun holds(window: AccessibilityWindowInfo, x: Int, y: Int): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            Region().also { window.getRegionInScreen(it) }.contains(x, y)
+        else Rect().also { window.getBoundsInScreen(it) }.contains(x, y)
+
+    // returns which windows are on screen, to tell whether that changed.
+    private fun requireCapturable(app: String): List<Int> {
+        if (allowedRoots(app).any { NodeTree.showsSecret(it) }) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+        return windows.map { it.id }
+    }
+
+    // an answered prompt stays on screen for a moment, and would count as our own screen. then
+    // it takes android another moment to say which app is in front again. that may be mimic.
+    fun awaitPromptGone() {
+        val deadline = System.currentTimeMillis() + Defaults.PROMPT_GONE_MS
+        while (System.currentTimeMillis() < deadline) {
+            forgetScreen()
+            val front = rootInActiveWindow
+            if (!promptUp() && front?.packageName != null && !isPrompt(front) && windows.none { overlaid(it) }) return
+            Thread.sleep(Defaults.SCREEN_POLL_MS)
+        }
+    }
+
+    private fun overlaid(window: AccessibilityWindowInfo): Boolean =
+        window.type != AccessibilityWindowInfo.TYPE_APPLICATION && window.root?.let { isOwn(it) } == true
 
     // ---- view ----
 
-    fun activeRoot(): AccessibilityNodeInfo? = rootInActiveWindow
+    // only the name, to compare: this checks nothing.
+    fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
+
+    // the app in front, to authorize against. it may be a blocked one: check before naming it.
+    // refused while a prompt is up, whatever is in front: a prompt would pass for mimic itself,
+    // and the user would be asked about, or a grant would cover, a screen nobody meant. looked
+    // at again once the root is read, since a prompt counts as up before it can be in front.
+    fun front(): String {
+        val deadline = System.currentTimeMillis() + Defaults.SCREEN_KNOWN_MS
+        while (true) {
+            forgetScreen()
+            val root = rootInActiveWindow
+            if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+            val name = root?.packageName?.toString()
+            if (root != null && name != null && !isPrompt(root)) return name
+            if (System.currentTimeMillis() >= deadline) throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+            Thread.sleep(Defaults.SCREEN_POLL_MS)
+        }
+    }
+
+    // all that is read later through this root is from the same window, so of the same app.
+    fun activeRoot(app: String): AccessibilityNodeInfo {
+        requireAllowed(app)
+        val root = rootInActiveWindow ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        // another window may have become active since.
+        val front = root.packageName?.toString()
+        if (Blocklist.blocks(this, front)) throw Blocklist.Refused(Blocklist.ERROR)
+        if (front != app) throw Blocklist.Refused(Blocklist.FRONT_ERROR)
+        // the root may be a prompt's by now: see front.
+        if (app == packageName && (promptUp() || isPrompt(root))) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+        return root
+    }
 
     // the node holding input focus -- the target when set-text is called without a
     // query, so text lands in whatever field is currently active.
-    fun focusedInput(): AccessibilityNodeInfo? =
-        activeRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    fun focusedInput(app: String): AccessibilityNodeInfo? =
+        activeRoot(app).findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
     // ---- interact ----
 
-    fun tap(x: Int, y: Int, durationMs: Long): Boolean = dispatchPath(linePath(x, y, x, y), durationMs)
+    // endBy (SystemClock.uptimeMillis), here and below: a gesture that might not have ended by
+    // then is not dispatched, and this is thrown.
+    class OutOfTime : RuntimeException(
+        "too little time is left for a gesture of this duration; run it again, with a shorter one, or use http",
+    )
 
-    fun longPress(x: Int, y: Int, durationMs: Long): Boolean = dispatchPath(linePath(x, y, x, y), durationMs)
+    fun tap(app: String, x: Int, y: Int, durationMs: Long, endBy: Long = Defaults.NO_DEADLINE): Boolean =
+        swipe(app, x, y, x, y, durationMs, endBy)
 
-    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
-        dispatchPath(linePath(x1, y1, x2, y2), durationMs)
+    fun longPress(app: String, x: Int, y: Int, durationMs: Long, endBy: Long = Defaults.NO_DEADLINE): Boolean =
+        swipe(app, x, y, x, y, durationMs, endBy)
+
+    // meanwhile: see requireSteady.
+    fun swipe(
+        app: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, endBy: Long = Defaults.NO_DEADLINE,
+        meanwhile: () -> Unit = {},
+    ): Boolean {
+        require(durationMs <= Defaults.GESTURE_MAX_MS) { "duration is at most ${Defaults.GESTURE_MAX_MS} ms" }
+        val lasts = durationMs.coerceAtLeast(1)
+        val stroke = GestureDescription.StrokeDescription(linePath(x1, y1, x2, y2), 0, lasts)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return withScreen(lasts, endBy) {
+            requireSteady(app, x1, y1, x2, y2, press = true, meanwhile)
+            dispatchSync(gesture, endOf(lasts, endBy))
+        }
+    }
 
     // the real size of the default display in pixels (width, height), used to
     // derive scroll endpoints so a caller need not know the device resolution.
@@ -177,16 +498,20 @@ class MimicService : AccessibilityService() {
     // finger moves up), "right" reveals content further right (the finger moves
     // left). it ends with a brief hold so the finger lifts at ~zero velocity and
     // the list does not fling past content. returns false for an unknown direction.
-    fun scroll(direction: String, durationMs: Long): Boolean {
+    // lift is for tests: it dispatches the hold, which lifts the finger.
+    fun scroll(
+        app: String, direction: String, durationMs: Long, endBy: Long = Defaults.NO_DEADLINE,
+        lift: (GestureDescription, GestureResultCallback) -> Boolean = send,
+    ): Boolean {
         val (w, h) = screenSize()
         val cx = w / 2; val cy = h / 2
         val dx = (w * Defaults.SCROLL_FRACTION / 2).toInt()
         val dy = (h * Defaults.SCROLL_FRACTION / 2).toInt()
         return when (direction) {
-            "down" -> dragHold(cx, cy + dy, cx, cy - dy, durationMs)
-            "up" -> dragHold(cx, cy - dy, cx, cy + dy, durationMs)
-            "right" -> dragHold(cx + dx, cy, cx - dx, cy, durationMs)
-            "left" -> dragHold(cx - dx, cy, cx + dx, cy, durationMs)
+            "down" -> dragHold(app, cx, cy + dy, cx, cy - dy, durationMs, endBy, lift)
+            "up" -> dragHold(app, cx, cy - dy, cx, cy + dy, durationMs, endBy, lift)
+            "right" -> dragHold(app, cx + dx, cy, cx - dx, cy, durationMs, endBy, lift)
+            "left" -> dragHold(app, cx - dx, cy, cx + dx, cy, durationMs, endBy, lift)
             else -> false
         }
     }
@@ -196,15 +521,30 @@ class MimicService : AccessibilityService() {
     // the content then moves exactly the dragged distance, which is what keeps a
     // scroll-until-found from skipping a row between steps. implemented as a
     // continued stroke: the move, then a same-point hold that finally lifts.
-    private fun dragHold(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
-        val move = GestureDescription.StrokeDescription(
-            linePath(x1, y1, x2, y2), 0, durationMs.coerceAtLeast(1), true)
-        if (!dispatchSync(GestureDescription.Builder().addStroke(move).build())) return false
+    private fun dragHold(
+        app: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, endBy: Long,
+        lift: (GestureDescription, GestureResultCallback) -> Boolean,
+    ): Boolean {
+        val lasts = durationMs.coerceAtLeast(1)
+        val move = GestureDescription.StrokeDescription(linePath(x1, y1, x2, y2), 0, lasts, true)
         val hold = move.continueStroke(linePath(x2, y2, x2, y2), 0, Defaults.SCROLL_HOLD_MS, false)
-        return dispatchSync(GestureDescription.Builder().addStroke(hold).build())
+        // not checked again before the hold: that only lifts the finger, which it must, and
+        // goes to the window that the drag started in. an interrupt does not come between them.
+        // from the move on, the gesture counts as unended until the hold has ended: so it does
+        // when screen is let go, if the hold could not be dispatched. the hold is tried also if
+        // android has not said how the move went. both share one margin.
+        return withScreen(lasts + Defaults.SCROLL_HOLD_MS, endBy) {
+            requireSteady(app, x1, y1, x2, y2, press = false)
+            val end = endOf(lasts + Defaults.SCROLL_HOLD_MS, endBy)
+            val moved = dispatchSync(
+                GestureDescription.Builder().addStroke(move).build(), end - Defaults.SCROLL_HOLD_MS, lifts = false)
+            if (!moved && !gestureUnended()) false
+            else dispatchSync(GestureDescription.Builder().addStroke(hold).build(), end, send = lift) && moved
+        }
     }
 
-    fun globalNav(nav: String): Boolean {
+    // back and recents may bring up a blocked app. which one comes is not known before.
+    fun globalNav(app: String, nav: String): Boolean {
         val action = when (nav) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
@@ -212,22 +552,30 @@ class MimicService : AccessibilityService() {
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
             else -> return false
         }
+        requireAllowed(app)
         return performGlobalAction(action)
     }
 
     // click a resolved node, climbing to a clickable ancestor and finally tapping
     // its center, so a non-clickable label inside a clickable row still works.
-    fun clickNode(node: AccessibilityNodeInfo): Boolean {
+    fun clickNode(app: String, node: AccessibilityNodeInfo, endBy: Long = Defaults.NO_DEADLINE): Boolean {
+        requireClick(app, node)
         var n: AccessibilityNodeInfo? = node
         while (n != null) {
-            if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            if (n.isClickable) {
+                requireClick(app, n)
+                if (n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
             n = n.parent
         }
         val r = Rect().also { node.getBoundsInScreen(it) }
-        return tap(r.centerX(), r.centerY(), Defaults.TAP_DURATION_MS)
+        return tap(app, r.centerX(), r.centerY(), Defaults.TAP_DURATION_MS, endBy)
     }
 
-    fun setNodeText(node: AccessibilityNodeInfo, text: String): Boolean {
+    fun setNodeText(app: String, node: AccessibilityNodeInfo, text: String): Boolean {
+        if (NodeTree.secret(node)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+        requireTouchable(app)
+        requireFresh(node)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
@@ -239,9 +587,28 @@ class MimicService : AccessibilityService() {
     // capture the default display and encode it. blocks (off the main thread) for
     // the framework callback. the system rate-limits this to about one per second.
     // requires android:canTakeScreenshot in the service config (api 30+).
-    @SuppressLint("NewApi")
-    fun captureScreenshot(format: String, quality: Int, scale: Double): ByteArray? {
+    //
+    // taking it is not instant, so what came on screen meanwhile may be in it. it counts only
+    // if the screen may be captured before and after, with the same windows, and android told
+    // of no change to any between: that shows what came and went again. a change that is not
+    // one of windows, or that android tells of too late, is not noticed.
+    fun captureScreenshot(app: String, format: String, quality: Int, scale: Double): ByteArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        for (i in 1..Defaults.SCREENSHOT_TRIES) {
+            val changes = windowChanges.get()
+            val before = requireCapturable(app)
+            val shot = shoot(format, quality, scale)
+            Thread.sleep(Defaults.SCREEN_EVENTS_MS)
+            val after = requireCapturable(app)
+            if (shot == null) return null
+            if (after == before && windowChanges.get() == changes) return shot
+            if (i < Defaults.SCREENSHOT_TRIES) Thread.sleep(Defaults.SCREENSHOT_RETRY_MS)
+        }
+        throw Blocklist.Refused(Blocklist.UNSTEADY_ERROR)
+    }
+
+    @SuppressLint("NewApi")
+    private fun shoot(format: String, quality: Int, scale: Double): ByteArray? {
         val latch = CountDownLatch(1)
         val result = AtomicReference<ByteArray?>(null)
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
@@ -290,22 +657,78 @@ class MimicService : AccessibilityService() {
         lineTo(x2.toFloat(), y2.toFloat())
     }
 
-    private fun dispatchPath(path: Path, durationMs: Long): Boolean =
-        dispatchSync(GestureDescription.Builder().addStroke(
-            GestureDescription.StrokeDescription(path, 0, durationMs.coerceAtLeast(1))).build())
+    private fun span(x1: Int, y1: Int, x2: Int, y2: Int): Rect =
+        Rect(minOf(x1, x2), minOf(y1, y2), maxOf(x1, x2) + 1, maxOf(y1, y2) + 1)
 
-    // dispatch a gesture and block until the framework reports completion. the
-    // caller runs on the receiver's async background thread, so the main-thread
-    // result callback can fire and release the latch (no deadlock).
-    private fun dispatchSync(gesture: GestureDescription): Boolean {
+    // by when android should have said that a gesture has ended which lasts so long and is
+    // dispatched now. refused if that is after endBy.
+    private fun endOf(lastsMs: Long, endBy: Long): Long {
+        val end = SystemClock.uptimeMillis() + lastsMs + Defaults.GESTURE_MARGIN_MS
+        if (end > endBy) throw OutOfTime()
+        return end
+    }
+
+    // run a gesture, from its checks to its end, with screen held. the wait for that is short,
+    // leaves enough time for the gesture, and is ended by an interrupt: nothing has been
+    // dispatched yet. the checks take time too, so endOf is asked again after them.
+    private fun <T> withScreen(lastsMs: Long, endBy: Long, block: () -> T): T {
+        val waitMs = minOf(Defaults.GESTURE_WAIT_MS, endBy - endOf(lastsMs, endBy))
+        if (!screen.tryLock(waitMs, TimeUnit.MILLISECONDS)) throw Blocklist.Refused(Blocklist.GESTURE_ERROR)
+        try {
+            return block()
+        } finally {
+            screen.unlock()
+        }
+    }
+
+    private val send = { gesture: GestureDescription, callback: GestureResultCallback ->
+        dispatchGesture(gesture, callback, null)
+    }
+
+    // dispatch a gesture, and block until android says that it was completed or cancelled, or
+    // until the deadline (see endOf). the caller is not on the main thread, so the result
+    // callback there can fire and release the latch (no deadlock).
+    // lifts: the finger is up once it is completed. it is not if the gesture is to be
+    // continued: then only cancelling lifts it.
+    // unless the finger is known to be up, it counts as unended: this returns, but no prompt
+    // comes up until android does say so, a later gesture has ended (android cancels the
+    // earlier one for it), or the service is gone. a gesture that could not be dispatched
+    // changes nothing about an earlier one.
+    private fun dispatchSync(
+        gesture: GestureDescription, deadline: Long, lifts: Boolean = true,
+        send: (GestureDescription, GestureResultCallback) -> Boolean = this.send,
+    ): Boolean {
+        check(screen.isHeldByCurrentThread) { "a prompt could come up" }
         val latch = CountDownLatch(1)
         val ok = AtomicBoolean(false)
-        val started = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(d: GestureDescription?) { ok.set(true); latch.countDown() }
-            override fun onCancelled(d: GestureDescription?) { latch.countDown() }
-        }, null)
+        val lifted = { latch.countDown(); unended.compareAndSet(latch, null) }
+        val started = send(gesture, object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { ok.set(true); if (lifts) lifted() else latch.countDown() }
+            override fun onCancelled(d: GestureDescription?) { lifted() }
+        })
         if (!started) return false
-        latch.await(Defaults.GESTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        awaitEnd(latch, deadline)
+        unended.set(latch)
+        // either may have happened before that, and will not happen again.
+        val up = latch.count == 0L && (lifts || !ok.get())
+        if (up || instance !== this) unended.compareAndSet(latch, null)
         return ok.get()
+    }
+
+    // whether it ended in time. an interrupt (the request was revoked) does not end the
+    // gesture, so it does not end the wait either: it is kept for whatever blocks next.
+    private fun awaitEnd(latch: CountDownLatch, deadline: Long): Boolean {
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return latch.await(deadline - SystemClock.uptimeMillis(), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 }

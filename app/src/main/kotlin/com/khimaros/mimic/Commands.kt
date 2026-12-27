@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -36,12 +37,17 @@ object Commands {
     // strings (intent extras, query params, json fields). bad arguments come back as
     // a failed Result, including ones android refuses (an overlong gesture is an
     // IllegalStateException). an interrupt is not caught: it means stop. launch is not
-    // here: it runs only on the target it was authorized for (see runGuarded).
-    fun run(ctx: Context, action: String, get: (String) -> String?): Result = try {
+    // here: it runs only on the target it was authorized for (see runGuarded). app is the one
+    // that a command on the screen was authorized for: each read and act is refused unless
+    // that app is in front right then, and none is without one. endBy (SystemClock.uptimeMillis)
+    // is when its gestures have to have ended.
+    fun run(
+        ctx: Context, action: String, get: (String) -> String?, app: String = "", endBy: Long = Defaults.NO_DEADLINE,
+    ): Result = try {
         when (action) {
             Cmd.STATUS -> ok(status(ctx))
             Cmd.PACKAGES -> packages(ctx, get)   // package listing does not need the mimic service
-            else -> withService { service -> dispatch(service, action, get) }
+            else -> withService { service -> dispatch(service, app, action, get, endBy) }
         }
     } catch (e: RuntimeException) {
         fail(e.message ?: "bad arguments")
@@ -50,7 +56,8 @@ object Commands {
     // authorization wrapper around run(). with approval enforcement off (it is on by
     // default) or for an exempt command, only the permit is checked. otherwise it
     // resolves the per-token grant for this (class, target app), prompting the user
-    // when unknown and waiting up to the surface's timeout. a command is admitted in a
+    // when unknown and waiting until promptBy (SystemClock.uptimeMillis), which counts the
+    // time in line behind other requests too. a command is admitted in a
     // commit right before it runs, after any wait for approval. that commit goes by the
     // client's token, mode, and grants as they are then, not as they were when the
     // token was matched. if the request or its client was revoked by then, this throws
@@ -58,14 +65,17 @@ object Commands {
     // permit must be the client's own (see Access.Permit.forClient).
     //
     // a launch is resolved once, here. the app it resolves to is the one that is
-    // authorized, shown in the prompt, remembered, and started.
+    // authorized, shown in the prompt, remembered, and started. one that is not simply an
+    // app's launcher entry (launch.shown) is always put to the user, who sees all of it: no
+    // mode or grant allows it, nor does turning approval off.
     fun runGuarded(
         ctx: Context,
         action: String,
         get: (String) -> String?,
         record: TokenStore.Record,
-        promptTimeoutMs: Long,
+        promptBy: Long,
         permit: Access.Permit,
+        endBy: Long = Defaults.NO_DEADLINE,
     ): Result {
         val cls = ActionClass.of(action)
         if (cls == null) {
@@ -79,58 +89,92 @@ object Commands {
             permit.check()
             return fail(e.message ?: "bad arguments")
         }
-        val target = launch?.target ?: targetOf(cls)
-        val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get) }
+        // before anything the user has allowed counts, and before they are asked. what runs
+        // checks again (see start and MimicService): waiting for an answer takes a while.
+        val target = try {
+            (launch?.target ?: targetOf(cls)).also { requireUnblocked(ctx, cls, it) }
+        } catch (e: Blocklist.Refused) {
+            permit.check()
+            return fail(e.message ?: Blocklist.ERROR)
+        }
+        val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }
         val decision = permit.commit {
             val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
-            if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
+            val decided = if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
             else Permissions.decision(ctx, client.id, client.mode, cls, target)
+            // with nothing to start there is nothing to ask: start only says why.
+            val mustAsk = launch != null && launch.intent != null && launch.shown != null
+            if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided
         }
         return when (decision) {
             Permissions.Decision.ALLOW -> admitted()
-            Permissions.Decision.DENY -> denied(cls, target)
-            Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit, admitted)
+            Permissions.Decision.DENY -> denied(ctx, cls, target)
+            Permissions.Decision.ASK -> ask(ctx, record, cls, target, launch?.shown, promptBy, permit, admitted)
         }
     }
 
+    private fun onScreen(cls: String): Boolean = cls != ActionClass.LAUNCH && cls != ActionClass.PACKAGES
+
+    // the target itself, since it is named in the prompt and in errors: it may have been in
+    // front when it was looked up, and be gone from the screen by now. then all that is on
+    // screen.
+    private fun requireUnblocked(ctx: Context, cls: String, target: String) {
+        if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)
+        if (onScreen(cls)) MimicService.instance?.requireAllowed(target)
+    }
+
     private fun ask(
-        ctx: Context, record: TokenStore.Record, cls: String, target: String, timeoutMs: Long,
+        ctx: Context, record: TokenStore.Record, cls: String, target: String, shown: String?, promptBy: Long,
         permit: Access.Permit, admitted: () -> Result,
     ): Result {
         val service = MimicService.instance
             ?: return fail("permission_required: enable the mimic accessibility service to approve")
-        // blocks until the user answers the on-device prompt or the window closes.
-        val outcome = permit.await { service.promptPermission(record.label, record.id, cls, target, timeoutMs) }
-            ?: return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
-        // remembering the answer and admitting the command are one step, so a revoked
-        // request or client gets neither: no grant is left behind for a command that was
-        // refused. an approval admits only this command until it is saved: others that
-        // it would cover still ask, since the save may fail.
-        val answer = permit.commit {
-            if (outcome.scope == Permissions.Scope.ONCE) {
-                null
-            } else {
-                val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
-                Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
-            }
-        }
-        // saved after the command, so that the disk does not come between admitting it
-        // and starting it, but before the client hears anything.
+        var answer: Permissions.Answer? = null
+        // kept until the approved command has ended, or the next request's prompt would come
+        // up over the app that it is for.
+        if (!permit.await { service.takePromptTurn(promptBy) }) return fail(Blocklist.BUSY_ERROR)
         try {
-            return if (outcome.allowed) admitted() else denied(cls, target)
+            // blocks until the user answers the on-device prompt or the window closes.
+            val outcome = try {
+                permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy) }
+            } catch (e: Blocklist.Refused) {
+                permit.check()
+                return fail(e.message ?: Blocklist.ERROR)
+            } ?: return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
+            if (outcome.allowed && onScreen(cls)) permit.await { service.awaitPromptGone() }
+            // remembering the answer and admitting the command are one step, so a revoked
+            // request or client gets neither: no grant is left behind for a command that was
+            // refused. an approval admits only this command until it is saved: others that
+            // it would cover still ask, since the save may fail.
+            answer = permit.commit {
+                if (outcome.scope == Permissions.Scope.ONCE) {
+                    null
+                } else {
+                    val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
+                    Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
+                }
+            }
+            return if (outcome.allowed) admitted() else denied(ctx, cls, target)
         } finally {
-            if (answer != null) Permissions.saveAnswer(ctx, answer)
+            service.endPromptTurn()
+            // saved after the command, so that the disk does not come between admitting it
+            // and starting it, but before the client hears anything.
+            answer?.let { Permissions.saveAnswer(ctx, it) }
         }
     }
 
-    private fun denied(cls: String, target: String): Result =
-        fail("permission_denied: not allowed to ${ActionClass.verb(cls)} ${targetLabel(target)}")
+    // the target may have been blocked since it was checked, and a blocked app is not named.
+    private fun denied(ctx: Context, cls: String, target: String): Result =
+        if (Blocklist.blocks(ctx, target)) fail(Blocklist.ERROR)
+        else fail("permission_denied: not allowed to ${ActionClass.verb(cls)} ${targetLabel(target)}")
 
     // the app a request other than launch acts on: the foreground app for screen reads
-    // and input, all apps for the package listing.
+    // and input, all apps for the package listing. throws Blocklist.Refused if android
+    // cannot tell which app is in front, or while a prompt is up: the prompt is in front
+    // then, and would pass for mimic's own screen.
     private fun targetOf(cls: String): String = when (cls) {
         ActionClass.PACKAGES -> Permissions.TARGET_ANY
-        else -> MimicService.instance?.activeRoot()?.packageName?.toString() ?: "(screen)"
+        else -> MimicService.instance?.front() ?: "(screen)"
     }
 
     private fun targetLabel(target: String): String =
@@ -157,31 +201,33 @@ object Commands {
         return block(service)
     }
 
-    private fun dispatch(service: MimicService, action: String, get: (String) -> String?): Result = when (action) {
-        Cmd.DUMP, Cmd.FIND -> view(service, action, get)
-        Cmd.TAP -> performed(service.tap(int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.TAP_DURATION_MS)))
-        Cmd.LONG_PRESS -> performed(service.longPress(int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.LONG_PRESS_DURATION_MS)))
-        Cmd.SWIPE -> performed(service.swipe(int(get, Extras.X), int(get, Extras.Y), int(get, Extras.X2), int(get, Extras.Y2), dur(get, Defaults.SWIPE_DURATION_MS)))
-        Cmd.CLICK -> click(service, get)
-        Cmd.SET_TEXT -> setText(service, get)
-        Cmd.GLOBAL -> performed(service.globalNav(get(Extras.NAV) ?: ""))
-        Cmd.SCROLL -> scrollFor(service, get)
-        Cmd.WAIT -> waitFor(service, get)
-        Cmd.SCREENSHOT -> screenshot(service, get)
+    private fun dispatch(
+        service: MimicService, app: String, action: String, get: (String) -> String?, endBy: Long,
+    ): Result = when (action) {
+        Cmd.DUMP, Cmd.FIND -> view(service, app, action, get)
+        Cmd.TAP -> performed(service.tap(app, int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.TAP_DURATION_MS), endBy))
+        Cmd.LONG_PRESS -> performed(service.longPress(app, int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.LONG_PRESS_DURATION_MS), endBy))
+        Cmd.SWIPE -> performed(service.swipe(app, int(get, Extras.X), int(get, Extras.Y), int(get, Extras.X2), int(get, Extras.Y2), dur(get, Defaults.SWIPE_DURATION_MS), endBy))
+        Cmd.CLICK -> click(service, app, get, endBy)
+        Cmd.SET_TEXT -> setText(service, app, get)
+        Cmd.GLOBAL -> performed(service.globalNav(app, get(Extras.NAV) ?: ""))
+        Cmd.SCROLL -> scrollFor(service, app, get, endBy)
+        Cmd.WAIT -> waitFor(service, app, get)
+        Cmd.SCREENSHOT -> screenshot(service, app, get)
         else -> fail("unknown command: $action")
     }
 
-    private fun screenshot(service: MimicService, get: (String) -> String?): Result {
+    private fun screenshot(service: MimicService, app: String, get: (String) -> String?): Result {
         val format = get(Extras.FORMAT) ?: Defaults.SCREENSHOT_FORMAT
         val quality = get(Extras.QUALITY)?.toIntOrNull() ?: Defaults.SCREENSHOT_QUALITY
         val scale = get(Extras.SCALE)?.toDoubleOrNull() ?: 1.0
-        val bytes = service.captureScreenshot(format, quality, scale)
+        val bytes = service.captureScreenshot(app, format, quality, scale)
             ?: return fail("screenshot failed (unsupported, rate-limited, or capture denied)")
         return ok(bytes)
     }
 
-    private fun view(service: MimicService, action: String, get: (String) -> String?): Result {
-        val root = service.activeRoot() ?: return fail("no active window")
+    private fun view(service: MimicService, app: String, action: String, get: (String) -> String?): Result {
+        val root = service.activeRoot(app)
         var cfg = ViewConfig.from(get)
         // FIND defaults to a flat match list unless an explicit format is given.
         if (action == Cmd.FIND && get(Extras.FORMAT) == null) cfg = cfg.copy(format = "flat")
@@ -189,8 +235,9 @@ object Commands {
     }
 
     // poll the active window until a node matches the query, or the timeout. on
-    // success returns the matches (like find); on timeout, a clear failure.
-    private fun waitFor(service: MimicService, get: (String) -> String?): Result {
+    // success returns the matches (like find); on timeout, a clear failure. it ends with a
+    // refusal as soon as another app is in front: the client may not read that one.
+    private fun waitFor(service: MimicService, app: String, get: (String) -> String?): Result {
         val query = get(Extras.QUERY)
         if (query.isNullOrEmpty()) return fail("wait needs a query (text/id/class/desc)")
         var cfg = ViewConfig.from(get)
@@ -198,8 +245,8 @@ object Commands {
         val timeoutMs = waitTimeoutMs(get)
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            val root = service.activeRoot()
-            if (root != null && NodeTree.firstMatch(root, cfg) != null) return ok(NodeTree.render(root, cfg))
+            val root = service.activeRoot(app)
+            if (NodeTree.firstMatch(root, cfg) != null) return ok(NodeTree.render(root, cfg))
             if (System.currentTimeMillis() >= deadline)
                 return fail("wait: \"$query\" not found within ${"%.1f".format(timeoutMs / 1000.0)}s")
             Thread.sleep(Defaults.WAIT_POLL_MS)
@@ -222,12 +269,13 @@ object Commands {
     // scroll the active window in a direction. with a query, keep scrolling until a
     // node matches (returning the matches like find/wait), stopping at the timeout,
     // a scroll cap, or when a scroll no longer changes the screen (end of content).
-    // without a query, perform `steps` scrolls (default 1) and report performed.
-    private fun scrollFor(service: MimicService, get: (String) -> String?): Result {
+    // without a query, perform `steps` scrolls (default 1) and report performed. either way
+    // no scroll begins that might not have ended by endBy.
+    private fun scrollFor(service: MimicService, app: String, get: (String) -> String?, endBy: Long): Result {
         val dir = (get(Extras.DIRECTION) ?: "").trim().lowercase()
         if (dir !in SCROLL_DIRS) return fail("scroll needs a direction: up | down | left | right")
         val query = get(Extras.QUERY)
-        if (query.isNullOrEmpty()) return scrollSteps(service, dir, get)
+        if (query.isNullOrEmpty()) return scrollSteps(service, app, dir, get, endBy)
 
         // the stop condition is an *on-screen* match. the accessibility tree can
         // include off-screen rows (e.g. a settings list), so match only visible
@@ -244,21 +292,33 @@ object Commands {
         val skipVisible = get(Extras.SKIP_VISIBLE).let { it == "true" || it == "1" }
         var armed = !skipVisible
         var steps = 0
+        val outOfTime = {
+            fail("scroll $dir: \"$query\" not found after $steps scroll(s), and no time is left for more; run it again, or use http")
+        }
         while (true) {
-            val root = service.activeRoot()
-            val match = root != null && NodeTree.firstMatch(root, cfg) != null
+            val root = service.activeRoot(app)
+            val match = NodeTree.firstMatch(root, cfg) != null
             if (!armed && !match) armed = true  // the starting matches have scrolled away
             if (armed && match) return ok(NodeTree.render(root, cfg))
             if (steps >= maxSteps || System.currentTimeMillis() >= deadline)
                 return fail("scroll $dir: \"$query\" not found after $steps scroll(s)")
-            val before = root?.let { signature(it) } ?: ""
-            if (!service.scroll(dir, Defaults.SCROLL_DURATION_MS)) return fail("scroll failed (no scrollable view?)")
+            val before = signature(root)
+            val scrolled = try {
+                service.scroll(app, dir, Defaults.SCROLL_DURATION_MS, endBy)
+            } catch (_: MimicService.OutOfTime) {
+                return outOfTime()
+            }
+            if (!scrolled) return fail("scroll failed (no scrollable view?)")
             steps++
             // wait for the tree to reflect the drag; if it never changes within the
             // window, the content did not move -- the end was reached. polling (vs a
             // fixed delay) tolerates a tree that updates slowly under load.
-            if (!awaitChange(service, before, Defaults.SCROLL_CHANGE_WINDOW_MS))
-                return fail("scroll $dir: \"$query\" not found; reached the end of the content")
+            // a window cut short by endBy tells nothing about the end.
+            val windowMs = minOf(Defaults.SCROLL_CHANGE_WINDOW_MS, endBy - SystemClock.uptimeMillis())
+            if (windowMs <= 0) return outOfTime()
+            if (!awaitChange(service, app, before, windowMs))
+                return if (windowMs < Defaults.SCROLL_CHANGE_WINDOW_MS) outOfTime()
+                else fail("scroll $dir: \"$query\" not found; reached the end of the content")
         }
     }
 
@@ -269,19 +329,27 @@ object Commands {
 
     // poll until the screen differs from `before` (the drag moved content), or the
     // window elapses with no change (the content did not move -- the end).
-    private fun awaitChange(service: MimicService, before: String, windowMs: Long): Boolean {
+    private fun awaitChange(service: MimicService, app: String, before: String, windowMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + windowMs
         while (true) {
             Thread.sleep(Defaults.WAIT_POLL_MS)
-            if ((service.activeRoot()?.let { signature(it) } ?: "") != before) return true
+            if (signature(service.activeRoot(app)) != before) return true
             if (System.currentTimeMillis() >= deadline) return false
         }
     }
 
-    private fun scrollSteps(service: MimicService, dir: String, get: (String) -> String?): Result {
+    // if there is no time for all of them, it fails, and says how many were done.
+    private fun scrollSteps(
+        service: MimicService, app: String, dir: String, get: (String) -> String?, endBy: Long,
+    ): Result {
         val steps = stepCount(get, 1)
         for (i in 0 until steps) {
-            if (!service.scroll(dir, Defaults.SCROLL_DURATION_MS)) return fail("scroll failed (no scrollable view?)")
+            val scrolled = try {
+                service.scroll(app, dir, Defaults.SCROLL_DURATION_MS, endBy)
+            } catch (_: MimicService.OutOfTime) {
+                return fail("scroll $dir: scrolled $i of $steps times, and no time is left for more; run it again for the rest, or use http")
+            }
+            if (!scrolled) return fail("scroll failed (no scrollable view?)")
             if (i < steps - 1) Thread.sleep(Defaults.SCROLL_SETTLE_MS)
         }
         return ok(JSONObject().put("performed", true).put("scrolled", steps))
@@ -295,36 +363,37 @@ object Commands {
         val service = MimicService.instance ?: return false
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (service.activeRoot()?.packageName?.toString() == pkg) return true
+            if (service.foregroundPackage() == pkg) return true
             Thread.sleep(Defaults.WAIT_POLL_MS)
         }
-        return service.activeRoot()?.packageName?.toString() == pkg
+        return service.foregroundPackage() == pkg
     }
 
-    private fun click(service: MimicService, get: (String) -> String?): Result {
+    private fun click(service: MimicService, app: String, get: (String) -> String?, endBy: Long): Result {
         val by = get(Extras.BY) ?: "coords"
-        if (by == "coords") return performed(service.tap(int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.TAP_DURATION_MS)))
-        val node = resolve(service, get) ?: return fail("no node matched query")
-        return performed(service.clickNode(node))
+        if (by == "coords")
+            return performed(service.tap(app, int(get, Extras.X), int(get, Extras.Y), dur(get, Defaults.TAP_DURATION_MS), endBy))
+        val node = resolve(service, app, get) ?: return fail("no node matched query")
+        return performed(service.clickNode(app, node, endBy))
     }
 
     // with a by/query, target the matching node; without one, target whatever node
     // currently holds input focus.
-    private fun setText(service: MimicService, get: (String) -> String?): Result {
+    private fun setText(service: MimicService, app: String, get: (String) -> String?): Result {
         val text = get(Extras.TEXT) ?: return fail("missing text")
         val node = if (get(Extras.QUERY).isNullOrEmpty()) {
-            service.focusedInput() ?: return fail("no focused input; pass --id/--text to target a field")
+            service.focusedInput(app) ?: return fail("no focused input; pass --id/--text to target a field")
         } else {
-            resolve(service, get) ?: return fail("no node matched query")
+            resolve(service, app, get) ?: return fail("no node matched query")
         }
-        return performed(service.setNodeText(node, text))
+        return performed(service.setNodeText(app, node, text))
     }
 
     // locate the first node matching the by/query/match args in the active
     // window, fresh at call time (stateless interaction).
-    private fun resolve(service: MimicService, get: (String) -> String?): AccessibilityNodeInfo? =
+    private fun resolve(service: MimicService, app: String, get: (String) -> String?): AccessibilityNodeInfo? =
         if (get(Extras.QUERY).isNullOrEmpty()) null
-        else NodeTree.firstMatch(service.activeRoot(), ViewConfig.from(get))
+        else NodeTree.firstMatch(service.activeRoot(app), ViewConfig.from(get))
 
     // list launchable apps (package, label, launcher component), optionally
     // filtered by a substring of either. only apps visible through the manifest
@@ -384,12 +453,14 @@ object Commands {
     // what a launch will start, and the package to authorize it as. the intent can only
     // start an activity of that package. without an intent there is nothing to start, and
     // problem says why; that is reported only once authorized, since it can tell which
-    // apps are installed.
-    private class Launch(val target: String, val intent: Intent?, val problem: String? = null)
+    // apps are installed. shown is all of the intent, for the prompt, unless it is just an
+    // app's launcher entry, which is what the user would tap.
+    private class Launch(val target: String, val intent: Intent?, val problem: String? = null, val shown: String? = null)
 
     // work out a launch from its arguments: a package (its launcher), an explicit
     // component, or an action/uri, within the package if one is given. throws on
-    // arguments that make no sense, a component outside the given package among them.
+    // arguments that make no sense, a component outside the given package among them, and on
+    // an intent too long for the prompt.
     private fun resolveLaunch(ctx: Context, get: (String) -> String?): Launch {
         val arg = { k: String -> get(k)?.ifEmpty { null } }
         val pkg = arg(Extras.PACKAGE)
@@ -404,13 +475,19 @@ object Commands {
         if (pkg != null && component != null && pkg != component.packageName)
             throw IllegalArgumentException("package $pkg does not match component ${component.flattenToShortString()}")
         return when {
-            component != null -> Launch(component.packageName, Intent().setComponent(component))
+            component != null -> {
+                if (component in launcherEntries(ctx, component.packageName))
+                    Launch(component.packageName, launcherEntry(component))
+                else asked(ctx, component.packageName, Intent().setComponent(component))
+            }
             action != null || uri != null -> {
                 val intent = Intent(action ?: Intent.ACTION_VIEW)
                 uri?.let { intent.data = Uri.parse(it) }
-                if (pkg != null) Launch(pkg, intent.setPackage(pkg)) else resolveImplicit(ctx, intent)
+                if (pkg != null) asked(ctx, pkg, intent.setPackage(pkg)) else resolveImplicit(ctx, intent)
             }
-            pkg != null -> ctx.packageManager.getLaunchIntentForPackage(pkg)?.let { Launch(pkg, it) }
+            // not getLaunchIntentForPackage: that prefers an activity of CATEGORY_INFO, which
+            // is not what the user would tap.
+            pkg != null -> launcherEntries(ctx, pkg).firstOrNull()?.let { Launch(pkg, launcherEntry(it)) }
                 ?: Launch(pkg, null, "no launch intent for package: $pkg")
             else -> throw IllegalArgumentException("launch needs one of: package, component, action, uri")
         }
@@ -426,14 +503,57 @@ object Commands {
         val matches = pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
             .map { ComponentName(it.activityInfo.packageName, it.activityInfo.name) }
         if (found == null || found !in matches)
-            return Launch("(intent)", null, "no single app to launch for this; name one with package")
-        return Launch(found.packageName, intent.setComponent(found))
+            return Launch("(intent)", null, "no single app to launch for this; name one with package", describe(intent))
+        return asked(ctx, found.packageName, intent.setComponent(found))
     }
+
+    // a blocked app is refused before its intent is described: that can fail too, and the
+    // client would hear of it instead, which tells the two apart.
+    private fun asked(ctx: Context, target: String, intent: Intent): Launch {
+        if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)
+        return Launch(target, intent, shown = describe(intent))
+    }
+
+    private fun launcherEntry(component: ComponentName): Intent =
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(component)
+
+    // the activities that the app offers to launchers, as PACKAGES lists them, android's
+    // preferred one first.
+    private fun launcherEntries(ctx: Context, pkg: String): List<ComponentName> {
+        val offered = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+        return ctx.packageManager.queryIntentActivities(offered, 0)
+            .map { ComponentName(it.activityInfo.packageName, it.activityInfo.name) }
+    }
+
+    // everything an intent made here can have in it, a line each. what could make the prompt
+    // read differently from what it says (line breaks, characters that are invisible or turn
+    // the text around) is written out. never cut short: the user must see what they allow.
+    private fun describe(intent: Intent): String {
+        val text = listOf(
+            "action" to intent.action,
+            "uri" to intent.dataString,
+            "package" to intent.`package`,
+            "component" to intent.component?.flattenToString(),
+        ).mapNotNull { (name, value) -> value?.let { "$name: ${plain(it)}" } }.joinToString("\n")
+        require(text.length <= Defaults.INTENT_SHOWN_MAX) { "too long to show the user for approval" }
+        return text
+    }
+
+    private fun plain(text: String): String = buildString {
+        for (c in text) if (c == ' ' || !(c.isWhitespace() || c.isISOControl() || c.category in HIDDEN)) append(c)
+        else append("\\u%04x".format(c.code))
+    }
+
+    private val HIDDEN = setOf(
+        CharCategory.FORMAT, CharCategory.UNASSIGNED, CharCategory.PRIVATE_USE, CharCategory.SURROGATE,
+    )
 
     // start what was resolved. uses the mimic service context when available, and does
     // not need it otherwise. note: android background-activity-launch rules may block
     // this unless the app is foreground-recent; the screen must be unlocked.
     private fun start(ctx: Context, launch: Launch, get: (String) -> String?): Result {
+        // before the problem too: that would tell whether a blocked app is installed.
+        if (Blocklist.blocks(ctx, launch.target)) return fail(Blocklist.ERROR)
         val intent = launch.intent ?: return fail(launch.problem ?: "nothing to launch")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
@@ -444,7 +564,8 @@ object Commands {
             if (wantWait) launched.put("foreground", waitForeground(launch.target, waitTimeoutMs(get)))
             ok(launched)
         } catch (e: Exception) {
-            fail("launch failed: ${e.message}")
+            // android's message can name the app, which may have been blocked just now.
+            if (Blocklist.blocks(ctx, launch.target)) fail(Blocklist.ERROR) else fail("launch failed: ${e.message}")
         }
     }
 

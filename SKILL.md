@@ -155,6 +155,8 @@ discover and launch apps:
   mimic launch --component PKG/.ACT     launch an explicit activity (e.g. from packages)
   mimic launch --action ACTION [--uri URI] [--package PKG]
   mimic launch --uri URI                open a uri (ACTION_VIEW)
+                  (an action, a uri, or a component that is not from packages asks the
+                  user every time, even if the client may do anything)
                   (launch --wait [--timeout S] returns {"launched":true,"foreground":bool})
                   (--package with --component must name the same app; an --action/--uri
                   that several apps handle, with no default, needs --package)
@@ -193,11 +195,10 @@ mimic dump --filter interactive,visible --format compact
 # the same, plus what each row supports (click? scroll?)
 mimic dump --filter interactive,visible --format compact --fields center,label,actions
 
-# log in
+# fill in a form (never a password: ask the user to type it)
 mimic click --id com.example.app:id/username
 mimic text "alice" --id com.example.app:id/username
-mimic text "secret" --id com.example.app:id/password
-mimic click --text "log in" --match contains
+mimic click --text "next" --match contains
 
 # scroll to a control, then re-survey
 mimic scroll down "battery"               # keep scrolling until "battery" appears
@@ -241,6 +242,28 @@ app's **http** surface and the cli will use it.
   first you get this -- the user approves the prompt (optionally "remember"), then
   run the command again. `permission_denied` means the user (or a saved rule)
   rejected it; do not retry blindly.
+- `permission_required: the device is busy`: another request's prompt or command was in the way,
+  so the user was not asked. run the command again a little later.
+- `duration is at most 8000 ms`: the limit for one gesture. over intents it is about 6000 ms.
+- `too little time is left for a gesture`: over intents, a gesture needs its duration and 3 more
+  seconds, out of 9 that also cover the wait for an approval. run it again, or use http.
+- `scrolled N of M times, and no time is left`: over intents, only a few `--steps` fit in one
+  command. N were done: run it again for the rest, or use http.
+- `refused: another gesture is still going on`: try again.
+- `blocked`: the app to launch, or one on screen, is off limits to every client (banks,
+  password managers, and the like). no approval changes that; do not try to get around it.
+- `refused: password field`: password fields read as `[password]`, and cannot be tapped, typed
+  into, or be in a screenshot. ask the user to fill them in.
+- `refused: only the user can operate mimic's own screen`: go to another app first. it also
+  comes up while another client's approval prompt is showing.
+- `cannot tell which apps are on screen`: usually a transition; try again.
+- `refused: the app in front changed`: a command is only for the app that was in front when it
+  was allowed. dump the screen again before going on. after `launch`, use `--wait` before
+  `wait` or anything else on the new app.
+- `refused: that part of the screen belongs to another app`: split screen, or something
+  floating on top. use coordinates inside the app in front.
+- `refused: that element is no longer on screen`: find it again.
+- `refused: the screen kept changing during the screenshot`: let it settle, then try again.
 
 ## mcp client config
 

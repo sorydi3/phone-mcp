@@ -160,10 +160,35 @@ object Defaults {
     const val TAP_DURATION_MS = 50L
     const val LONG_PRESS_DURATION_MS = 600L
     const val SWIPE_DURATION_MS = 300L
-    // kept under the ~10s broadcast-receiver dispatch window so a slow gesture
-    // cannot hang the ordered broadcast and stall `am broadcast`.
-    const val GESTURE_TIMEOUT_MS = 8_000L
+    // the longest gesture a client may ask for; android's own limit is a minute. no prompt can
+    // come up during one, so it is kept short.
+    const val GESTURE_MAX_MS = 8_000L
+    // how long after its own duration android may take to say that a gesture has ended.
+    const val GESTURE_MARGIN_MS = 3_000L
+    // how long a gesture waits for another one, or for a prompt that is just coming up.
+    const val GESTURE_WAIT_MS = 3_000L
+    // as the time by which a command's gestures have to have ended: none (http and mcp).
+    const val NO_DEADLINE = Long.MAX_VALUE
     const val SCREENSHOT_TIMEOUT_MS = 5_000L
+
+    // how long to wait for android to say which apps are on screen (it may not know during
+    // a transition), and for an answered prompt to leave the screen.
+    const val SCREEN_KNOWN_MS = 500L
+    const val PROMPT_GONE_MS = 1_000L
+    const val SCREEN_POLL_MS = 50L
+
+    // a gesture whose checks the windows changed under is checked again, this many times in all.
+    const val GESTURE_TRIES = 3
+
+    // a screenshot during which the windows changed is thrown away, and taken again, this
+    // many times in all. the pauses let android tell of a change (more than the
+    // notificationTimeout in accessibility_service_config.xml), and allow another one.
+    const val SCREENSHOT_TRIES = 3
+    const val SCREEN_EVENTS_MS = 200L
+    const val SCREENSHOT_RETRY_MS = 1_100L
+
+    // the longest intent, as text, that the approval prompt takes. it is never cut short.
+    const val INTENT_SHOWN_MAX = 2_000
 
     // wait / launch --wait: poll the active window until a match (or the app comes
     // to the foreground), or the timeout. capped so a long wait cannot exceed the
@@ -212,9 +237,15 @@ object Defaults {
     const val MODE_ALLOW_ALL = "allow_all" // never prompt (headless clients)
     // the localhost surfaces hold the request open long enough for a human to
     // answer the prompt, so the one call returns the real allow/deny result.
-    // intents is capped under the ~10s broadcast window to avoid an anr.
+    // intents is capped under the ~10s broadcast window to avoid an anr. both cover the wait
+    // for other requests' prompts and commands as well as the prompt itself.
     const val PROMPT_TIMEOUT_HTTP_MS = 120_000L
     const val PROMPT_TIMEOUT_INTENTS_MS = 8_000L
+    // a prompt that could stay up for less than this is not shown: nobody could read it.
+    const val PROMPT_MIN_MS = 2_000L
+    // from the arrival of a broadcast. a gesture is dispatched only if it and
+    // GESTURE_MARGIN_MS fit in what is left. the rest of android's ~10s is for the reply.
+    const val INTENTS_WINDOW_MS = 9_000L
 }
 
 // the full set of serializable node attributes; the caller may request a subset

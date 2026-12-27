@@ -193,10 +193,20 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertIn("listener?.retire()", close)
 
     def test_requests_act_only_through_a_permit(self):
-        # every surface hands its permit on to the command core.
-        for name, permit in (("HostService.kt", "permit"), ("Mcp.kt", "permit"), ("CommandReceiver.kt", "client")):
-            text = (KOTLIN / name).read_text(encoding="utf-8")
-            self.assertRegex(text, rf"Commands\.runGuarded\(.*_MS, {permit}\)", name)
+        # every surface hands its permit on to the command core, with a prompt deadline
+        # computed right before the call from that surface's own timeout.
+        for name, start, timeout, permit in (
+            ("HostService.kt", "SystemClock.uptimeMillis()", "PROMPT_TIMEOUT_HTTP_MS", "permit"),
+            ("Mcp.kt", "SystemClock.uptimeMillis()", "PROMPT_TIMEOUT_HTTP_MS", "permit"),
+            ("CommandReceiver.kt", "arrived", "PROMPT_TIMEOUT_INTENTS_MS", "client, endBy"),
+        ):
+            text = kotlin(name)
+            self.assertEqual(text.count("Commands.runGuarded("), 1, name)
+            self.assertRegex(
+                text,
+                rf"val promptBy = {re.escape(start)} \+ Defaults\.{timeout}\n"
+                rf"\s+val result = Commands\.runGuarded\(.*, promptBy, {permit}\)\n", name)
+        self.assertIn("val arrived = SystemClock.uptimeMillis()", text)
         self.assertIn("val client = permit.forClient(ctx, record)", text)
         # a command runs after a check (if exempt from approval), after the commit that
         # decides, or after the commit that remembers the answer. the last two share one
@@ -204,12 +214,12 @@ class ListenerWiringTest(unittest.TestCase):
         core = kotlin("Commands.kt")
         guarded = member(core, "fun runGuarded(")
         self.assertRegex(guarded, r"if \(cls == null\) \{\n\s+permit\.check\(\)\n\s+return run\(ctx, action, get\)\n\s+\}")
-        self.assertIn("val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get) }", guarded)
+        self.assertIn("val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }", guarded)
         # nothing else runs or starts anything: each count is the definition and the uses above.
         self.assertEqual(len(re.findall(r"\brun\(", core)), 3)
         self.assertEqual(len(re.findall(r"\bstart\(", core)), 2)
         self.assertEqual(len(re.findall(r"\bdispatch\(", core)), 2)
-        self.assertIn("dispatch(service, action, get)", member(core, "fun run("))
+        self.assertIn("dispatch(service, app, action, get, endBy)", member(core, "fun run("))
         self.assertEqual(core.count("startActivity("), 1)
         self.assertIn("startActivity(", member(core, "private fun start("))
         for path in KOTLIN.glob("*.kt"):
@@ -219,7 +229,7 @@ class ListenerWiringTest(unittest.TestCase):
         order = [guarded.index(s) for s in (
             "val decision = permit.commit {", "return when (decision) {",
             "Permissions.Decision.ALLOW -> admitted()",
-            "Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit, admitted)")]
+            "Permissions.Decision.ASK -> ask(ctx, record, cls, target, launch?.shown, promptBy, permit, admitted)")]
         self.assertEqual(order, sorted(order))
         decide = guarded.split("val decision = permit.commit {", 1)[1].split("\n        }\n", 1)[0]
         for step in ("TokenStore.current(ctx, record) ?: throw Access.Revoked()",
@@ -230,7 +240,7 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\badmitted\b", ask)), 2)  # the parameter and its use
         order = [ask.index(s) for s in (
             "permit.await {", "permit.commit {", "Permissions.remember(",
-            "if (outcome.allowed) admitted() else denied(cls, target)", "Permissions.saveAnswer(")]
+            "if (outcome.allowed) admitted() else denied(ctx, cls, target)", "Permissions.saveAnswer(")]
         self.assertEqual(order, sorted(order))
         # a code is redeemed only inside a commit, and a surface changes only in set().
         tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
@@ -251,7 +261,7 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertRegex(member(tokens, "internal fun beginClear("),
                          r"\A[^{]*\(\) -> Unit \{\n"
                          r"\s+Access\.revoking \{\n"
-                         r"\s+Storage\.take\(ctx, \{ true \}\) \{ Storage\.State\(emptyList\(\), emptyMap\(\)\) \}\n"
+                         r"\s+Storage\.take\(ctx, \{ true \}\) \{ it\.copy\(clients = emptyList\(\), rules = emptyMap\(\)\) \}\n"
                          r"\s+pending = null\n"
                          r"\s+\}\n"
                          r"\s+return \{ Storage\.save\(ctx\) \}\n"
@@ -321,7 +331,7 @@ class ListenerWiringTest(unittest.TestCase):
         for path in (ROOT / "app/src/main").rglob("*"):
             if path.suffix in (".kt", ".xml"):
                 text = path.read_text(encoding="utf-8")
-                for name in ("TestHooks", "TestChoice", "FaultyStorage"):
+                for name in ("TestHooks", "TestChoice", "TestInfo", "FaultyStorage"):
                     self.assertNotIn(name, text, path)
         self.assertTrue((DEBUG / "kotlin/com/khimaros/mimic/TestHooks.kt").is_file())
         android = "{http://schemas.android.com/apk/res/android}"

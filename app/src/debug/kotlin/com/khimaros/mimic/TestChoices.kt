@@ -7,3 +7,7 @@ import android.app.Activity
 class TestChoiceA : Activity()
 
 class TestChoiceB : Activity()
+
+// debug builds only: an activity of CATEGORY_INFO beside the launcher entry, MainActivity.
+// android's getLaunchIntentForPackage prefers it, and a launch by package may not.
+class TestInfo : Activity()

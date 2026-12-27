@@ -2,6 +2,7 @@ package com.khimaros.mimic
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -18,6 +19,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.Switch
@@ -28,7 +30,7 @@ import java.util.concurrent.Executors
 // a dark, minimal onboarding screen split into bottom tabs: general (accessibility
 // + draw-over status, require-approval, boot, and a global "enable mimic" kill
 // switch at the bottom), clients (pairing + per-client list with each client's
-// grants), and surfaces (intents/http/mcp + bind). the kill switch and the three
+// grants), surfaces (intents/http/mcp + bind), and blocked (see Blocklist). the kill switch and the three
 // surface toggles share state and stay in sync. plain framework widgets, no
 // androidx; no state of its own beyond AppState/TokenStore/Permissions.
 class MainActivity : Activity() {
@@ -89,6 +91,7 @@ class MainActivity : Activity() {
         clients = findViewById(R.id.clients)
         overlayState = findViewById(R.id.overlay_state)
         setupTabs()
+        setupBlocked()
 
         findViewById<Button>(R.id.open_settings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -150,9 +153,9 @@ class MainActivity : Activity() {
 
     // bottom tabs: show one page at a time, dim the inactive tab labels.
     private fun setupTabs() {
-        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients)
+        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients, R.id.page_blocked)
             .map { findViewById<View>(it) }
-        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients)
+        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked)
             .map { findViewById<Button>(it) }
         tabs.forEachIndexed { i, b -> b.setOnClickListener { showTab(i) } }
         showTab(0)
@@ -310,6 +313,7 @@ class MainActivity : Activity() {
         // the first read of the disk is not done here either (see onResume). until it is,
         // there is nothing to change.
         val loaded = Storage.loaded()
+        refreshBlocked(loaded)
         for (id in listOf(R.id.start_pairing, R.id.legacy_token, R.id.clear_paired))
             findViewById<Button>(id).isEnabled = loaded
         if (!loaded) {
@@ -323,6 +327,60 @@ class MainActivity : Activity() {
             return
         }
         for (r in records) clients.addView(clientRow(r))
+    }
+
+    private fun setupBlocked() {
+        val input = findViewById<EditText>(R.id.block_input)
+        findViewById<Button>(R.id.block_add).setOnClickListener {
+            val pkg = input.text.toString().trim()
+            if (Blocklist.isPackage(pkg)) {
+                input.text.clear()
+                change({ Blocklist.beginAdd(applicationContext, pkg) })
+            } else {
+                Toast.makeText(this, R.string.bad_package, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // the blocked tab: one row per app. while the saved state cannot be read nothing can be
+    // changed here, since saving would replace it, and the saved clients would be gone.
+    private fun refreshBlocked(loaded: Boolean) {
+        val list = findViewById<LinearLayout>(R.id.blocked_list)
+        val editable = loaded && Storage.problem() !in listOf(Storage.Problem.UNREADABLE, Storage.Problem.OLD_FORMAT)
+        findViewById<Button>(R.id.block_add).isEnabled = editable
+        list.removeAllViews()
+        if (loaded) for (pkg in Blocklist.list(this)) list.addView(blockedRow(pkg, editable))
+    }
+
+    private fun blockedRow(pkg: String, editable: Boolean): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        row.addView(TextView(this).apply {
+            text = Blocklist.SEED[pkg]?.let { getString(R.string.blocked_row_fmt, it, pkg) } ?: pkg
+            setTextColor(palette.fg)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(Button(this).apply {
+            text = getString(R.string.unblock)
+            contentDescription = getString(R.string.unblock_desc, pkg)
+            palette.styleButton(this, compact = true)
+            isEnabled = editable
+            setOnClickListener { confirmUnblock(pkg) }
+        })
+        return row
+    }
+
+    // the only way to take an app off the list.
+    private fun confirmUnblock(pkg: String) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.unblock_title, pkg))
+            .setMessage(if (pkg in Blocklist.SEED) R.string.unblock_seeded_warning else R.string.unblock_warning)
+            .setNegativeButton(R.string.keep_blocked, null)
+            .setPositiveButton(R.string.unblock) { _, _ -> change({ Blocklist.beginRemove(applicationContext, pkg) }) }
+            .show()
     }
 
     // above the list: what is wrong with the copy on disk, and each change that was not made
