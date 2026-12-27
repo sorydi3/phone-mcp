@@ -207,7 +207,7 @@ class TestHooks : BroadcastReceiver() {
         val first = fresh()
         val second = fresh()
         val out = JSONObject()
-        val save = { mint: (() -> TokenStore.Record?) ->
+        val save: (() -> TokenStore.Record?) -> JSONObject = { mint ->
             val record = checkNotNull(mint()) { "the new client was cancelled" }
             out.put(record.label, JSONObject().put("id", record.id).put("token", record.token))
         }
