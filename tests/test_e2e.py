@@ -148,7 +148,8 @@ def test_open_connection_dies_with_its_listener(vpn, token):
     assert b'"ok":true' in adb.finish_conn(control, b"\r\n")  # normally answered
     held = adb.open_conn(VPN_IP, head)
     try:
-        adb.choose_bind("this device only")
+        # not through the ui: that takes longer than half a request may.
+        adb.hook("bind", address=LOOPBACK)
         adb.wait_listening(LOOPBACK)
         assert VPN_IP not in adb.connected()
         assert adb.finish_conn(held, b"\r\n") == b""
@@ -182,7 +183,7 @@ def test_pairing_dies_with_its_listener(vpn, token):
     code = adb.start_pairing()
     held = adb.open_conn(VPN_IP, f"POST /pair?code={code} HTTP/1.1\r\n".encode())
     try:
-        adb.choose_bind("this device only")
+        adb.hook("bind", address=LOOPBACK)
         adb.wait_listening(LOOPBACK)
         assert adb.finish_conn(held, b"\r\n") == b""
     finally:
@@ -208,13 +209,16 @@ def same_process(token):
 # the last one overflows the stack of a recursive parser.
 NOT_JSON_OBJECTS = [b"{", b"nope", b"[]", b'{"x": }', b'{"x":' + b"[" * 200_000]
 
+PAIR_BYTES = 4096  # Host.MAX_PAIR_BYTES
+
 
 @pytest.mark.parametrize("body", NOT_JSON_OBJECTS, ids=["cut", "word", "array", "no-value", "deep"])
 def test_malformed_json(same_process, token, body):
     s, b = adb.http_body("/v1/status", token, body)
     assert s == 400 and b["ok"] is False and "json" in b["error"], b
     assert adb.http_body("/v1/status", "WRONGTOKEN", body)[0] == 401  # auth comes first
-    assert adb.http_body("/pair", "", body)[0] == 401  # no code in it
+    if len(body) <= PAIR_BYTES:  # a longer one is not even read
+        assert adb.http_body("/pair", "", body)[0] == 400
     s, b = adb.http_body("/mcp", token, body)
     assert s == 200 and b["error"]["code"] == -32700, b  # the json-rpc parse error
 
@@ -249,6 +253,53 @@ def test_bad_content_length(same_process, length):
     # /pair takes no token, so this is open to anyone who can connect.
     resp = adb.http_bytes(f"POST /pair HTTP/1.1\r\nContent-Length: {length}\r\n\r\n".encode())
     assert resp.startswith(b"HTTP/1.1 400 "), resp
+
+
+def test_pairing_request_has_a_limit_of_its_own(same_process, token):
+    # it is refused by its length alone: the body is never sent.
+    resp = adb.http_bytes(b"POST /pair HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % (PAIR_BYTES + 1))
+    assert resp.startswith(b"HTTP/1.1 400 "), resp
+    # as long as it may be, it is read, and has no good code.
+    assert adb.http_body("/pair", "", b'{"code":"none"}'.ljust(PAIR_BYTES))[0] == 401
+    # the limit is only for that route.
+    assert adb.http_body("/v1/status", token, b"{}".ljust(PAIR_BYTES + 1))[0] == 200
+
+
+def test_pairing_request_that_is_not_flat_and_small_is_refused(same_process, token):
+    code = adb.start_pairing()
+    good = json.dumps({"code": code, "label": "flatclient"}).encode()
+    fields = [b'"x%d":1' % i for i in range(7)]
+    bad = [
+        b'{"x":' + b"[" * 4000,
+        b'{"x":[' + b"{}," * 1000 + b"{}]}",
+        good[:-1] + b',"x":[]}',
+        good[:-1] + b',"x":{}}',
+        good[:-1] + b"," + b",".join(fields) + b"}",  # one more than there may be
+        good + good,
+        good[:-1],
+    ]
+    # all at once, and more of them than a code allows attempts: none is one.
+    with ThreadPoolExecutor(6) as pool:
+        for body, (s, b) in zip(bad * 2, pool.map(lambda body: adb.http_body("/pair", "", body), bad * 2)):
+            assert s == 400 and "json" in b["error"], (body[:60], b)
+    s, b = adb.http_body("/pair", "", good[:-1] + b"," + b",".join(fields[1:]) + b"}")
+    assert s == 200 and b["data"]["label"] == "flatclient", b
+    adb.hook("revoke", id=b["data"]["id"])
+
+
+def test_pairing_label_is_limited(token):
+    code = adb.start_pairing()
+    s, b = adb.http_pair(code, "l" * 65)
+    assert s == 400 and "label too long" in b["error"], b
+    s, b = adb.http("POST", f"/pair?code={code}&label={'l' * 65}", "")
+    assert s == 400 and "label too long" in b["error"], b
+    b = adb.broadcast("PAIR", code=code, label="l" * 65)
+    assert b["ok"] is False and "label too long" in b["error"], b
+    # the code is still good, and the longest label fits however it is escaped.
+    body = b'{"code":"%s","label":"%s"}' % (code.encode(), b"\\u00e9" * 64)
+    s, b = adb.http_body("/pair", "", body)
+    assert s == 200 and b["data"]["label"] == "\u00e9" * 64, b
+    adb.hook("revoke", id=b["data"]["id"])
 
 
 @pytest.mark.parametrize("duration", [8_001, 10_000_000])
@@ -2168,6 +2219,1051 @@ def test_plain_field_is_not_masked(token):
     assert all("hunter2" in out for out in result["outputs"]), result
     assert result["found"] == 2 and result["shows"] is False, result
     assert result["typed"] != "refused: password field", result
+
+
+# ---- the audit log ----
+
+AUDIT_ERROR = "audit_unavailable: the device could not record this command, so it was not run"
+
+
+def _audit():
+    """the newest entries, oldest first, and the state of the whole log."""
+    view = adb.hook("audit")
+    return [json.loads(line.split(" ", 1)[1]) for line in view["lines"]], view
+
+
+def _since(n):
+    entries, view = _audit()
+    assert view["problem"] == "", view
+    return [e for e in entries if e["n"] > n]
+
+
+@pytest.fixture
+def audit(token):
+    """a new log, so that nothing of an earlier test is in it, and one after the test too."""
+    adb.hook("clear_audit")
+    yield
+    adb.hook("break_audit", value="false")
+    adb.hook("clear_audit")
+
+
+def test_audit_log_has_what_was_decided_and_nothing_secret(audit, approval_on, token):
+    code = adb.start_pairing()
+    wrong = _wrong_code(code)
+    assert adb.http_pair(wrong, "wrongclient")[0] == 401
+    s, b = adb.http_pair(code, "auditclient")
+    assert s == 200, b
+    client_token, client_id = b["data"]["token"], b["data"]["id"]
+    adb.http("POST", "/v1/status", client_token)
+    adb.hook("grant", id=client_id, **{"class": "type"}, target=adb.PKG, allow="false")
+    adb.launch()
+    time.sleep(1)  # uiautomator suspends the accessibility service
+    adb.http("POST", "/v1/set_text", client_token, {"text": "typedsecret", "query": "querysecret"})
+    adb.http("POST", "/v1/launch", client_token, {"package": SEEDED})
+    adb.http("POST", "/v1/nosuch%20thing", client_token, {})
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    assert _mcp_call(client_token, "mimic_packages")["isError"] is not True
+    assert _mcp_call(client_token, "mimic_nosuch")["isError"] is True
+    assert adb.broadcast("PACKAGES", token=client_token)["ok"]
+    adb.hook("block", package="com.example.audited")
+    adb.hook("unblock", package="com.example.audited")
+    adb.hook("revoke", id=client_id)
+    entries, view = _audit()
+    assert view["problem"] == "" and [e["n"] for e in entries] == list(range(1, view["last"] + 1)), view
+    kinds = [e["k"] for e in entries]
+    for kind in ("pairing_opened", "pairing_refused", "client_added", "rule_added", "mode_changed", "app_blocked",
+                 "app_unblocked", "client_revoked"):
+        assert kinds.count(kind) == 1, (kind, kinds)
+    commands = [(e["via"], e["cmd"], e.get("class"), e.get("target"), e["outcome"]) for e in entries
+                if e["k"] == "command" and e["client"] == client_id]
+    assert commands == [
+        ("http", "STATUS", None, None, "exempt"),
+        ("http", "SET_TEXT", "type", adb.PKG, "denied"),
+        ("http", "LAUNCH", "launch", SEEDED, "blocked"),
+        ("http", "unknown", None, None, "invalid"),
+        ("mcp", "PACKAGES", "packages", "*", "allowed"),
+        ("mcp", "unknown", None, None, "invalid"),
+        ("intents", "PACKAGES", "packages", "*", "allowed"),
+    ]
+    assert [e["why"] for e in entries if e["k"] == "pairing_closed"] == ["code_used"]
+    requests = [e["request"] for e in entries if e["k"] == "command"]
+    assert len(set(requests)) == len(requests), requests
+    assert all(e["label"] == "auditclient" and e["t"] > 0 for e in entries if e.get("client") == client_id)
+    for secret in (code, wrong, client_token, token, "typedsecret", "querysecret", "nosuch"):
+        assert not any(secret in line for line in view["lines"]), secret
+
+
+def test_audit_log_has_the_users_answers(audit, approval_on, token):
+    client_token, client_id = _ask_client("answerclient")
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+    assert b'"ok":true' in adb.drain(conn)
+    entries = _since(0)
+    asked = [(e["outcome"], e["scope"]) for e in entries if e["k"] == "command" and e["client"] == client_id]
+    assert asked == [("approved", "this_app")], entries
+    rule = [e for e in entries if e["k"] == "rule_added"]
+    assert [(e["client"], e["class"], e["answer"]) for e in rule] == [(client_id, "packages", "allow")], entries
+    adb.hook("revoke", id=client_id)
+
+
+def test_audit_log_has_the_users_denial(audit, approval_on, token):
+    client_token, client_id = _ask_client("refusedclient")
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    adb.wait_prompt()
+    adb.tap_node(adb.node_with(adb.ui(), "mimic deny action"))
+    assert b"permission_denied" in adb.drain(conn)
+    entries = [e for e in _since(0) if e.get("client") == client_id and e["k"] in ("command", "rule_added")]
+    assert [(e["k"], e.get("outcome") or e["answer"]) for e in entries] == [
+        ("rule_added", "deny"), ("command", "user_denied")], entries
+    adb.hook("revoke", id=client_id)
+
+
+def test_remembered_denial_does_not_wait_for_a_stuck_audit_log(audit, approval_on, token):
+    client_token, client_id = _ask_client("denyclient")
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    adb.wait_prompt()
+    deny = adb.node_with(adb.ui(), "mimic deny action")
+    adb.hook("stall_audit", ms=60_000)
+    t0 = time.monotonic()
+    adb.tap_node(deny)  # "remember for this app" is preselected
+    denied = ["false packages *"]
+    while adb.rules(client_id) != denied:
+        assert time.monotonic() - t0 < 4, "the denial is not in force yet"
+    # the request is still waiting for its entry, which would take 5 seconds, and is revoked.
+    adb.hook("switch", name="http", value="false")
+    assert time.monotonic() - t0 < 5, "too slow to show anything"
+    assert adb.drain(conn) == b""
+    adb.hook("switch", name="http", value="true")
+    adb.wait_http()
+    assert adb.rules(client_id) == denied
+    # it was saved too, though nothing has been logged.
+    adb.hook_then_die("unsaved")
+    assert time.monotonic() - t0 < 60, "the log was not stuck any more"
+    assert adb.rules(client_id) == denied
+    assert "permission_denied" in adb.http("POST", "/v1/packages", client_token, {})[1]["error"]
+    added = [e.get("recovered") for e in _since(0) if e["k"] == "rule_added" and e["client"] == client_id]
+    assert added == [True], added
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("expires", [True, False], ids=["expires", "control"])
+def test_approval_whose_command_is_too_late_is_not_remembered(audit, approval_on, token, expires):
+    _, client_id = _ask_client("lateclient")
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(adb.hook, "late_approval", id=client_id, command="PACKAGES",
+                            **({"left": 0} if expires else {}))
+        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+        result = asked.result()
+    # the approval was in the log in time, whatever came after that.
+    late = "too little time is left to run this; run it again, or use http"
+    assert result == {"logged": True, "ok": not expires, "error": late if expires else "", "failures": 0}, result
+    granted = [] if expires else ["true packages *"]
+    assert adb.rules(client_id) == granted
+    entries = [e for e in _since(0) if e.get("client") == client_id]
+    outcomes = [e["outcome"] for e in entries if e["k"] == "command"]
+    assert outcomes == (["approved", "expired"] if expires else ["approved"]), entries
+    assert len([e for e in entries if e["k"] == "rule_added"]) == len(granted), entries
+    # nor does it come later.
+    adb.hook_then_die("audit")
+    assert adb.rules(client_id) == granted
+    adb.hook("revoke", id=client_id)
+
+
+LATE_GESTURES = {
+    "tap": {"command": "TAP", "x": 10, "y": 10},
+    "long_press": {"command": "LONG_PRESS", "x": 10, "y": 10},
+    "swipe": {"command": "SWIPE", "x": 10, "y": 10, "x2": 10, "y2": 10},
+    "click_coords": {"command": "CLICK", "x": 10, "y": 10},
+    # the root of the window cannot be clicked, and nor can anything around it: so it is tapped.
+    "click_fallback": {"command": "CLICK", "by": "class", "query": "android.widget.FrameLayout"},
+    "scroll": {"command": "SCROLL", "direction": "down"},
+    "scroll_query": {"command": "SCROLL", "direction": "down", "query": "zzznope999"},
+    # the timeout is over first, as when it was cut to the time left.
+    "scroll_timeout": {"command": "SCROLL", "direction": "down", "query": "zzznope999", "timeout": 0},
+}
+
+
+def _late_gesture(client_id, args, left):
+    """approve a command for good, and have it admitted with `left` ms to go (None: at once)."""
+    _settings_main()
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(adb.hook, "late_approval", id=client_id, **args, **({} if left is None else {"left": left}))
+        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+        result = asked.result()
+    assert result["logged"] is True and result["failures"] == 0, result
+    return result
+
+
+def _command_entries(client_id):
+    return [e for e in _since(0) if e["k"] == "command" and e["client"] == client_id]
+
+
+@pytest.mark.parametrize("gesture", LATE_GESTURES)
+def test_approval_whose_gesture_does_not_fit_is_not_remembered(audit, approval_on, token, gesture):
+    # there is time to start the command, but not for a gesture and the 3 s after it.
+    _, client_id = _ask_client("lategesture")
+    result = _late_gesture(client_id, LATE_GESTURES[gesture], left=2_000)
+    assert result["ok"] is False and "time is left" in result["error"], result
+    # the hook has tried to save again whatever had failed.
+    assert adb.rules(client_id) == []
+    entries = _command_entries(client_id)
+    assert [e["outcome"] for e in entries] == ["approved", "expired"], entries
+    assert len({e["request"] for e in entries}) == 1, entries
+    assert not [e for e in _since(0) if e["k"] == "rule_added"]
+    adb.hook_then_die("audit")
+    assert adb.rules(client_id) == []
+    assert not [e for e in _since(0) if e["k"] == "rule_added"]
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("args, left", [
+    (LATE_GESTURES["tap"], None),
+    # some of these fit, but not all.
+    ({"command": "SCROLL", "direction": "down", "steps": 30}, 6_000),
+], ids=["in_time", "partial"])
+def test_approval_whose_gesture_was_dispatched_is_remembered(audit, approval_on, token, args, left):
+    _, client_id = _ask_client("intimegesture")
+    result = _late_gesture(client_id, args, left)
+    if left is None:
+        assert result["ok"] is True, result
+    else:
+        assert " of 30 times" in result["error"] and "scrolled 0 of" not in result["error"], result
+    granted = adb.rules(client_id)
+    assert len(granted) == 1 and granted[0].startswith("true interact "), granted
+    assert [e["outcome"] for e in _command_entries(client_id)] == ["approved"]
+    adb.hook_then_die("audit")
+    assert adb.rules(client_id) == granted
+    adb.hook("revoke", id=client_id)
+
+
+def test_allowed_gesture_that_does_not_fit_is_logged_as_expired(audit, approval_on, token):
+    # nobody is asked here.
+    _, client_id = _ask_client("lateallowed")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    _settings_main()
+    result = adb.hook("late_approval", id=client_id, left=2_000, **LATE_GESTURES["tap"])
+    assert result["logged"] is True and "time is left" in result["error"], result
+    entries = _command_entries(client_id)
+    assert [e["outcome"] for e in entries] == ["allowed", "expired"], entries
+    assert len({e["request"] for e in entries}) == 1, entries
+    adb.hook("revoke", id=client_id)
+
+
+def test_exports_that_hang_are_limited_and_hold_nothing_up(audit, token):
+    assert adb.hook("audit_exports") == {
+        "busy": True, "refused": 3, "saved": True, "opened": 2, "written": 2, "again": True}
+    # those that were refused never got as far as to copy the log.
+    assert [e["k"] for e in _since(0)].count("log_exported") == 3
+
+
+def test_command_that_cannot_be_logged_does_not_run(audit, approval_on, token):
+    client_token, client_id = _ask_client("unloggedclient")
+    ask_token, ask_id = _ask_client("unloggedasker")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    adb.launch()
+    adb.hook("break_audit", value="true")
+    refused = {"ok": False, "error": AUDIT_ERROR}
+    assert adb.http("POST", "/v1/launch", client_token, {"package": SETTINGS}) == (200, refused)
+    assert not _settings_in_front()
+    assert adb.broadcast("PACKAGES", token=client_token) == refused
+    r = _mcp_call(client_token, "mimic_packages")
+    assert r["isError"] is True and r["content"][0]["text"] == AUDIT_ERROR, r
+    # an approval does not help, and is not remembered.
+    conn = adb.connect(adb.post_bytes("/v1/packages", ask_token, {}))
+    adb.tap_node(adb.wait_prompt())
+    assert AUDIT_ERROR.encode() in adb.drain(conn)
+    assert adb.rules(ask_id) == []
+    # what takes access away works all the same, and so does status.
+    assert adb.http("POST", "/v1/status", client_token)[1]["ok"]
+    adb.hook("revoke", id=client_id)
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    adb.hook("block", package="com.example.unlogged")
+    assert adb.hook("blocked", package="com.example.unlogged") == {"blocked": True}
+    adb.set_surface("intents", False)
+    assert adb.broadcast("STATUS", token=token) is None
+    adb.set_surface("intents", True)
+    # once it can be written again, it says that something is missing.
+    adb.hook("break_audit", value="false")
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    gaps = [e for e in _since(0) if e["k"] == "gap"]
+    assert len(gaps) == 1 and gaps[0]["lost"] >= 7, gaps
+    # the launch, the broadcast, the tool, and the approval; the rest happened all the same.
+    assert gaps[0]["commands_not_run"] == 4 and gaps[0]["events"] == gaps[0]["lost"] - 4, gaps
+    assert gaps[0]["uncertain"] is False, gaps
+    adb.hook("unblock", package="com.example.unlogged")
+    adb.hook("revoke", id=ask_id)
+
+
+@pytest.mark.parametrize("how", ["changed", "removed", "shortened"])
+def test_tampering_with_the_audit_log_shows(audit, token, how):
+    # not status: the same of that is written only once a minute.
+    adb.http("POST", "/v1/packages", token, {})
+    adb.http("POST", "/v1/packages", token, {})
+    before = _audit()[1]
+    assert before["problem"] == "" and before["last"] >= 3, before
+    adb.hook("damage_audit", how=how)
+    assert _audit()[1]["problem"] != ""
+    # nothing is added to it, so nothing runs.
+    assert adb.http("POST", "/v1/packages", token, {}) == (200, {"ok": False, "error": AUDIT_ERROR})
+    # nor after a restart, until the user clears it. the new log says what became of the old.
+    adb.hook_then_die("audit")
+    assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+    adb.hook("clear_audit")
+    entries, view = _audit()
+    assert view["problem"] == "" and entries[0]["k"] == "log_cleared" and entries[0]["old_state"] == "damaged", entries
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+
+
+def test_unfinished_audit_entry_is_cut_off_and_on_record(audit, token):
+    adb.http("POST", "/v1/status", token)
+    adb.hook_then_die("damage_audit", how="unfinished")
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert [e["cut_bytes"] for e in _since(0) if e["k"] == "log_repaired"] == [len('0123 {"n":')]
+
+
+def test_shortened_audit_log_is_noticed_by_the_next_command(audit, token):
+    # nobody looks at it in between, and what is left of it is whole.
+    for _ in range(2):
+        adb.http("POST", "/v1/packages", token, {})
+    adb.hook("damage_audit", how="shortened")
+    for _ in range(3):
+        assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+    adb.hook_then_die("audit")
+    assert _audit()[1]["problem"] != ""
+
+
+def test_access_given_right_before_a_crash_gets_into_the_audit_log(audit, token):
+    _, client_id = _ask_client("journalclient")
+    adb.hook_then_die("die_before_audit", id=client_id)
+    assert adb.hook("mode", id=client_id) == {"mode": "allow_all"}
+    adb.hook_then_die("audit")  # and only once, however often the app starts
+    changes = [e for e in _since(0) if e["k"] == "mode_changed" and e["client"] == client_id]
+    assert [(e["mode"], e.get("recovered")) for e in changes] == [("allow_all", True)], changes
+    adb.hook("revoke", id=client_id)
+
+
+def test_revocation_is_saved_while_the_audit_log_is_stuck(audit, token):
+    client_token, client_id = _ask_client("stuckclient")
+    adb.hook("stall_audit", ms=60_000)
+    t0 = time.monotonic()
+    adb.hook_then_die("revoke", id=client_id)
+    assert time.monotonic() - t0 < 60, "the log was not stuck any more"
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    # the entry was not written before the app died, but it is not lost.
+    gone = [e for e in _since(0) if e["k"] == "client_revoked" and e["client"] == client_id]
+    assert [e.get("recovered") for e in gone] == [True], gone
+
+
+def test_revocation_in_the_ui_is_saved_behind_a_change_whose_entry_is_stuck(audit, token):
+    # the ui saves one change after the other. the first one here gives access, and its entry
+    # cannot be written: that may not keep the revocation behind it from getting to disk.
+    gone_token, gone_id = _ask_client("behindclient")
+    _, first_id = _ask_client("firstclient")
+    adb.select_tab("clients")
+    # the one below first: when its row changes, the one above stays where it is.
+    first = adb.find_scrolling(f"mode {first_id}")
+    assert first is not None
+    root = adb.ui()
+    first, gone = adb.node_with(root, f"mode {first_id}"), adb.node_with(root, f"revoke {gone_id}")
+    assert first is not None and gone is not None, "the two clients do not fit on the screen together"
+    adb.hook("stall_audit", ms=60_000)
+    t0 = time.monotonic()
+    adb.tap_node(first)
+    adb.tap_node(gone)
+    assert adb.http("POST", "/v1/status", gone_token)[0] == 401  # in force at once
+    # a save that waited for the log would have done so for 5 seconds.
+    assert time.monotonic() - t0 < 4, "too slow to show anything"
+    adb.hook_then_die("unsaved")
+    assert time.monotonic() - t0 < 60, "the log was not stuck any more"
+    assert adb.http("POST", "/v1/status", gone_token)[0] == 401
+    assert adb.hook("mode", id=first_id) == {"mode": "allow_all"}
+    entries = _since(0)
+    for kind, client_id in (("mode_changed", first_id), ("client_revoked", gone_id)):
+        found = [e.get("recovered") for e in entries if e["k"] == kind and e["client"] == client_id]
+        assert found == [True], (kind, entries)
+    adb.hook("revoke", id=first_id)
+
+
+# a switch, what it is before, what it is turned to (more access), and how its entry says so.
+SWITCHES = [
+    ("intents", "false", "true", "surface", {"surface": "intents", "on": True}),
+    ("http", "false", "true", "surface", {"surface": "http", "on": True}),
+    ("mcp", "false", "true", "surface", {"surface": "mcp", "on": True}),
+    ("all", "false", "true", "kill_switch", {"surfaces_on": True}),
+    ("approval", "true", "false", "require_approval", {"on": False}),
+    ("address", LOOPBACK, VPN_IP, "bind_address", {"address": VPN_IP}),
+]
+
+
+def _switched(kind, fields):
+    return [e for e in _since(0) if e["k"] == kind and all(e.get(k) == v for k, v in fields.items())]
+
+
+@pytest.fixture
+def switches(token):
+    """put them back as the session has them."""
+    before = _status(token)["require_approval"]
+    yield
+    for name in ("intents", "http", "mcp"):
+        adb.hook("switch", name=name, value="true")
+    adb.hook("switch", name="approval", value="true" if before else "false")
+    adb.hook("switch", name="address", value=LOOPBACK)
+    adb.wait_http()
+    adb.recreate()  # its switches show what they were when it was made
+
+
+@pytest.mark.parametrize("name, before, after, kind, fields", SWITCHES, ids=[s[0] for s in SWITCHES])
+def test_switch_turned_right_before_a_crash_gets_into_the_audit_log(
+        audit, switches, token, name, before, after, kind, fields):
+    adb.hook("switch", name=name, value=before)
+    adb.hook("clear_audit")
+    assert _switched(kind, fields) == []
+    # the switch is on disk, and its entry is not, since the log is stuck.
+    adb.hook("stall_audit", ms=60_000)
+    t0 = time.monotonic()
+    adb.hook_then_die("switch", name=name, value=after)
+    assert time.monotonic() - t0 < 60, "the log was not stuck any more"
+    found = _switched(kind, fields)
+    assert [e.get("recovered") for e in found] == [True] and found[0]["made_at"] > 0, found
+    # it did land, and the app says the same of the switches as they are now.
+    status = _status(token)
+    assert {"approval": not status["require_approval"], "address": status["bind_saved"] == VPN_IP,
+            "all": status["http"] or status["mcp"] or status["intents"]}.get(name, status.get(name)) is True, status
+    # and it is there only once, however often the app starts.
+    adb.hook_then_die("audit")
+    assert len(_switched(kind, fields)) == 1
+
+
+def test_switch_that_was_logged_before_a_crash_is_not_logged_again(audit, switches, token):
+    adb.hook("switch", name="approval", value="true")
+    adb.hook("clear_audit")
+    adb.hook("switch", name="approval", value="false")
+    assert len(_switched("require_approval", {"on": False})) == 1
+    # the entry is written, and the record of it is still there.
+    assert adb.hook("journals")["switches"] == ["require_approval"]
+    adb.hook_then_die("audit")
+    found = _switched("require_approval", {"on": False})
+    assert len(found) == 1 and "recovered" not in found[0], found
+    time.sleep(1)
+    assert adb.hook("journals")["switches"] == []
+
+
+def test_cleared_audit_entries_do_not_come_back(audit, switches, token):
+    _, client_id = _ask_client("clearedclient")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    adb.hook("switch", name="approval", value="true")
+    adb.hook("switch", name="approval", value="false")
+    # both journals have something in them that is in the log too.
+    before = adb.hook("journals")
+    assert "mode_changed" in before["clients"] and "require_approval" in before["switches"], before
+    adb.hook("clear_audit")
+    assert adb.hook("journals") == {"clients": [], "switches": []}
+    # nothing is saved in between.
+    adb.hook_then_die("audit")
+    kinds = [e["k"] for e in _since(0)]
+    assert kinds[0] == "log_cleared" and not {"client_added", "mode_changed", "require_approval"} & set(kinds), kinds
+    adb.hook("revoke", id=client_id)
+
+
+def test_cleared_audit_entries_do_not_come_back_after_a_crash_in_clearing(audit, switches, token):
+    _, client_id = _ask_client("cutclearclient")
+    adb.hook("switch", name="approval", value="true")
+    adb.hook("switch", name="approval", value="false")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    # the new log counts by then, but nothing has been taken out of the journals.
+    adb.hook_then_die("die_in_clear")
+    entries = _since(0)
+    kinds = [e["k"] for e in entries]
+    assert kinds[0] == "log_cleared" and entries[0]["retired"], entries[0]
+    assert not {"client_added", "mode_changed", "require_approval"} & set(kinds), kinds
+    # what comes after is logged as ever, also over a crash.
+    adb.hook("set_mode", id=client_id, mode="ask")
+    adb.hook_then_die("die_before_audit", id=client_id)
+    changes = [(e["mode"], e.get("recovered")) for e in _since(0) if e["k"] == "mode_changed"]
+    assert changes == [("ask", None), ("allow_all", True)], changes
+    adb.hook("revoke", id=client_id)
+
+
+OLD_KINDS = {"client_added", "mode_changed", "require_approval"}
+
+
+def _journaled(label):
+    """make changes that are in both journals and in the log; returns the client's id."""
+    _, client_id = _ask_client(label)
+    adb.hook("switch", name="approval", value="true")
+    adb.hook("switch", name="approval", value="false")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    before = adb.hook("journals")
+    assert "mode_changed" in before["clients"] and "require_approval" in before["switches"], before
+    return client_id
+
+
+def test_clearing_the_audit_log_waits_for_the_journals_of_a_start(audit, switches, token):
+    client_id = _journaled("startclient")
+    # what is in the journals reaches the log only after it was asked to clear itself.
+    assert adb.hook("clear_during_start") == {"waited": True}
+    kinds = [e["k"] for e in _since(0)]
+    assert kinds[0] == "log_cleared" and not OLD_KINDS & set(kinds), kinds
+    assert adb.hook("journals") == {"clients": [], "switches": []}
+    adb.hook_then_die("audit")
+    kinds = [e["k"] for e in _since(0)]
+    assert not OLD_KINDS & set(kinds), kinds
+    adb.hook("revoke", id=client_id)
+
+
+def _turn_over():
+    """drop all that is in the log by now, to make room for other entries."""
+    last = _audit()[1]["last"]
+    view = adb.hook("turn_over_audit")
+    assert view["problem"] == "" and view["dropped"] >= last, (last, view)
+
+
+def test_logged_changes_are_not_recovered_once_their_entries_were_dropped(audit, switches, token):
+    client_id = _journaled("droppedclient")
+    _turn_over()
+    try:
+        # the clients' journal cannot be cleaned, so this start and the next go by the log alone.
+        adb.hook("break_storage", value="true")
+        for _ in range(2):
+            assert "mode_changed" in adb.hook("journals")["clients"]
+            adb.hook_then_die("audit")
+            entries = _since(0)
+            assert not OLD_KINDS & {e["k"] for e in entries}, entries
+            _turn_over()
+    finally:
+        adb.hook("break_storage", value="false")
+    # now it can, and the log does not have to remember them any longer.
+    adb.hook_then_die("audit")
+    time.sleep(1)
+    assert adb.hook("journals") == {"clients": [], "switches": []}
+    _turn_over()
+    kept = [e["kept"] for e in _since(0) if e["k"] == "log_segment" and "kept" in e]
+    assert kept == [], kept
+    adb.hook("revoke", id=client_id)
+
+
+def test_lost_change_is_still_recovered_once_after_the_audit_log_turned_over(audit, token):
+    # the control for the test above: what the log never had is not taken for dropped.
+    _, client_id = _ask_client("lostclient")
+    adb.hook("break_audit", value="true")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    adb.hook("break_audit", value="false")
+    _turn_over()
+    for _ in range(2):
+        adb.hook_then_die("audit")
+        changes = [(e["mode"], e.get("recovered")) for e in _since(0) if e["k"] == "mode_changed"]
+        assert changes == [("allow_all", True)], changes
+    adb.hook("revoke", id=client_id)
+
+
+def test_changes_from_before_an_unfinished_clear_do_not_come_back_after_rotation(audit, switches, token):
+    client_id = _journaled("unfinishedclient")
+    try:
+        # the new log counts, but the clients' journal still has the old changes.
+        adb.hook("break_storage", value="true")
+        adb.hook("clear_audit", fails="true")
+        for _ in range(2):
+            assert "mode_changed" in adb.hook("journals")["clients"]
+            # the first entry, which says that they are not to come back, is dropped.
+            _turn_over()
+            adb.hook_then_die("audit")
+            entries = _since(0)
+            assert not OLD_KINDS & {e["k"] for e in entries}, entries
+    finally:
+        adb.hook("break_storage", value="false")
+    adb.hook("clear_audit")
+    assert adb.hook("journals") == {"clients": [], "switches": []}
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("then", ["journal", "rotation", "entry"])
+def test_change_whose_lookup_failed_is_recovered_without_a_restart(audit, token, then):
+    _, client_id = _ask_client("lookupclient")
+    result = adb.hook("failed_lookup", id=client_id, then=then)
+    # nothing is let through while the log may lack a change, and then it is there first.
+    assert result == {"failing": True, "admitted": False, "after": True, "failing_after": False}, result
+    entries = _since(0)
+    assert [e.get("recovered") for e in entries if e["k"] == "lost_change"] == [True], entries
+    kinds = [e["k"] for e in entries]
+    assert kinds.index("lost_change") < kinds.index("command"), kinds
+    if then != "rotation":  # that has dropped it
+        assert [e.get("recovered") for e in entries if e["k"] == "logged_change"] == [None], entries
+    adb.hook_then_die("audit")  # and it is there once, and the segments have their size again
+    assert [e["k"] for e in _since(0)].count("lost_change") == 1
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("how", ["json", "entry", "type"])
+def test_audit_log_is_not_cleared_while_a_damaged_switch_journal_is_on_disk(audit, token, how):
+    adb.hook_then_die("damage_switches", how=how, locked="true")
+    try:
+        time.sleep(1)  # the start has tried to replace it, too
+        assert adb.hook("switches_damaged") == {"damaged": True}
+        for _ in range(2):
+            adb.hook("clear_audit", fails="true")
+            assert adb.hook("switches_damaged") == {"damaged": True}
+    finally:
+        adb.hook("unlock_switches")
+    adb.hook("clear_audit")
+    assert adb.hook("switches_damaged") == {"damaged": False}
+    assert adb.hook("journals")["switches"] == []
+    adb.hook_then_die("audit")
+    kinds = [e["k"] for e in _since(0)]
+    assert kinds[0] == "log_cleared" and "journal_unreadable" not in kinds, kinds
+
+
+@pytest.mark.parametrize("how", ["json", "entry", "type"])
+def test_damaged_switch_journal_is_on_record_and_replaced(audit, token, how):
+    adb.hook_then_die("damage_switches", how=how)
+    time.sleep(1)
+    assert adb.hook("switches_damaged") == {"damaged": False}
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    adb.hook_then_die("audit")
+    assert [e["k"] for e in _since(0)].count("journal_unreadable") == 1
+
+
+def test_nothing_is_dropped_from_the_audit_log_before_the_journals_are_read(token):
+    result = adb.hook("audit_kept_until_known")
+    unknown, known = result["unknown"], result["known"]
+    assert unknown["problem"] == "" and unknown["dropped"] == 0 and unknown["files"] > 4, unknown
+    assert known["problem"] == "" and known["dropped"] > 0 and known["files"] == 4, known
+    assert result["found"] == ["change:0123"], result
+
+
+@pytest.mark.parametrize("how", ["shortened", "lengthened", "removed"])
+def test_damage_to_a_full_audit_file_is_noticed_before_a_new_one_is_begun(token, how):
+    result = adb.hook("audit_damage_at_rotation", how=how)
+    assert result["refused"] is True and result["added"] == 0, result
+    # it stays on record, though the file is whole again.
+    assert result["problem"] != "", result
+
+
+def test_full_audit_file_that_is_whole_is_followed_by_a_new_one(token):
+    # the control for the test above.
+    assert adb.hook("audit_damage_at_rotation", how="nothing") == {"refused": False, "added": 1, "problem": ""}
+
+
+def test_gap_in_the_audit_log_survives_a_restart(audit, token):
+    adb.hook("break_audit", value="true")
+    assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+    adb.hook("block", package="com.example.gap")
+    adb.hook_then_die("unsaved")
+    adb.hook("break_audit", value="false")
+    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    gaps = [e for e in _since(0) if e["k"] == "gap"]
+    assert gaps and gaps[0]["commands_not_run"] == 1 and gaps[0]["events"] >= 1, gaps
+    adb.hook("unblock", package="com.example.gap")
+
+
+def test_missing_change_is_counted_once_however_often_its_recovery_fails(audit, switches, token):
+    _, client_id = _ask_client("recountclient")
+    adb.hook("switch", name="approval", value="false")
+    before = _audit()[1]["last"]
+    adb.hook("break_audit", value="true")
+    # one in the clients' journal, and two in that of the switches.
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    adb.hook("switch", name="approval", value="true")
+    adb.hook("switch", name="approval", value="false")
+    starts = 3
+    for _ in range(starts):
+        adb.hook_then_die("audit")  # which has tried to add them once more by then
+    adb.hook("audit")  # and so has the last start
+    adb.hook("break_audit", value="false")
+    for _ in range(2):  # and nothing of it is told again after another start
+        entries = _since(before)
+        gaps = [e for e in entries if e["k"] == "gap"]
+        # the changes, and one app_started for each start.
+        assert [(e["events"], e["commands_not_run"], e["uncertain"]) for e in gaps] == [(3 + starts, 0, False)], entries
+        # they were not lost after all, and are there once.
+        found = [(e["k"], e.get("mode", e.get("on")), e.get("recovered")) for e in entries
+                 if e["k"] in ("mode_changed", "require_approval")]
+        assert sorted(found, key=str) == sorted([
+            ("mode_changed", "allow_all", True), ("require_approval", True, True), ("require_approval", False, True),
+        ], key=str), entries
+        adb.hook_then_die("audit")
+    adb.hook("revoke", id=client_id)
+
+
+def test_changes_that_were_counted_are_remembered_as_far_as_there_is_room(token):
+    result = adb.hook("audit_counted")
+
+    def gaps(name):
+        assert result[name]["problem"] == "", result[name]
+        entries = [json.loads(line.split(" ", 1)[1]) for line in result[name]["lines"]]
+        return [(e["events"], e["uncertain"]) for e in entries if e["k"] == "gap"]
+
+    # 150 that fit, one that does not, and one made after that. none is counted again by a later
+    # process, and as that cannot tell for those that did not fit, the log says that it is unsure.
+    assert gaps("crowded") == [(152, True)]
+    # once the journals are rid of them there is room again, and no doubt.
+    assert gaps("room") == [(152, True), (1, False)]
+    # and clearing does not forget one that a journal may still have.
+    assert gaps("cleared") == []
+
+
+# what the log says it has lost, as (commands that did not run, events), for each entry about that.
+@pytest.mark.parametrize("how, gaps", [
+    ("crash", [(2, 1)]), ("unwritable", [(2, 1)]), ("missed", [(2, 1), (1, 0)]), ("rotation", []), ("clear", []),
+    ("torn", [(2, 1)]),
+])
+def test_loss_that_the_audit_log_tells_of_is_not_told_again_after_a_crash(token, how, gaps):
+    result = adb.hook("audit_told", how=how)
+    assert result["problem"] == "", result
+    entries = [json.loads(line.split(" ", 1)[1]) for line in result["lines"]]
+    found = [e for e in entries if e["k"] == "gap"]
+    assert [(e["commands_not_run"], e["events"]) for e in found] == gaps, entries
+    assert all(e["lost"] == e["commands_not_run"] + e["events"] and e["uncertain"] is False for e in found), found
+    # what was cut off is told once as well, and so is the rest of the entry that was cut short.
+    cut = [e["cut_bytes"] for e in entries if e["k"] == "log_repaired"]
+    assert cut == ([4, result["torn"]] if how == "torn" else []), entries
+    if how == "clear":
+        first = entries[0]
+        assert (first["k"], first["old_state"], first["old_lost"]) == ("log_cleared", "damaged", 3), first
+
+
+# how many of the two dropped segments get into an export, and whether that is known to be none.
+@pytest.mark.parametrize("how, retired", [("middle", 0), ("newest", 0), ("running", 0), ("head", 1), ("heads", 2)])
+def test_damage_does_not_silently_bring_dropped_audit_entries_back(token, how, retired):
+    for view in adb.hook("audit_bounds", how=how)["views"]:
+        assert view["problem"] != "" and view["kept"] == 4, view
+        assert (view["retired"], view["bounded"]) == (retired, retired == 0), view
+
+
+def test_old_audit_files_that_cannot_be_deleted_are_counted_and_limited(token):
+    result = adb.hook("audit_undeletable")
+    one = result["one"]
+    assert one["problem"] == "" and one["undeleted"] == 1, one
+    assert sum('"k":"log_undeleted"' in line for line in one["lines"]) == 1, one
+    assert result["refused"] is True
+    assert result["full"]["problem"] == "" and result["full"]["undeleted"] == 4, result["full"]
+    assert result["after"]["problem"] == "" and result["after"]["undeleted"] == 0, result["after"]
+
+
+@pytest.mark.parametrize("how, most", [("few", 5), ("many", 5), ("damaged", 5), ("rotation", 8)])
+def test_audit_files_that_cannot_be_deleted_do_not_pile_up(token, how, most):
+    # 4 segments are kept there, and 4 old files put up with.
+    result = adb.hook("audit_ceiling", how=how)
+    assert result["most"] == most, result
+    # clearing never claims to have worked, and nothing is written, though there is space.
+    assert (result["succeeded"] == 0) == (how != "rotation"), result
+    assert result["room"] is True and result["appended"] is False and result["cleared"] is False, result
+    # once they can be deleted, both work again; damage only goes with clearing.
+    assert result["appended_after"] is (how != "damaged"), result
+    assert result["cleared_after"] is True and result["files"] == 1 and result["problem"] == "", result
+
+
+def test_repeated_refusals_and_status_are_counted_in_the_audit_log(audit, token):
+    for _ in range(5):
+        assert adb.http("POST", "/v1/status", token)[0] == 200
+    for _ in range(3):
+        assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    ran = [e["outcome"] for e in _since(0) if e["k"] == "command"]
+    assert ran == ["exempt", "allowed", "allowed", "allowed"], ran
+    time.sleep(62)
+    repeated = [(e["cmd"], e["more"]) for e in _since(0) if e["k"] == "command_repeated"]
+    assert repeated == [("STATUS", 4)], repeated
+
+
+def test_repeated_requests_that_cannot_be_asked_about_are_counted(audit, approval_on, token):
+    client_token, client_id = _ask_client("unaskedclient")
+    adb.disable_accessibility()
+    try:
+        deadline = time.monotonic() + 10
+        while _status(token)["service_enabled"]:
+            assert time.monotonic() < deadline, "the service is still on"
+            time.sleep(0.25)
+        for _ in range(5):
+            r = adb.http("POST", "/v1/packages", client_token, {})[1]
+            assert r["ok"] is False and "enable the mimic accessibility service" in r["error"], r
+    finally:
+        adb.enable_accessibility()
+    ran = [e["outcome"] for e in _since(0) if e["k"] == "command" and e["client"] == client_id]
+    assert ran == ["not_asked"], ran
+    time.sleep(62)
+    repeated = [(e["cmd"], e["outcome"], e["more"]) for e in _since(0) if e["k"] == "command_repeated"
+                and e["client"] == client_id]
+    assert repeated == [("PACKAGES", "not_asked", 4)], repeated
+    adb.hook("revoke", id=client_id)
+
+
+def test_decision_that_follows_another_entry_is_never_only_counted(audit, token):
+    _, client_id = _ask_client("followclient")
+    adb.hook("follow_ups", id=client_id)
+    commands = [e for e in _since(0) if e["k"] == "command" and e["client"] == client_id]
+    assert [e["outcome"] for e in commands] == ["allowed", "not_asked"] * 3, commands
+    assert len({e["request"] for e in commands}) == 3, commands
+
+
+def test_entries_of_one_request_can_be_told_from_others(audit, token):
+    # over two surfaces at once, all by the same client and for the same thing.
+    # two at a time over http: a request counts until just after its answer has been sent.
+    with ThreadPoolExecutor(2) as pool, ThreadPoolExecutor(1) as other:
+        http = [pool.submit(adb.http, "POST", "/v1/packages", token, {}, 20) for _ in range(8)]
+        intents = [other.submit(adb.broadcast, "PACKAGES", token=token) for _ in range(4)]
+        assert all(f.result()[1]["ok"] for f in http) and all(f.result()["ok"] for f in intents)
+    commands = [e for e in _since(0) if e["k"] == "command"]
+    assert sorted(e["via"] for e in commands) == ["http"] * 8 + ["intents"] * 4, commands
+    assert len({e["request"] for e in commands}) == 12, commands
+
+
+def test_command_does_not_wait_for_a_slow_audit_log_for_long(audit, token):
+    adb.hook("stall_audit", ms=9000)
+    t0 = time.monotonic()
+    assert adb.http("POST", "/v1/packages", token, {}, timeout=20)[1]["error"] == AUDIT_ERROR
+    assert 4 < time.monotonic() - t0 < 8
+    time.sleep(6)
+    commands = [e for e in _since(0) if e["k"] == "command"]
+    # it did get there, but too late.
+    assert [e["outcome"] for e in commands] == ["allowed", "expired"], commands
+    assert len({e["request"] for e in commands}) == 1, commands
+    # over intents there is an answer before the broadcast ends, and nothing runs after it.
+    adb.launch()
+    adb.hook("stall_audit", ms=12000)
+    r = adb.broadcast("LAUNCH", token=token, package=SETTINGS)
+    assert r is not None and r["ok"] is False, r
+    time.sleep(12)
+    assert not _settings_in_front()
+
+
+def test_revoking_does_not_wait_for_a_slow_audit_log_to_count(audit, token):
+    client_token, client_id = _ask_client("stalledclient")
+    adb.hook("stall_audit", ms=9000)
+    with ThreadPoolExecutor(1) as pool:
+        revoked = pool.submit(adb.hook, "revoke", id=client_id)
+        time.sleep(2)
+        assert adb.http("GET", "/v1/status", client_token)[0] == 401
+        # and it is saved by then, too.
+        assert revoked.done() and revoked.result() == {"found": True}
+
+
+def test_end_of_a_pairing_window_is_on_record(audit, token):
+    adb.start_pairing()
+    code = adb.start_pairing()
+    for _ in range(5):
+        assert adb.http_pair(_wrong_code(code))[0] == 401
+    assert adb.http_pair(code)[0] == 401
+    ends = [e["why"] for e in _since(0) if e["k"] == "pairing_closed"]
+    assert ends == ["replaced", "attempts_used_up"], ends
+
+
+def test_old_audit_entries_are_dropped_and_the_rest_can_be_checked(token):
+    result = adb.hook("audit_rotation")
+    whole = result["whole"]
+    assert result["files"] == 4
+    assert whole["problem"] == "" and whole["dropped"] > 0 and whole["last"] > 100, whole
+    # what was not dropped on purpose is missed.
+    assert result["middle"]["problem"] != "" and result["oldest"]["problem"] != "", result
+
+
+def test_audit_log_is_cleared_only_with_a_confirmation(audit, token):
+    adb.http("POST", "/v1/status", token)
+    old = _audit()[1]
+    adb.select_tab("audit")
+    time.sleep(1)
+    adb.tap_button("clear log")
+    adb.tap_button("keep log")
+    assert _audit()[1]["hash"] == old["hash"]
+    adb.tap_button("clear log")
+    dialog = [n for n in adb.ui().iter("node") if (n.get("text") or "").lower() == "clear log"
+              and (n.get("class") or "").endswith("Button")]
+    adb.tap_node(dialog[-1])
+    time.sleep(1)
+    entries, view = _audit()
+    assert view["problem"] == "" and view["last"] == len(entries), view
+    first = entries[0]
+    assert (first["n"], first["k"], first["old_state"]) == (1, "log_cleared", "whole"), first
+    assert (first["old_last"], first["old_hash"]) == (old["last"], old["hash"]), first
+
+
+def test_clients_cannot_get_at_the_audit_log(audit, token):
+    for path in ("/audit", "/v1/audit", "/v1/clear_audit", "/v1/export_audit"):
+        s, b = adb.http("POST", path, token, {})
+        assert b["ok"] is False and "data" not in b, (path, b)
+    assert not [t for t in adb.mcp(token, "tools/list")[1]["result"]["tools"] if "audit" in t["name"]]
+    # nor see it on mimic's own screen, though the session's client may read that.
+    adb.select_tab("audit")
+    time.sleep(1.5)
+    s, b = adb.http("POST", "/v1/dump", token, {"format": "flat", "fields": "text,label,id"})
+    assert s == 200 and b["ok"], b
+    shown = {n.get("id"): n.get("text") for n in b["data"]}
+    assert shown[f"{adb.PKG}:id/audit_list"] == shown[f"{adb.PKG}:id/audit_state"] == "[password]", shown
+    last = _audit()[1]["hash"]
+    assert not any(last in v or "log_cleared" in v for n in b["data"] for v in n.values())
+    assert adb.http("POST", "/v1/screenshot", token, {})[1] == {"ok": False, "error": "refused: password field"}
+
+
+# ---- request limits ----
+# the numbers are Host's and Defaults' in Protocol.kt.
+
+def test_slow_request_is_given_up(same_process, token):
+    # nothing more comes, or a byte now and then, which never leaves the socket idle.
+    t0 = time.monotonic()
+    answer = adb.drain(adb.connect(b"GET /healthz HTTP/1.1\r\n"))
+    assert answer.startswith(b"HTTP/1.1 408 "), answer
+    assert 4 < time.monotonic() - t0 < 9
+    t0 = time.monotonic()
+    conn = adb.connect(b"GET /healthz HTTP/1.1\r\nx: ")
+    try:
+        while time.monotonic() - t0 < 14:
+            conn.sendall(b"a")
+            time.sleep(1)
+    except OSError:
+        pass  # closed
+    finally:
+        conn.close()
+    assert 8 < time.monotonic() - t0 < 14, "a slow request was not given up"
+
+
+def test_waiting_for_the_user_is_not_limited_like_reading(approval_on, token):
+    client_token, client_id = _ask_client("slowanswer")
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    adb.wait_prompt()
+    time.sleep(12)  # longer than a request may take to come in
+    adb.tap_node(adb.wait_prompt())
+    assert b'"ok":true' in adb.drain(conn)
+    adb.hook("revoke", id=client_id)
+
+
+def test_requests_of_a_client_are_limited(token):
+    client_token, client_id = _ask_client("eagerclient")
+    with ThreadPoolExecutor(3) as pool:
+        codes = [r[0] for r in pool.map(lambda _: adb.http("POST", "/v1/status", client_token), range(300))]
+    assert set(codes) == {200, 429} and codes.count(200) >= 40, codes
+    # the count is for the client, whichever surface it uses, and for no other.
+    assert adb.mcp(client_token, "ping")[0] in (200, 429)
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    time.sleep(2)
+    assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    adb.hook("revoke", id=client_id)
+
+
+def test_client_waiting_for_approvals_leaves_room_for_others(approval_on, token):
+    client_token, client_id = _ask_client("greedyclient")
+    waiting = [adb.connect(adb.post_bytes("/v1/packages", client_token, {})) for _ in range(3)]
+    try:
+        adb.wait_prompt()
+        time.sleep(1)
+        s, b = adb.http("POST", "/v1/status", client_token)
+        assert s == 429 and "in progress" in b["error"], b
+        assert adb.http("POST", "/v1/status", token)[0] == 200
+    finally:
+        adb.hook("revoke", id=client_id)
+        for conn in waiting:
+            conn.close()
+
+
+def test_headers_are_limited_together(same_process, token):
+    # each line is far from too long, and there are not too many.
+    def request(lines):
+        return b"GET /healthz HTTP/1.1\r\n" + b"".join(b"x%d: %s\r\n" % (i, b"a" * 1000) for i in range(lines)) + b"\r\n"
+    assert adb.http_bytes(request(31)).startswith(b"HTTP/1.1 200 ")
+    # only just too much, so that all of it is read before the connection is closed.
+    assert adb.http_bytes(request(33)).startswith(b"HTTP/1.1 400 ")
+
+
+def test_queued_request_is_turned_away_in_time(approval_on, token):
+    # two clients keep all workers waiting for the user, for far longer than the line may take.
+    clients = [_ask_client(f"queueclient{i}") for i in range(2)]
+    waiting = [adb.connect(adb.post_bytes("/v1/packages", t, {})) for t, _ in clients for _ in range(3)]
+    try:
+        adb.wait_prompt()
+        t0 = time.monotonic()
+        answer = adb.http_bytes(b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert answer.startswith(b"HTTP/1.1 503 "), answer
+        assert 9 < time.monotonic() - t0 < 14
+    finally:
+        for _, client_id in clients:
+            adb.hook("revoke", id=client_id)
+        for conn in waiting:
+            conn.close()
+
+
+HEALTHZ = b"GET /healthz HTTP/1.1\r\n\r\n"
+
+
+@pytest.fixture
+def busy_workers(approval_on, token):
+    """two clients that keep all workers waiting for the user, until the function given is called."""
+    clients = [_ask_client(f"busyclient{i}") for i in range(2)]
+    waiting = [adb.connect(adb.post_bytes("/v1/packages", t, {})) for t, _ in clients for _ in range(3)]
+
+    def free():
+        for _, client_id in clients:
+            adb.hook("revoke", id=client_id)
+    try:
+        adb.wait_prompt()
+        time.sleep(1)
+        yield free
+    finally:
+        free()
+        for conn in waiting:
+            conn.close()
+
+
+def test_queued_requests_are_told_while_others_are_turned_away(busy_workers):
+    # the whole line, and then far more connections than can be told that there is no room.
+    t0 = time.monotonic()
+    line = [adb.connect(HEALTHZ) for _ in range(12)]
+    flood = []
+    try:
+        with ThreadPoolExecutor(len(line)) as pool:
+            answers = [pool.submit(lambda s: (adb.drain(s), time.monotonic() - t0), s) for s in line]
+            time.sleep(max(0.0, 8.5 - (time.monotonic() - t0)))
+            while time.monotonic() - t0 < 12:
+                flood += [adb.connect(HEALTHZ) for _ in range(10)]
+                time.sleep(0.3)
+            for answer, took in (a.result() for a in answers):
+                assert answer.startswith(b"HTTP/1.1 503 "), (took, answer)
+                assert 9 < took < 14, took
+    finally:
+        for conn in flood:
+            conn.close()
+
+
+def test_worker_does_not_take_a_request_that_waited_too_long(busy_workers):
+    # the timer that ends the wait is late itself, and a worker gets to the request first.
+    adb.hook("stall_watchdog", ms=25_000)
+    t0 = time.monotonic()
+    conn = adb.connect(HEALTHZ)
+    try:
+        time.sleep(11)
+        busy_workers()
+        answer = adb.drain(conn)
+        took = time.monotonic() - t0
+        assert answer.startswith(b"HTTP/1.1 503 "), (took, answer)
+        assert took < 24, "the timer was not late any more"
+    finally:
+        time.sleep(max(0.0, 26 - (time.monotonic() - t0)))
+
+
+def test_one_vpn_peer_leaves_room_for_another(vpn, token):
+    # a second address of this device stands in for the other peer.
+    other = "100.100.77.8"
+    assert adb.root(f"ip addr add {other}/32 dev {VPN_IF}").returncode == 0
+    ask = "printf 'GET /healthz HTTP/1.1\\r\\n\\r\\n'; sleep 1"
+    # half requests, begun in one go, since a worker gives each of them up after 5 seconds.
+    hold = f"for i in 1 2 3 4; do (printf 'GET /healthz HTTP/1.1\\r\\n'; sleep 4) | nc -s {VPN_IP} {VPN_IP} {adb.PORT} & done"
+    r = adb.root(f"{hold}; sleep 1; ({ask}) | nc -w 3 -s {VPN_IP} {VPN_IP} {adb.PORT}; echo; echo ====; "
+                 f"({ask}) | nc -w 3 -s {other} {VPN_IP} {adb.PORT}")
+    if "nc:" in r.stderr:
+        pytest.skip(f"this device's nc cannot pick its address: {r.stderr}")
+    same, _, second = r.stdout.partition("====")
+    assert "HTTP/1.1 429 " in same, r
+    assert "HTTP/1.1 200 " in second, r
+
+
+def test_server_that_is_full_says_so(same_process, token):
+    # half requests take up all workers and the whole line. they are given up on their own.
+    held = [adb.connect(b"GET /healthz HTTP/1.1\r\n") for _ in range(6 + 12)]
+    try:
+        time.sleep(0.5)
+        answer = adb.http_bytes(b"GET /healthz HTTP/1.1\r\n\r\n")
+        assert answer.startswith(b"HTTP/1.1 503 ") and b"Retry-After: 1\r\n" in answer, answer
+    finally:
+        for conn in held:
+            conn.close()
+    time.sleep(1)
+    adb.wait_http()
 
 
 # ---- general-tab global kill switch ----

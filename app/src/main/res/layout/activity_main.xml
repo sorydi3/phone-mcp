@@ -241,6 +241,52 @@
 
             </LinearLayout>
 
+            <!-- ===== audit ===== -->
+            <LinearLayout
+                android:id="@+id/page_audit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audit_intro"
+                    android:textColor="@color/muted"
+                    android:paddingBottom="10dp" />
+
+                <TextView
+                    android:id="@+id/audit_state"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/fg"
+                    android:paddingBottom="10dp" />
+
+                <Button
+                    android:id="@+id/audit_export"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audit_export"
+                    android:layout_marginBottom="10dp" />
+
+                <Button
+                    android:id="@+id/audit_clear"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audit_clear"
+                    android:layout_marginBottom="10dp" />
+
+                <TextView
+                    android:id="@+id/audit_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/fg"
+                    android:textSize="12sp"
+                    android:fontFamily="monospace" />
+
+            </LinearLayout>
+
             <!-- ===== surfaces ===== -->
             <LinearLayout
                 android:id="@+id/page_surfaces"
@@ -356,6 +402,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/tab_general"
+            android:paddingHorizontal="2dp"
             android:textColor="@color/fg" />
 
         <Button
@@ -365,6 +412,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/tab_surfaces"
+            android:paddingHorizontal="2dp"
             android:textColor="@color/fg" />
 
         <Button
@@ -374,6 +422,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/tab_clients"
+            android:paddingHorizontal="2dp"
             android:textColor="@color/fg" />
 
         <Button
@@ -383,6 +432,17 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/tab_blocked"
+            android:paddingHorizontal="2dp"
+            android:textColor="@color/fg" />
+
+        <Button
+            android:id="@+id/tab_audit"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/tab_audit"
+            android:paddingHorizontal="2dp"
             android:textColor="@color/fg" />
 
     </LinearLayout>

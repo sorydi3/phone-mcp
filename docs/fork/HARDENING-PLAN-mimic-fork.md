@@ -66,6 +66,11 @@ real phone.
 - Pairing/token race fixes: synchronize redeem; attempts decrement atomically.
 - Done when: a scripted burst of bad/oversized requests cannot stall the
   server, and every command in a test session appears in the audit log.
+- As built: the log has the decision about a command, not its result. Bad
+  tokens are rate-limited by address and not logged, and there is no further
+  backoff: tokens are 192 random bits, and a pairing code allows 5 attempts.
+  Repeated refusals and status calls are counted, not logged one by one, and
+  `status` runs even if it cannot be logged. Not yet compiled or run on a device.
 
 ## Slice 4 — token lifecycle
 

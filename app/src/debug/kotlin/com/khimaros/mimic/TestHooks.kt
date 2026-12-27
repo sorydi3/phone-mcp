@@ -13,6 +13,7 @@ import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -20,13 +21,16 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 // debug builds only: lets the e2e suite put the app into states no client can reach
@@ -165,6 +169,73 @@ class TestHooks : BroadcastReceiver() {
         "scroll_not_lifted" -> scrollNotLifted()
         "gesture_in_time" -> gestureInTime(ctx, get("command"), get("left").toLong())
         "redacted" -> redacted(get("type").toInt(), get("password") == "true")
+        "audit" -> AuditLog.view(ctx, AUDIT_SHOWN).let { json(it) }
+        // fails: it has to report that it was not cleared completely.
+        "clear_audit" -> {
+            val failed = try {
+                AuditLog.clear(ctx)
+                false
+            } catch (e: IOException) {
+                if (get("fails") != "true") throw e
+                true
+            }
+            check(failed == (get("fails") == "true")) { "cleared completely" }
+            JSONObject()
+        }
+        "clear_during_start" -> clearDuringStart(ctx)
+        "turn_over_audit" -> turnOverAudit()
+        "audit_kept_until_known" -> auditKeptUntilKnown(ctx)
+        "follow_ups" -> followUps(ctx, get("id"))
+        "break_audit" -> {
+            for (file in auditFiles(ctx) + auditDir(ctx))
+                check(file.setWritable(get("value") != "true")) { "could not change ${file.name}" }
+            JSONObject()
+        }
+        "damage_audit" -> {
+            damageAudit(ctx, get("how"))
+            JSONObject()
+        }
+        "audit_rotation" -> auditRotation(ctx)
+        "audit_undeletable" -> auditUndeletable(ctx)
+        "audit_ceiling" -> auditCeiling(ctx, get("how"))
+        "audit_told" -> auditTold(ctx, get("how"))
+        "audit_bounds" -> auditBounds(ctx, get("how"))
+        "audit_counted" -> auditCounted(ctx)
+        "audit_exports" -> auditExports(ctx)
+        "late_approval" -> lateApproval(ctx, get, get("left").toLongOrNull())
+        "failed_lookup" -> failedLookup(ctx, get("id"), get("then"))
+        "damage_switches" -> {
+            damageSwitches(ctx, get("how"))
+            if (get("locked") == "true") lockSwitches(ctx, true)
+            JSONObject()
+        }
+        "unlock_switches" -> {
+            lockSwitches(ctx, false)
+            JSONObject()
+        }
+        "switches_damaged" -> JSONObject().put("damaged", switchesDamaged(ctx))
+        "stall_audit" -> {
+            stall(AuditLog::class.java, "writer", get("ms").toLong())
+            JSONObject()
+        }
+        "stall_watchdog" -> {
+            stall(HostService::class.java, "watchdog", get("ms").toLong())
+            JSONObject()
+        }
+        "die_before_audit" -> dieBeforeAudit(ctx, get("id"))
+        "die_in_clear" -> dieInClear(ctx)
+        "audit_damage_at_rotation" -> auditDamageAtRotation(ctx, get("how"))
+        "switch" -> {
+            switch(ctx, get("name"), get("value"))
+            // what android writes in the background is on disk after this, with nothing changed.
+            check(ctx.getSharedPreferences(SWITCHES, Context.MODE_PRIVATE).edit().commit()) { "not on disk" }
+            JSONObject()
+        }
+        "journals" -> journals(ctx)
+        "bind" -> {
+            AppState.setBindAddress(ctx, get("address"))
+            JSONObject()
+        }
         else -> throw IllegalArgumentException("unknown op: $op")
     }
 
@@ -173,6 +244,14 @@ class TestHooks : BroadcastReceiver() {
         "http" -> AppState.setHttp(ctx, value)
         "mcp" -> AppState.setMcp(ctx, value)
         else -> throw IllegalArgumentException("unknown surface: $surface")
+    }
+
+    // any switch that the audit log has to know of.
+    private fun switch(ctx: Context, name: String, value: String) = when (name) {
+        "approval" -> AppState.setRequireApproval(ctx, value == "true")
+        "address" -> AppState.setBindAddress(ctx, value)
+        "all" -> AppState.setAllSurfaces(ctx, value == "true")
+        else -> set(ctx, name, value == "true")
     }
 
     private fun offAndOn(ctx: Context, surface: String) {
@@ -184,9 +263,534 @@ class TestHooks : BroadcastReceiver() {
     // that reading it throws a ClassCastException, as SharedPreferences documents: an
     // error no handler expects. false removes it, which is back to the default, on.
     private fun breakApproval(ctx: Context, broken: Boolean) {
-        val edit = ctx.getSharedPreferences("state", Context.MODE_PRIVATE).edit()
+        val edit = ctx.getSharedPreferences(SWITCHES, Context.MODE_PRIVATE).edit()
         if (broken) edit.putString("require_approval", "broken") else edit.remove("require_approval")
         edit.apply()
+    }
+
+    private fun auditDir(ctx: Context) = File(ctx.filesDir, "audit")
+
+    private fun auditFiles(ctx: Context): List<File> =
+        auditDir(ctx).listFiles().orEmpty().filter { it.name.endsWith(".log") }.sortedBy { it.name }
+
+    private fun json(view: AuditChain.View) = JSONObject().put("lines", JSONArray(view.lines))
+        .put("dropped", view.dropped).put("last", view.last).put("hash", view.hash).put("problem", view.problem ?: "")
+        .put("undeleted", view.undeleted).put("bounded", view.bounded)
+
+    // change the newest file behind the app's back. unfinished: as after a crash in the middle of
+    // a write, but the app has to be restarted to take it for that.
+    private fun damageAudit(ctx: Context, how: String) {
+        val file = auditFiles(ctx).last()
+        val text = file.readText()
+        file.writeText(when (how) {
+            // the same length, so only the hashes tell.
+            "changed" -> text.replaceFirst("\"k\":\"", "\"k\":\"X").let { it.removeRange(it.indexOf("\"k\":\"X") + 6, it.indexOf("\"k\":\"X") + 7) }
+            "removed" -> text.lines().let { (it.take(1) + it.drop(2)).joinToString("\n") }
+            // what is left is whole, so only that the app knew more tells.
+            "shortened" -> text.trimEnd('\n').substringBeforeLast('\n') + "\n"
+            "unfinished" -> text + "0123 {\"n\":"
+            else -> throw IllegalArgumentException("unknown damage: $how")
+        })
+    }
+
+    // a log of its own with small segments, to see what is left after many entries: "whole", and
+    // the same once a segment in the middle, or the oldest one, is gone.
+    private fun auditRotation(ctx: Context): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        smallLog(dir)
+        val files = dir.listFiles().orEmpty().filter { it.name.endsWith(".log") }.sortedBy { it.name }
+        val out = JSONObject().put("whole", json(AuditChain(dir, 1_000, 4).view(1))).put("files", files.size)
+        for ((name, file) in listOf("middle" to files[1], "oldest" to files[0])) {
+            val content = file.readBytes()
+            file.delete()
+            out.put(name, json(AuditChain(dir, 1_000, 4).view(1)))
+            file.writeBytes(content)
+            // the damage is remembered there, and would otherwise be found in the next one too.
+            File(dir, AuditNotesFile.NAME).delete()
+        }
+        dir.deleteRecursively()
+        return out
+    }
+
+    private val filler = AuditChain.Entry("test", 1, listOf("filler" to "x".repeat(100)))
+
+    // a new log in dir, with so many entries that its first segments have been dropped.
+    private fun smallLog(dir: File): AuditChain {
+        dir.deleteRecursively()
+        return AuditChain(dir, 1_000, 4).also { chain -> repeat(100) { chain.append(listOf(filler)) } }
+    }
+
+    // old segments that cannot be deleted: directories with something in them, by the names of
+    // some that were dropped. "one": the log once there is one of them; "refused": whether it
+    // stops growing with as many as are put up with; "full": the log then; "after": and once
+    // they are gone, and something more was written.
+    private fun auditUndeletable(ctx: Context): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        val chain = smallLog(dir)
+        val stuck = (1..AuditChain.MAX_UNDELETED).map { File(dir, "%08d-%08d.log".format(Locale.ROOT, 1, it)) }
+        for (file in stuck) check(!file.exists()) { "${file.name} was not dropped" }
+        check(File(stuck.first(), "x").mkdirs())
+        repeat(20) { chain.append(listOf(filler)) }
+        val out = JSONObject().put("one", json(chain.view(40)))
+        for (file in stuck.drop(1)) check(File(file, "x").mkdirs())
+        val refused = try {
+            repeat(20) { chain.append(listOf(filler)) }
+            false
+        } catch (_: IOException) {
+            true
+        }
+        out.put("refused", refused).put("full", json(chain.view(1)))
+        for (file in stuck) check(file.deleteRecursively())
+        chain.append(listOf(filler))
+        out.put("after", json(chain.view(1)))
+        dir.deleteRecursively()
+        return out
+    }
+
+    // a log of its own, none of whose files can be deleted. "few", "many": it has one segment, or
+    // as many as are kept, and is cleared over and over. "damaged": as few, and then its newest file
+    // is changed, and another process goes on with it. "rotation": it is written to instead.
+    // "succeeded": how often that worked. "most": the most files there ever were. "room": there is
+    // space left in the newest one. "appended", "cleared": whether that works then; "..._after": and
+    // once files can be deleted again. "files": how many there are in the end.
+    private fun auditCeiling(ctx: Context, how: String): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        dir.deleteRecursively()
+        var deletes = true
+        val open = { AuditChain(dir, 1_000, 4, delete = { deletes && it.delete() }) }
+        var chain = open()
+        val files = { dir.listFiles().orEmpty().filter { it.name.endsWith(".log") }.sortedBy { it.name } }
+        val works = { change: () -> Unit -> try { change(); true } catch (_: IOException) { false } }
+        val append = { works { chain.append(listOf(filler)) } }
+        val clear = { works { chain.clear(emptyList()) } }
+        repeat(if (how == "many") 100 else 1) { check(append()) { "could not write" } }
+        deletes = false
+        var succeeded = 0
+        var most = 0
+        repeat(if (how == "rotation") 200 else 10) {
+            if (if (how == "rotation") append() else clear()) succeeded++
+            most = maxOf(most, files().size)
+        }
+        val out = JSONObject().put("succeeded", succeeded).put("most", most).put("room", files().last().length() < 1_000)
+        if (how == "damaged") {
+            files().last().appendText("x\n")
+            chain = open()
+        }
+        out.put("appended", append()).put("cleared", clear())
+        deletes = true
+        out.put("appended_after", append()).put("cleared_after", clear()).put("files", files().size)
+            .put("problem", chain.view(0).problem ?: "")
+        dir.deleteRecursively()
+        return out
+    }
+
+    // a log of its own that has lost two commands and an event, and tells of that in an entry. then
+    // its notes are as they were before, as if the app had died when the entry was synced and the
+    // notes were not, and other processes go on with it. "crash": just that. "unwritable": the notes
+    // could not be written, instead. "missed": the next process loses a command before it has looked
+    // at the log. "rotation": that entry has been dropped since. "clear": the log was damaged, and
+    // it was clearing it that told of all this. "torn": four bytes had been cut off as well, and the
+    // entry about that was synced, but not all of the one about the loss: "torn" bytes of that are
+    // left. "lines": the whole log in the end.
+    private fun auditTold(ctx: Context, how: String): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        dir.deleteRecursively()
+        val open = { AuditChain(dir, 1_000, 4) }
+        val newest = { dir.listFiles().orEmpty().filter { it.name.endsWith(".log") }.maxByOrNull { it.name }!! }
+        val notes = File(dir, AuditNotesFile.NAME)
+        var chain = open()
+        chain.append(listOf(filler))
+        if (how == "torn") {
+            newest().appendText("0123")
+            chain = open()
+            chain.view(0)
+        }
+        chain.missed(true, 5)
+        chain.missed(true, 6)
+        chain.missed(false, 7)
+        if (how == "clear") {
+            newest().appendText("x\n")
+            check(chain.view(0).problem != null) { "the damage was not found" }
+        }
+        val before = notes.readBytes()
+        if (how == "unwritable") check(notes.setWritable(false)) { "could not change the notes" }
+        if (how == "clear") chain.clear(emptyList()) else chain.append(listOf(filler))
+        if (how == "rotation") repeat(60) { chain.append(listOf(filler)) }
+        val out = JSONObject()
+        if (how == "torn") {
+            val text = newest().readText()
+            val cut = text.substring(0, text.indexOf("\"k\":\"gap\""))
+            newest().writeText(cut)
+            out.put("torn", cut.length - cut.lastIndexOf('\n') - 1)
+        }
+        if (how == "unwritable") check(notes.readBytes().contentEquals(before)) { "the notes were written" }
+        else notes.writeBytes(before)
+        repeat(2) { again ->
+            chain = open()
+            if (how == "missed" && again == 0) chain.missed(true, 8)
+            chain.append(listOf(filler))
+        }
+        val view = open().view(100)
+        out.put("lines", JSONArray(view.lines)).put("problem", view.problem ?: "")
+        dir.deleteRecursively()
+        return out
+    }
+
+    // a log of its own that cannot be given the entries of one change more than it can remember. three
+    // other processes find all of them missing again; then there is a new one, which another process
+    // finds missing too. "crowded": the log after that. then no journal has any of these, but one that
+    // may have been counted, and later just a new one, that is found missing again: "room". then it is
+    // cleared while a journal cannot be read, and that one is found missing once more: "cleared".
+    private fun auditCounted(ctx: Context): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        dir.deleteRecursively()
+        var chain = AuditChain(dir)
+        val restart = { chain = AuditChain(dir) }
+        val state = {
+            chain.append(listOf(filler))
+            json(chain.view(100))
+        }
+        state()
+        val ids = (0..AuditChain.MAX_COUNTED).map { "%016x".format(Locale.ROOT, it) }
+        for (id in ids) chain.missedChange(id, 5, fresh = true) { ids.toSet() }
+        repeat(3) {
+            restart()
+            for (id in ids) chain.missedChange(id, 6, fresh = false) { ids.toSet() }
+        }
+        val more = "f".repeat(16)
+        chain.missedChange(more, 7, fresh = true) { ids.toSet() + more }
+        restart()
+        chain.missedChange(more, 8, fresh = false) { ids.toSet() + more }
+        val out = JSONObject().put("crowded", state())
+        chain.missedChange(more, 9, fresh = false) { setOf(more) }
+        val last = "e".repeat(16)
+        chain.missedChange(last, 10, fresh = true) { setOf(last) }
+        restart()
+        chain.missedChange(last, 11, fresh = false) { setOf(last) }
+        out.put("room", state())
+        chain.clear(emptyList(), allRetired = false)
+        restart()
+        chain.missedChange(last, 12, fresh = false) { setOf(last) }
+        out.put("cleared", state())
+        dir.deleteRecursively()
+        return out
+    }
+
+    // as many exports as there may be, to a file that takes nothing until it is let go. "busy": the ui
+    // would say so. "refused": how many of three more are. "opened": how many files were asked for by
+    // then. "saved": a client can be made and revoked meanwhile. "written": how many exports ended
+    // well after that. "again": there can be another one then.
+    private fun auditExports(ctx: Context): JSONObject {
+        val release = CountDownLatch(1)
+        val ended = CountDownLatch(AuditExport.MAX_EXPORTS)
+        val opened = AtomicInteger()
+        val written = AtomicInteger()
+        val open = {
+            opened.incrementAndGet()
+            object : OutputStream() {
+                override fun write(b: Int) {
+                    release.await(4 * WAIT_S, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val start = {
+            AuditExport.start(ctx, open) { ok ->
+                if (ok) written.incrementAndGet()
+                ended.countDown()
+            }
+        }
+        val out = JSONObject()
+        try {
+            repeat(AuditExport.MAX_EXPORTS) { check(start()) { "an export was refused" } }
+            check(until { opened.get() == AuditExport.MAX_EXPORTS }) { "the exports did not begin" }
+            out.put("busy", AuditExport.busy()).put("refused", (1..3).count { !start() })
+            out.put("saved", TokenStore.revoke(ctx, mint(ctx, "duringexport").id)).put("opened", opened.get())
+        } finally {
+            release.countDown()
+        }
+        check(ended.await(WAIT_S, TimeUnit.SECONDS)) { "the exports did not end" }
+        // a thread that has just ended one takes a moment until it can take another.
+        return out.put("written", written.get())
+            .put("again", until { AuditExport.start(ctx, { ByteArrayOutputStream() }) {} })
+    }
+
+    // run a command of a client (arg: its arguments), over a permit that is looked at before each
+    // commit. the first time that its admission is in the audit log by then, this waits until only
+    // `left` ms of the request's time are left (none if 0), or does not wait if that is null: that is
+    // after the log was waited for, and before the command is admitted. "logged": it got that far.
+    // the test has to answer the prompt, if there is one. what could be saved again is, afterwards:
+    // "failures" is how much of it is still there.
+    private fun lateApproval(ctx: Context, arg: (String) -> String, left: Long?): JSONObject {
+        val id = arg("id")
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val endBy = SystemClock.uptimeMillis() + APPROVAL_MS
+        val admitted = listOf(AuditLog.APPROVED, AuditLog.ALLOWED).map { "\"outcome\":\"$it\"" }
+        var logged = false
+        val arrival = Access.Arrival(reachable = {
+            if (!logged && AuditLog.view(ctx, AUDIT_SHOWN).lines.any { line -> id in line && admitted.any { it in line } }) {
+                logged = true
+                if (left != null) {
+                    val spare = endBy - left - SystemClock.uptimeMillis()
+                    check(left == 0L || spare >= 0) { "the prompt took too long" }
+                    SystemClock.sleep(maxOf(0L, spare) + 1)
+                }
+            }
+            true
+        })
+        val permit = checkNotNull(arrival.permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, record)
+        val get = { k: String -> arg(k).ifEmpty { null } }
+        val result = Commands.runGuarded(ctx, arg("command"), get, record, endBy, permit, endBy)
+        Storage.retry(ctx)
+        return JSONObject().put("logged", logged).put("ok", result.ok).put("error", result.error ?: "")
+            .put("failures", Storage.failures().size)
+    }
+
+    // a log of its own with four segments, and two that were dropped before and cannot be deleted.
+    // then an entry is changed: in the "middle", in the "newest" segment, there while the log is in
+    // use ("running"), the first of the newest ("head"), or the first of every one ("heads"). it is
+    // looked at twice, by a new process each time, unless it is "running". for each: how many of the
+    // segments that are kept, and of the "retired" ones, are in an export, and if it is "bounded".
+    private fun auditBounds(ctx: Context, how: String): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        dir.deleteRecursively()
+        var deletes = true
+        val open = { AuditChain(dir, 1_000, 4, delete = { deletes && it.delete() }) }
+        val files = { dir.listFiles().orEmpty().filter { it.name.endsWith(".log") }.sortedBy { it.name } }
+        var chain = open()
+        repeat(100) { chain.append(listOf(filler)) }
+        deletes = false
+        while (files().size < 4 + 2) chain.append(listOf(filler))
+        val retired = files().take(2)
+        val kept = files().drop(2)
+        val change = { file: File, from: String, to: String ->
+            val text = file.readText()
+            check(from in text) { "nothing to change" }
+            file.writeText(text.replaceFirst(from, to))
+        }
+        when (how) {
+            "middle" -> change(kept[1], "\"filler\":\"x", "\"filler\":\"y")
+            "newest", "running" -> change(kept.last(), "\"filler\":\"x", "\"filler\":\"y")
+            "head" -> change(kept.last(), "\"k\":\"log_segment\"", "\"k\":\"log_changed\"")
+            "heads" -> for (file in files()) change(file, "\"k\":\"log_segment\"", "\"k\":\"log_changed\"")
+            else -> throw IllegalArgumentException("unknown damage: $how")
+        }
+        val views = JSONArray()
+        repeat(2) {
+            if (how != "running") chain = open()
+            val copy = ByteArrayOutputStream()
+            val view = chain.view(0, copy)
+            val text = String(copy.toByteArray(), Charsets.UTF_8)
+            views.put(JSONObject().put("problem", view.problem ?: "").put("bounded", view.bounded)
+                .put("kept", kept.count { it.readText() in text }).put("retired", retired.count { it.readText() in text }))
+        }
+        dir.deleteRecursively()
+        return JSONObject().put("views", views)
+    }
+
+    // hand the log two changes, as from the journals of an earlier run: one that it lacks, while its
+    // files cannot be read, and one that it has. then: what comes once they can be read: the other
+    // "journal", as many entries as drop all there was ("rotation"), or just the next "entry".
+    // "failing": that is noticed. "admitted": whether a command of the client is let through
+    // meanwhile; "after": and in the end.
+    private fun failedLookup(ctx: Context, id: String, then: String): JSONObject {
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val admit = {
+            AuditLog.Command(ctx, record, "http", Cmd.PACKAGES, Defaults.NO_DEADLINE).log(AuditLog.ALLOWED)
+        }
+        val readable = { value: Boolean ->
+            for (file in auditFiles(ctx)) check(file.setReadable(value)) { "could not change ${file.name}" }
+        }
+        val lost = AuditLog.change("lost_change", "journal" to "switches")
+        val there = AuditLog.change("logged_change", "journal" to "clients")
+        AuditLog.changed(ctx, listOf(there))
+        onWriter { }
+        val out = JSONObject()
+        readable(false)
+        try {
+            AuditLog.recover(ctx, AuditLog.Journal.SWITCHES, listOf(lost))
+            onWriter { }
+            out.put("failing", AuditLog.failing).put("admitted", admit())
+        } finally {
+            readable(true)
+        }
+        when (then) {
+            "journal" ->
+                AuditLog.recover(ctx, AuditLog.Journal.CLIENTS, AuditLog.decode(AuditLog.encode(listOf(there))))
+            "rotation" -> turnOverAudit()
+            "entry" -> {}
+            else -> throw IllegalArgumentException("unknown event: $then")
+        }
+        return out.put("after", admit()).put("failing_after", AuditLog.failing)
+    }
+
+    // make the journal of the switches something that the app never writes. it does not notice
+    // until it is restarted.
+    private fun damageSwitches(ctx: Context, how: String) {
+        val edit = ctx.getSharedPreferences(SWITCHES, Context.MODE_PRIVATE).edit()
+        when (how) {
+            "json" -> edit.putString("journal", BROKEN)
+            "entry" -> edit.putString("journal", "[\"$BROKEN\"]")
+            "type" -> edit.putBoolean("journal", true)
+            else -> throw IllegalArgumentException("unknown damage: $how")
+        }
+        check(edit.commit()) { "not on disk" }
+    }
+
+    private fun switchesFile(ctx: Context) = File(ctx.dataDir, "shared_prefs/$SWITCHES.xml")
+
+    // android can still read its preference files, but not replace them, also after a restart.
+    private fun lockSwitches(ctx: Context, locked: Boolean) =
+        check(checkNotNull(switchesFile(ctx).parentFile).setWritable(!locked)) { "could not change the directory" }
+
+    // whether what damageSwitches did is still in the file, whatever the app has in memory.
+    private fun switchesDamaged(ctx: Context): Boolean =
+        switchesFile(ctx).readText().let { BROKEN in it || "<boolean name=\"journal\"" in it }
+
+    // a log of its own, whose newest file is full, so that the next entry goes into a new one. then
+    // that file is changed behind its back. "refused": the next entry is not taken. "files": there
+    // is no new file. "problem": what the log says once the file is as it was, after a restart.
+    private fun auditDamageAtRotation(ctx: Context, how: String): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        val chain = smallLog(dir)
+        val files = { dir.listFiles().orEmpty().filter { it.name.endsWith(".log") }.sortedBy { it.name } }
+        while (files().last().length() < 1_000) chain.append(listOf(filler))
+        val before = files()
+        val file = before.last()
+        val content = file.readBytes()
+        when (how) {
+            "shortened" -> file.writeText(file.readText().trimEnd('\n').substringBeforeLast('\n') + "\n")
+            "lengthened" -> file.appendText("x\n")
+            "removed" -> check(file.delete()) { "could not delete it" }
+            "nothing" -> {}
+            else -> throw IllegalArgumentException("unknown damage: $how")
+        }
+        val refused = try {
+            chain.append(listOf(filler))
+            false
+        } catch (_: AuditChain.Damaged) {
+            true
+        }
+        val added = (files() - before.toSet()).size
+        if (refused) file.writeBytes(content)
+        val out = JSONObject().put("refused", refused).put("added", added)
+            .put("problem", AuditChain(dir, 1_000, 4).view(1).problem ?: "")
+        dir.deleteRecursively()
+        return out
+    }
+
+    // keep the one thread behind a field of the app busy, as a slow disk or a busy device would.
+    // the app has no way to do that, so this reaches in for the thread. the field is static, also
+    // if it is that of an object or a companion.
+    private fun stall(owner: Class<*>, name: String, ms: Long) =
+        (static(owner, name) as Executor).execute { Thread.sleep(ms) }
+
+    private fun static(owner: Class<*>, name: String): Any? =
+        owner.getDeclaredField(name).apply { isAccessible = true }.get(null)
+
+    // on the one thread that uses the files of the audit log.
+    private fun <T> onWriter(block: () -> T): T {
+        val task = FutureTask(Callable { block() })
+        (static(AuditLog::class.java, "writer") as Executor).execute(task)
+        return task.get(4 * WAIT_S, TimeUnit.SECONDS)
+    }
+
+    // clear the log at the worst moment of a start: the clients are in force, but the audit log has
+    // not been handed what is in either journal. a start is over long before a test gets here, so
+    // the app is put back to that moment, and what the start has left to do is done by hand, in
+    // its order: the clients' journal with `saving` held, and then that of the switches. "waited":
+    // clearing was held up until the first of them. the journals need to have old changes.
+    private fun clearDuringStart(ctx: Context): JSONObject {
+        @Suppress("UNCHECKED_CAST")
+        val filed = static(Storage::class.java, "filed") as List<AuditLog.Change>
+        check(filed.isNotEmpty()) { "nothing in the journal" }
+        for (name in listOf("tried", "unchecked", "pending")) {
+            val known = static(AuditLog::class.java, name) as MutableCollection<*>
+            onWriter { known.clear() }
+        }
+        Access.exclusive {
+            AppState::class.java.getDeclaredField("journal").apply { isAccessible = true }.set(null, null)
+        }
+        val clearing = FutureTask(Callable { AuditLog.clear(ctx) })
+        val thread = Thread(clearing)
+        val firstEntry = { onWriter { auditFiles(ctx).first().useLines { it.first() } } }
+        val old = firstEntry()
+        val waited = synchronized(checkNotNull(static(Storage::class.java, "saving"))) {
+            thread.start()
+            until { thread.state == Thread.State.BLOCKED || thread.state == Thread.State.TERMINATED }
+            // the new log may not have been begun by now.
+            val held = thread.state == Thread.State.BLOCKED && firstEntry() == old
+            AuditLog.recover(ctx, AuditLog.Journal.CLIENTS, filed)
+            held
+        }
+        AppState.recover(ctx)
+        clearing.get(WAIT_S, TimeUnit.SECONDS)
+        return JSONObject().put("waited", waited)
+    }
+
+    // from here on the app's own log has small segments, until a restart, and so many entries are
+    // added that all there was before is dropped. returns the state of the log.
+    private fun turnOverAudit(): JSONObject = onWriter {
+        val chain = checkNotNull(static(AuditLog::class.java, "chain")) { "the log is not in use" } as AuditChain
+        val field = { name: String -> AuditChain::class.java.getDeclaredField(name).apply { isAccessible = true } }
+        field("segmentBytes").setLong(chain, 1_000)
+        field("maxSegments").setInt(chain, 4)
+        repeat(60) { chain.append(listOf(filler)) }
+        json(chain.view(0))
+    }
+
+    // a log of its own, that is not told yet what has to be kept: "unknown". then it is: "known".
+    private fun auditKeptUntilKnown(ctx: Context): JSONObject {
+        val dir = File(ctx.cacheDir, "test-audit")
+        dir.deleteRecursively()
+        var keep: List<String>? = null
+        val chain = AuditChain(dir, 1_000, 4) { keep }
+        val add = { repeat(60) { chain.append(listOf(filler)) } }
+        val state = { json(chain.view(0)).put("files", dir.listFiles().orEmpty().count { it.name.endsWith(".log") }) }
+        add()
+        val out = JSONObject().put("unknown", state())
+        keep = listOf("change:0123")
+        add()
+        out.put("known", state()).put("found", JSONArray(chain.found(listOf("change:0123", "change:4567"))))
+        dir.deleteRecursively()
+        return out
+    }
+
+    // requests of a client that are let through, and then cannot be put to the user after all, as
+    // when its grant goes in between.
+    private fun followUps(ctx: Context, id: String): JSONObject {
+        val record = TokenStore.list(ctx).first { it.id == id }
+        repeat(3) {
+            val entry = AuditLog.Command(ctx, record, "http", Cmd.PACKAGES, Defaults.NO_DEADLINE)
+            entry.target = Permissions.TARGET_ANY
+            check(entry.log(AuditLog.ALLOWED) && entry.log(AuditLog.NOT_ASKED)) { "not logged" }
+        }
+        return JSONObject()
+    }
+
+    // clear the log, and die when the new one counts, but the journal still has the old changes.
+    // to be used with hook_then_die, though it never gets that far.
+    private fun dieInClear(ctx: Context): JSONObject {
+        AuditLog.clear(FaultyStorage(ctx, { _, _ -> false }, before = { Process.killProcess(Process.myPid()) }))
+        throw IllegalStateException("still alive")
+    }
+
+    // the kinds of changes that are in the two journals, that of the clients as it is on disk.
+    private fun journals(ctx: Context): JSONObject {
+        val kinds = { arr: JSONArray -> JSONArray((0 until arr.length()).map { arr.getJSONObject(it).getString("k") }) }
+        val switches = ctx.getSharedPreferences(SWITCHES, Context.MODE_PRIVATE).getString("journal", null) ?: "[]"
+        return JSONObject()
+            .put("clients", kinds(JSONObject(stateFile(ctx).readText().substringAfter('\n')).getJSONArray("journal")))
+            .put("switches", kinds(JSONArray(switches)))
+    }
+
+    // give a client allow-all, and die as soon as that is in the file, so before the audit log
+    // hears of it. to be used with hook_then_die, though it never gets that far.
+    private fun dieBeforeAudit(ctx: Context, id: String): JSONObject {
+        val dying = FaultyStorage(ctx, { _, _ -> false }) { step ->
+            if (step == Step.LAND) Process.killProcess(Process.myPid())
+        }
+        TokenStore.setMode(dying, id, Defaults.MODE_ALLOW_ALL)
+        throw IllegalStateException("still alive")
     }
 
     // remember an answer, as Commands.ask does.
@@ -288,7 +892,7 @@ class TestHooks : BroadcastReceiver() {
             "pair" -> {
                 val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
                 val now = System.currentTimeMillis()
-                val code = TokenStore.startPairing(now)
+                val code = TokenStore.startPairing(ctx, now)
                 try {
                     checkNotNull(TokenStore.redeem(permit, slow, code, now, "cancelled")) { "bad code" }
                 } catch (_: Access.Revoked) {
@@ -946,7 +1550,7 @@ class TestHooks : BroadcastReceiver() {
         var lost = 0
         repeat(RACES) {
             val victim = mint(ctx, "victim")
-            val code = TokenStore.startPairing(System.currentTimeMillis())
+            val code = TokenStore.startPairing(ctx, System.currentTimeMillis())
             val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
             val start = CyclicBarrier(2)
             val pairing = FutureTask(Callable {
@@ -1004,6 +1608,14 @@ class TestHooks : BroadcastReceiver() {
         // longer than a tap and Defaults.GESTURE_MARGIN_MS, shorter than what android puts up with.
         const val MAIN_BUSY_MAX_MS = 4_500L
         const val RACES = 50
+        const val AUDIT_SHOWN = 40  // few enough for the result of a broadcast
+        const val APPROVAL_MS = 25_000L  // the prompt has to be found and answered in that time
+
+        // the preference file of AppState.
+        const val SWITCHES = "state"
+
+        // neither json nor anything else that is ever in that file.
+        const val BROKEN = "broken-journal"
 
         // the preference files of the old format.
         const val OLD_CLIENTS = "auth"

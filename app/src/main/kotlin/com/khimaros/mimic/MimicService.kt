@@ -50,6 +50,10 @@ class MimicService : AccessibilityService() {
 
         fun isEnabled(): Boolean = instance != null
 
+        // whether a scroll step of the default duration, begun now, would be in time: see endOf.
+        fun scrollFits(endBy: Long): Boolean = SystemClock.uptimeMillis() +
+            Defaults.SCROLL_DURATION_MS + Defaults.SCROLL_HOLD_MS + Defaults.GESTURE_MARGIN_MS <= endBy
+
         // android itself: the bars and the shade are windows of these.
         private val SYSTEM_OWNERS = setOf("com.android.systemui", "android")
 
@@ -172,6 +176,9 @@ class MimicService : AccessibilityService() {
 
     // something is wrong with the saved clients, found at start: the ui may not be open.
     fun tellStorageProblem() = tell(R.string.storage_problem_toast)
+
+    // from now on every command but status is refused, until the audit log can be written again.
+    fun tellAuditProblem() = tell(R.string.audit_problem_toast)
 
     private fun tell(text: Int) {
         mainHandler.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
@@ -460,7 +467,7 @@ class MimicService : AccessibilityService() {
     // ---- interact ----
 
     // endBy (SystemClock.uptimeMillis), here and below: a gesture that might not have ended by
-    // then is not dispatched, and this is thrown.
+    // then is not dispatched, and this is thrown. that says nothing about gestures before it.
     class OutOfTime : RuntimeException(
         "too little time is left for a gesture of this duration; run it again, with a shorter one, or use http",
     )
@@ -672,8 +679,10 @@ class MimicService : AccessibilityService() {
     // leaves enough time for the gesture, and is ended by an interrupt: nothing has been
     // dispatched yet. the checks take time too, so endOf is asked again after them.
     private fun <T> withScreen(lastsMs: Long, endBy: Long, block: () -> T): T {
-        val waitMs = minOf(Defaults.GESTURE_WAIT_MS, endBy - endOf(lastsMs, endBy))
-        if (!screen.tryLock(waitMs, TimeUnit.MILLISECONDS)) throw Blocklist.Refused(Blocklist.GESTURE_ERROR)
+        val spareMs = endBy - endOf(lastsMs, endBy)
+        // if endBy cut the wait short, it is the time that ran out.
+        if (!screen.tryLock(minOf(Defaults.GESTURE_WAIT_MS, spareMs), TimeUnit.MILLISECONDS))
+            throw if (spareMs < Defaults.GESTURE_WAIT_MS) OutOfTime() else Blocklist.Refused(Blocklist.GESTURE_ERROR)
         try {
             return block()
         } finally {

@@ -1,6 +1,8 @@
 package com.khimaros.mimic
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,10 +86,24 @@ object TokenStore {
 
     // open a pairing window and return its one-time code. no token is created yet;
     // redeeming the code mints one. replaces any code already pending.
-    fun startPairing(nowMs: Long): String = Access.exclusive {
+    fun startPairing(ctx: Context, nowMs: Long): String = Access.exclusive {
+        close(ctx, "replaced")
         val code = "%06d".format(rng.nextInt(1_000_000))
-        pending = Pairing(code, nowMs + Defaults.PAIRING_WINDOW_MS, Defaults.CODE_ATTEMPTS)
+        val opened = Pairing(code, nowMs + Defaults.PAIRING_WINDOW_MS, Defaults.CODE_ATTEMPTS)
+        pending = opened
+        AuditLog.post(ctx, "pairing_opened")
+        // only so that its end is on record in time: redeemNow looks at the clock itself.
+        Handler(Looper.getMainLooper()).postDelayed(
+            { Access.exclusive { if (pending === opened) close(ctx, "expired") } }, Defaults.PAIRING_WINDOW_MS + 1,
+        )
         code
+    }
+
+    // end the pairing window, if one is open, and put on record why. call with the lock held.
+    private fun close(ctx: Context, why: String) {
+        if (pending == null) return
+        pending = null
+        AuditLog.post(ctx, "pairing_closed", "why" to why)
     }
 
     // redeem a one-time code for a fresh per-client token. valid only inside an
@@ -105,9 +121,14 @@ object TokenStore {
 
     private fun redeemNow(ctx: Context, code: String, nowMs: Long, label: String?): Minted? {
         val p = pending ?: return null
-        if (nowMs > p.expiresAt || p.attempts <= 0) { pending = null; return null }
-        if (!constantEquals(code, p.code)) { p.attempts -= 1; return null }
-        pending = null
+        if (nowMs > p.expiresAt) { close(ctx, "expired"); return null }
+        if (!constantEquals(code, p.code)) {
+            p.attempts -= 1
+            AuditLog.post(ctx, "pairing_refused", "attempts_left" to p.attempts)
+            if (p.attempts <= 0) close(ctx, "attempts_used_up")
+            return null
+        }
+        close(ctx, "code_used")
         return mint(ctx, Defaults.KIND_PAIRED, label)
     }
 
@@ -161,7 +182,7 @@ object TokenStore {
         Access.revoking {
             // the blocklist stays: it is not about clients.
             Storage.take(ctx, { true }) { it.copy(clients = emptyList(), rules = emptyMap()) }
-            pending = null
+            close(ctx, "cancelled")
         }
         return { Storage.save(ctx) }
     }

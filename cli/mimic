@@ -173,7 +173,9 @@ cmd_set_token() {
 # client id; the app lists this client by that id and can revoke it.
 cmd_pair() {
     _code="${1:-}"
-    _label="${2:-$(hostname 2>/dev/null || echo cli)}"
+    # the app takes a label of 64 characters at most.
+    _host=$(hostname 2>/dev/null || echo cli)
+    _label="${2:-$(printf '%s' "$_host" | cut -c1-64)}"
     if [ -z "$_code" ]; then printf 'enter pairing code: ' >&2; read -r _code; fi
     if [ "$TRANSPORT" = http ]; then
         _resp=$(pair_http "$_code" "$_label")

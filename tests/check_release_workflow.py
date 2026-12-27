@@ -210,38 +210,71 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertIn("val client = permit.forClient(ctx, record)", text)
         # a command runs after a check (if exempt from approval), after the commit that
         # decides, or after the commit that remembers the answer. the last two share one
-        # lambda, admitted, which also starts launches.
+        # lambda, command, which also starts launches. admitted is that, if it is in time; the
+        # commit that remembers the answer looks at the time itself.
         core = kotlin("Commands.kt")
         guarded = member(core, "fun runGuarded(")
-        self.assertRegex(guarded, r"if \(cls == null\) \{\n\s+permit\.check\(\)\n\s+return run\(ctx, action, get\)\n\s+\}")
-        self.assertIn("val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }", guarded)
-        # nothing else runs or starts anything: each count is the definition and the uses above.
+        self.assertRegex(guarded, r"if \(cls == null\) \{\n\s+permit\.check\(\)\n\s+if \(action != Cmd\.STATUS\) \{\n"
+                                  r"\s+entry\.log\(AuditLog\.INVALID\)\n\s+return fail\(.*\)\n\s+\}\n"
+                                  r"\s+entry\.log\(AuditLog\.EXEMPT\)\n\s+return inTime \{ run\(ctx, action, get\) \}\n\s+\}")
+        self.assertIn("val command = { if (launch != null) start(ctx, launch, get) "
+                      "else run(ctx, action, get, target, endBy) }\n", guarded)
+        self.assertIn("val admitted = { inTime(command) }\n", guarded)
+        # nothing else runs or starts anything: each count is the definition and the uses above
+        # (and, for start, the parameter of inTime by that name).
         self.assertEqual(len(re.findall(r"\brun\(", core)), 3)
-        self.assertEqual(len(re.findall(r"\bstart\(", core)), 2)
+        self.assertEqual(len(re.findall(r"\bstart\(", core)), 3)
         self.assertEqual(len(re.findall(r"\bdispatch\(", core)), 2)
         self.assertIn("dispatch(service, app, action, get, endBy)", member(core, "fun run("))
         self.assertEqual(core.count("startActivity("), 1)
         self.assertIn("startActivity(", member(core, "private fun start("))
         for path in KOTLIN.glob("*.kt"):
             self.assertNotRegex(kotlin(path.name), r"\bCommands\.run\(", path.name)
-        # the lambda is used twice: on ALLOW, and in ask, which gets it with the permit.
-        self.assertEqual(len(re.findall(r"\badmitted\b", guarded)), 3)
-        order = [guarded.index(s) for s in (
-            "val decision = permit.commit {", "return when (decision) {",
-            "Permissions.Decision.ALLOW -> admitted()",
-            "Permissions.Decision.ASK -> ask(ctx, record, cls, target, launch?.shown, promptBy, permit, admitted)")]
-        self.assertEqual(order, sorted(order))
-        decide = guarded.split("val decision = permit.commit {", 1)[1].split("\n        }\n", 1)[0]
+        # command is used twice: in admitted, for ALLOW, and in ask, which gets it with the permit.
+        self.assertEqual(len(re.findall(r"\badmitted\b", core)), 2)
+        self.assertEqual(len(re.findall(r"(?<!unknown )\bcommand\b", guarded)), 3)
+        # each decision is named with what follows from it, and there is no else: one that is
+        # added later does not compile until someone says what it means. matched whole, so that
+        # nothing else leads to a command.
+        self.assertRegex(
+            guarded,
+            r"fun follow\(decision: Permissions\.Decision, allowed: \(\) -> Result\): Result = when \(decision\) \{\n"
+            r"\s+Permissions\.Decision\.ALLOW -> allowed\(\)\n"
+            r"\s+Permissions\.Decision\.DENY -> \{\n"
+            r"\s+entry\.log\(AuditLog\.DENIED\)\n"
+            r"\s+denied\(ctx, cls, target\)\n"
+            r"\s+\}\n"
+            r"\s+Permissions\.Decision\.ASK ->\n"
+            r"\s+ask\(ctx, record, cls, target, launch\?\.shown, promptBy, permit, entry, endBy, command\)\n"
+            r"\s+\}\n"
+            # decided, logged, and decided again, and only an ALLOW of the second time runs it.
+            r"\s+return follow\(decide\(\)\) \{\n"
+            r"\s+if \(entry\.log\(AuditLog\.ALLOWED\)\) follow\(decide\(\), admitted\) else fail\(AuditLog\.ERROR\)\n"
+            r"\s+\}\n")
+        self.assertIn("enum class Decision { ALLOW, DENY, ASK }", kotlin("Permissions.kt"))
+        self.assertEqual(len(re.findall(r"\bfollow\(", guarded)), 3)
+        self.assertEqual(len(re.findall(r"\bdecide\b", guarded)), 3)
+        self.assertEqual(guarded.count("permit.commit {"), 1)
+        decide = guarded.split("val decide = {", 1)[1].split("\n            }\n", 1)[0]
+        self.assertIn("permit.commit {", decide)
         for step in ("TokenStore.current(ctx, record) ?: throw Access.Revoked()",
                      "AppState.requireApproval(ctx)", "client.mode"):
             self.assertIn(step, decide)
         self.assertNotIn("record.mode", core)  # as old as the token check
         ask = member(core, "private fun ask(")
-        self.assertEqual(len(re.findall(r"\badmitted\b", ask)), 2)  # the parameter and its use
+        self.assertEqual(len(re.findall(r"\bcommand\b", ask)), 2)  # the parameter and its use
+        # an answer is remembered only in a commit. a denial ends there, and only an approval runs.
         order = [ask.index(s) for s in (
-            "permit.await {", "permit.commit {", "Permissions.remember(",
-            "if (outcome.allowed) admitted() else denied(ctx, cls, target)", "Permissions.saveAnswer(")]
+            "permit.await {", "val remember = {", "Permissions.remember(", "if (!outcome.allowed) {",
+            "permit.commit { remember() }?.let { Permissions.saveAnswer(ctx, it) }",
+            "return denied(ctx, cls, target)", "val inTime = permit.commit {", "if (it) approval = remember()",
+            "if (!inTime) {", "val result = command()", "if (result.late) {",
+            "approval?.let { Permissions.withdraw(it) }", "approval?.let { Permissions.saveAnswer(ctx, it) }")]
         self.assertEqual(order, sorted(order))
+        self.assertEqual(ask.count("Permissions.remember("), 1)
+        self.assertRegex(ask, r"permit\.commit \{\n[^\n]*\bapproval = remember\(\) \}\n\s+\}\n")
+        self.assertEqual(ask.count("permit.commit { remember() }"), 1)
+        self.assertEqual(ask.count("remember()"), 2)
         # a code is redeemed only inside a commit, and a surface changes only in set().
         tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
         self.assertIn("permit.commit { redeemNow(ctx, code, nowMs, label) }", tokens)
@@ -262,7 +295,7 @@ class ListenerWiringTest(unittest.TestCase):
                          r"\A[^{]*\(\) -> Unit \{\n"
                          r"\s+Access\.revoking \{\n"
                          r"\s+Storage\.take\(ctx, \{ true \}\) \{ it\.copy\(clients = emptyList\(\), rules = emptyMap\(\)\) \}\n"
-                         r"\s+pending = null\n"
+                         r"\s+close\(ctx, \"cancelled\"\)\n"
                          r"\s+\}\n"
                          r"\s+return \{ Storage\.save\(ctx\) \}\n"
                          r"    \}\n\Z")
@@ -346,7 +379,11 @@ class ListenerWiringTest(unittest.TestCase):
         helper = host.split("fun parseJsonObject(", 1)[1]
         self.assertIn("JSONObject(body)", helper)
         self.assertIn("catch (_: StackOverflowError)", helper)
-        self.assertIn("if (length !in 0..Host.MAX_BODY_BYTES) return null", host)
+        self.assertIn("if (path == Host.PAIR_PATH) Host.MAX_PAIR_BYTES else Host.MAX_BODY_BYTES\n"
+                      "        if (length !in 0..most) return null", host)
+        # what anyone may send without a token does not even get there.
+        self.assertEqual(len(re.findall(r"(?<!fun )\bparseJsonObject\(", host + mcp)), 2)
+        self.assertIn("val args = parsePairing(req.body)\n", host)
 
     def test_status_and_address_report_the_effective_bind(self):
         commands = (KOTLIN / "Commands.kt").read_text(encoding="utf-8")

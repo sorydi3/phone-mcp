@@ -86,6 +86,28 @@
     <string name="keep_blocked">keep blocked</string>
     <string name="not_saved_unblock">not saved: %1$s is still blocked.</string>
 
+    <string name="tab_audit">audit</string>
+    <string name="audit_intro">what clients asked for and what came of it, and every change to clients, their rules, blocked apps, surfaces, the server address, and fine-grained permissions. it has no tokens, typed text, or screen content. clients cannot read or clear it.</string>
+    <string name="audit_loading">checking the log…</string>
+    <string name="audit_whole">whole: entries %1$d to %2$d, unchanged since they were written. to compare later, note the last hash:\n%3$s</string>
+    <string name="audit_dropped">%1$d older entries were dropped to make room.</string>
+    <string name="audit_damaged">damaged: %1$s. something other than mimic may have changed the log. every command but status is refused until you clear it; export it first to keep the evidence.</string>
+    <string name="audit_unbounded">the damage also hides where the log begins. the oldest entries here, and in an export, may be ones that were dropped earlier and could not be deleted. an export says so in its first line.</string>
+    <string name="audit_unreadable">the log could not be read. every command but status is refused while it cannot be written.</string>
+    <string name="audit_failing">the last entry could not be written, or a change from before a restart may still be missing here. every command but status is refused while that is so. free some space.</string>
+    <string name="audit_undeleted">%1$d old files of the log could not be deleted. they are not shown here or exported, and take up space. if there are too many, every command but status is refused, and the log cannot be cleared, until they can be deleted.</string>
+    <string name="audit_export">export log</string>
+    <string name="audit_clear">clear log</string>
+    <string name="audit_exported">log exported.</string>
+    <string name="audit_not_exported">the log could not be exported.</string>
+    <string name="audit_export_busy">not exported: earlier exports are still being written, and there can be no more at the same time. try again once one has ended. if they hang, force-stop mimic and open it again.</string>
+    <string name="audit_cleared">log cleared.</string>
+    <string name="audit_not_cleared">the log could not be cleared, or not completely: some or all of what was in it may still be in storage. try again.</string>
+    <string name="audit_clear_title">clear the audit log?</string>
+    <string name="audit_clear_warning">all entries are deleted for good, and none of them comes back after a restart. a new log begins, and its first entry says that the old one was cleared.</string>
+    <string name="audit_keep">keep log</string>
+    <string name="audit_problem_toast">mimic cannot write or check its audit log, so it refuses every command but status. see its audit tab.</string>
+
     <string name="mode_fmt">mode: %1$s</string>
     <string name="mode_desc">mode %1$s</string>
     <string name="grant_row_fmt">%1$s %2$s %3$s</string>

@@ -69,6 +69,8 @@ on top of that, no client can reach the apps on the **blocked** tab, whatever it
 
 a client can start an app the way a launcher does, within its grants. opening any other activity, action, or link asks you every time, and shows exactly what would be started. a tap on an icon or a notification is opened by Android, not by mimic: mimic refuses it if it carries the name of a blocked app, but cannot always tell. a blocked app opened that way still cannot be read or controlled.
 
+the **audit** tab shows what each client asked for and what was decided, and every change to clients, grants, blocked apps, surfaces, the server address, and the approval switch, without tokens, typed text, or screen content (a client does choose its own label, and what app it asks for). the same refusal over and over is counted, not listed each time. entries are chained by hashes, so changed or missing ones show; [DESIGN.md](DESIGN.md) says what that does not prove. you can export or clear the log, clients can do neither. the log is limited in size, so a busy client can push old entries out: export it if you need them. **if the log cannot be written, every command but `status` is refused**. requests are limited in size, time, number, and rate, so that a slow or eager client leaves room for others; a hostile app on the device, or several VPN peers together, can still slow the server down.
+
 caveats: Android rate-limits accessibility screenshots to roughly one per second, background-activity-launch restrictions can block `launch` on locked screens, and `am` broadcast results from non-shell UIDs require the HTTP surface or ADB. see [DESIGN.md](DESIGN.md) for the full HTTP, MCP, and intent protocol specification.
 
 ## development

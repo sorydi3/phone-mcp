@@ -6,7 +6,10 @@ import android.content.Intent
 import android.os.SystemClock
 import android.util.Base64
 import org.json.JSONObject
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 // the intents surface. parses an ordered broadcast, authenticates it, runs the
 // command core, and writes a base64-json envelope into the broadcast result data
@@ -22,22 +25,26 @@ class CommandReceiver : BroadcastReceiver() {
         // both before queueing: time spent waiting counts.
         val arrival = Access.Arrival()
         val arrived = SystemClock.uptimeMillis()
-        EXECUTOR.execute {
-            val reply = try {
-                handle(ctx, intent, arrival, arrived)
-            } catch (t: Throwable) {
-                failure(GENERIC_ERROR, t.message ?: t.toString())
+        try {
+            EXECUTOR.execute {
+                val reply = try {
+                    handle(ctx, intent, arrival, arrived)
+                } catch (t: Throwable) {
+                    failure(GENERIC_ERROR, t.message ?: t.toString())
+                }
+                try {
+                    // the permit admits the reply before it is sent. finish() then hands it
+                    // to android in one call: there is nothing to cancel in between, and it
+                    // cannot be recalled.
+                    if (reply.permit == null) send(pending, reply)
+                    else reply.permit.deliver(cancel = {}) { send(pending, reply) }
+                } catch (e: Access.Revoked) {
+                    // only admission throws this, so the reply itself was not sent.
+                    send(pending, failure(GENERIC_ERROR, e.message ?: "revoked"))
+                }
             }
-            try {
-                // the permit admits the reply before it is sent. finish() then hands it
-                // to android in one call: there is nothing to cancel in between, and it
-                // cannot be recalled.
-                if (reply.permit == null) send(pending, reply)
-                else reply.permit.deliver(cancel = {}) { send(pending, reply) }
-            } catch (e: Access.Revoked) {
-                // only admission throws this, so the reply itself was not sent.
-                send(pending, failure(GENERIC_ERROR, e.message ?: "revoked"))
-            }
+        } catch (_: RejectedExecutionException) {
+            send(pending, failure(GENERIC_ERROR, Limits.BUSY_ERROR))
         }
     }
 
@@ -67,6 +74,8 @@ class CommandReceiver : BroadcastReceiver() {
         // read when the command gets there, so after any wait for approval. longer waits and
         // gestures need the http surface. a wait is cut short here; a gesture would then be a
         // different one, so MimicService refuses it, by endBy, right before it is dispatched.
+        // whatever the command, it does not start after endBy, nor does it wait for the audit
+        // log for longer than that (see Commands.runGuarded).
         val get = { k: String ->
             val v = intent.getStringExtra(k)
             when (k) {
@@ -81,7 +90,9 @@ class CommandReceiver : BroadcastReceiver() {
         // pairing is intent-specific and unauthenticated (it is how a client
         // obtains the token). everything else, status included, needs a valid token.
         if (action == Cmd.PAIR) {
-            val rec = TokenStore.redeem(permit, ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), get(Extras.LABEL))
+            val label = get(Extras.LABEL) ?: ""
+            if (label.length > Defaults.LABEL_MAX) return failure(GENERIC_ERROR, Limits.LABEL_ERROR)
+            val rec = TokenStore.redeem(permit, ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), label)
                 ?: return failure(AUTH_FAILED, "invalid or expired pairing code")
             val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label)
             // on the new client's own permit, as in HostService.pair.
@@ -90,6 +101,9 @@ class CommandReceiver : BroadcastReceiver() {
 
         val record = TokenStore.find(ctx, get(Extras.TOKEN))
             ?: return failure(AUTH_FAILED, "unauthorized: bad or missing token")
+        // the same count as over http. how many are in progress needs no limit here: it is one
+        // at a time.
+        if (!Limits.allowClient(record.id)) return failure(GENERIC_ERROR, Limits.RATE_ERROR)
 
         val client = permit.forClient(ctx, record)
         val promptBy = arrived + Defaults.PROMPT_TIMEOUT_INTENTS_MS
@@ -106,7 +120,9 @@ class CommandReceiver : BroadcastReceiver() {
         private const val AUTH_FAILED = 2
 
         // commands serialize through one worker so a blocking gesture cannot
-        // overlap the next command.
-        private val EXECUTOR = Executors.newSingleThreadExecutor()
+        // overlap the next command. any app can send broadcasts, so the line has an end.
+        private val EXECUTOR = ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(Defaults.INTENTS_MAX_QUEUED),
+        )
     }
 }

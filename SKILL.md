@@ -246,9 +246,11 @@ app's **http** surface and the cli will use it.
   so the user was not asked. run the command again a little later.
 - `duration is at most 8000 ms`: the limit for one gesture. over intents it is about 6000 ms.
 - `too little time is left for a gesture`: over intents, a gesture needs its duration and 3 more
-  seconds, out of 9 that also cover the wait for an approval. run it again, or use http.
+  seconds, out of 9 that also cover the wait for an approval. nothing was done, and an approval just
+  given for it is not remembered: run it again, and the user may be asked again, or use http.
 - `scrolled N of M times, and no time is left`: over intents, only a few `--steps` fit in one
-  command. N were done: run it again for the rest, or use http.
+  command. N were done: run it again for the rest, or use http. if N is 0, an approval just given for
+  it is not remembered.
 - `refused: another gesture is still going on`: try again.
 - `blocked`: the app to launch, or one on screen, is off limits to every client (banks,
   password managers, and the like). no approval changes that; do not try to get around it.
@@ -264,6 +266,19 @@ app's **http** surface and the cli will use it.
   floating on top. use coordinates inside the app in front.
 - `refused: that element is no longer on screen`: find it again.
 - `refused: the screen kept changing during the screenshot`: let it settle, then try again.
+- `too little time is left to run this`: over intents, the wait for an approval or for the device took
+  up the 9 seconds there are. nothing was done: run it again, or use http.
+- `audit_unavailable`: the device cannot write or check its audit log, so it refuses every command but `status`. try
+  once more; if it stays, ask the user to free some space, or to look at the app's **audit** tab.
+- `rate_limited` (http 429): more than 10 requests per second, more than 3 at the same time, or more
+  than 4 open connections from one vpn address. wait a second, and run commands one after another.
+- `busy` (http 503): too many requests are waiting, or this one waited for 10 seconds. nothing was
+  done; try again in a second. if very many come at once, some connections are closed without an answer.
+- `malformed or oversized request` (http 400): all headers together may have 32 KiB, the body 1 MiB,
+  or 4 KiB for `/pair`.
+- `label too long` when pairing: 64 characters at most. the code is still good, so try again with a shorter one.
+- `the request took too long to arrive` (http 408): send the whole request within 5 to 10 seconds.
+  waiting for the user's approval does not count.
 
 ## mcp client config
 

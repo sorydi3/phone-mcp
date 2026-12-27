@@ -224,8 +224,45 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
 - [ ] check the seeded package names against the play store (see how sure each is in DESIGN.md)
 
+## fork slice 3: audit log and request limits (code complete; not yet built or run on a device)
+
+- [x] append-only log of security events and command decisions, with a hash chain, synced entry by
+      entry, in bounded segments whose rotation keeps the rest checkable
+- [x] commands fail closed if they cannot be logged; what takes access away does not
+- [x] audit tab: recent entries, state of the chain, export to a file, clear with a confirmation
+- [x] no route, tool, or intent for it; masked on mimic's own screen
+- [x] limits on reading, writing, waiting, rate, and requests in progress (408, 429, 503)
+- [x] static checks, debug hooks, e2e tests, and docs
+- [x] review findings, written but not yet compiled: 4 connections per vpn peer; exports apart from
+      saving; access saved together with its audit entry; 32 KiB for all headers; gaps, damage, and
+      repairs outlast a restart; request ids; files that cannot be deleted; a timer for the line;
+      clients and addresses counted apart; no command starts late; repeats counted
+- [x] findings of the second review, not yet compiled either: no save waits for the log; switches, the
+      address, and revocations are saved together with their entries; the length of a full file is
+      checked before the next one is begun; a deadline, and threads of their own, for requests in line;
+      cleared entries do not come back; the ui says that `status` still runs
+- [x] findings of the third review, not yet compiled either: clearing waits for the journals of a start;
+      what a journal may still have is named in each new segment, so rotation brings nothing back;
+      repeats of `not_asked` are counted
+- [x] findings of the fourth review, not yet compiled either: a remembered denial is in force and saved
+      before the log is waited for; recovery is tried again until each change is accounted for, with
+      commands refused meanwhile; a damaged journal of the switches is on record, and clearing fails
+      until it is replaced; the limit on files that cannot be deleted holds for clearing, and at once
+- [x] findings of the fifth review, not yet compiled either: pairing requests are small, flat, and
+      parsed without building a tree, and their labels are limited; a loss is told once, whenever the
+      app dies; dropped entries stay out of the export of a damaged log, or it says that they may not
+- [x] findings of the sixth review, not yet compiled either: an approval whose command is too late is not
+      remembered; a missing change is counted once over any number of starts; at most 2 exports at once
+- [x] finding of the seventh review, not yet compiled either: an approval is not remembered if there was
+      no time left for the first gesture of its command, and the log says `expired`
+- [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
+- [ ] measure what the sync before each command costs on a phone, in time and in wear
+- [ ] try an export to a real provider that hangs (a debug hook only stands in for one), and pairing
+      windows that expire: no test does
+
 ## backlog
 
+- a key from the android keystore for the audit chain, so that root cannot simply make up a new one.
 - mcp sse / streaming responses and session ids (currently request/response only).
 - optional file-based result delivery for very large intent trees.
 - multi-window / window-list view beyond the active window.

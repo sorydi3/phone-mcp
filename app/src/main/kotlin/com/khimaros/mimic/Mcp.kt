@@ -41,8 +41,9 @@ object Mcp {
 
     private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record, permit: Access.Permit): JSONObject {
         val name = params?.optString("name") ?: ""
-        val action = TOOL_ACTION[name]
-            ?: return toolResult("unknown tool: $name", isError = true)
+        // a tool that does not exist takes the same way as the others. it is refused there, since
+        // that is no command, and so it is in the audit log.
+        val action = TOOL_ACTION[name] ?: NO_ACTION
         val args = params?.optJSONObject("arguments") ?: JSONObject()
         val get = { k: String -> if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
         val promptBy = SystemClock.uptimeMillis() + Defaults.PROMPT_TIMEOUT_HTTP_MS
@@ -55,6 +56,7 @@ object Mcp {
         // misread that as failure, so map success to a plain affirmative. isError
         // already distinguishes failure (where the text is the error message).
         val text = when {
+            action == NO_ACTION -> "unknown tool: $name"
             !result.ok -> result.error ?: "error"
             data is String -> data
             data is JSONObject && data.optBoolean("launched") -> "launched the app"
@@ -91,6 +93,8 @@ object Mcp {
         .toString()
 
     // ---- tool catalog ----
+
+    private const val NO_ACTION = ""  // not one of Cmd
 
     private val TOOL_ACTION = mapOf(
         "mimic_status" to Cmd.STATUS,

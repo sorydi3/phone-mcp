@@ -83,6 +83,17 @@ def enable_accessibility():
     time.sleep(1.5)
 
 
+def disable_accessibility():
+    """switch the service off, and leave those of other apps as they are."""
+    others = [s for s in shell("settings", "get", "secure", "enabled_accessibility_services").strip().split(":")
+              if s not in ("", "null", SERVICE)]
+    if others:
+        shell("settings", "put", "secure", "enabled_accessibility_services", ":".join(others))
+    else:
+        shell("settings", "delete", "secure", "enabled_accessibility_services")
+    time.sleep(1.0)
+
+
 def launch():
     shell("am", "start", "-n", ACTIVITY)
     time.sleep(1.5)
@@ -463,13 +474,7 @@ def hook_then_die(op, **extras):
     assert resp is None, f"test hook {op} failed: {resp}"
     # android leaves an accessibility service that died alone until it is switched off
     # and on again.
-    others = [s for s in shell("settings", "get", "secure", "enabled_accessibility_services").strip().split(":")
-              if s not in ("", "null", SERVICE)]
-    if others:
-        shell("settings", "put", "secure", "enabled_accessibility_services", ":".join(others))
-    else:
-        shell("settings", "delete", "secure", "enabled_accessibility_services")
-    time.sleep(1.0)
+    disable_accessibility()
     enable_accessibility()
     launch()
     wait_http()

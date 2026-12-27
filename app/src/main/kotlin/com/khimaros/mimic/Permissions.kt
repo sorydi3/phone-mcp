@@ -84,6 +84,12 @@ object Permissions {
         }
     }
 
+    // instead of saveAnswer, for an approval whose command did nothing for lack of time: it is
+    // not in force yet, and now never will be. a denial is, and stays.
+    fun withdraw(answer: Answer) {
+        answer.approval?.let { Storage.withdraw(it) }
+    }
+
     // gui-only: drop one rule. call off the main thread; throws Storage.NotSaved. dropping
     // a denial can give access, so the denial stays in force until that is saved. it saves
     // even if there is no such rule, as TokenStore.revoke does.

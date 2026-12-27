@@ -114,6 +114,17 @@ that local server require.
   nothing afterwards: it uses no pairing code or attempt, gets no token, leaves no
   remembered approval, and starts no command. this holds for each surface on its own,
   while the others stay on, and switching it back on does not revive the request.
+- R3.1d no client can keep the server from answering others by being slow or eager: the time to
+  read a request and to send a response, the requests served and waiting, and the rate and the
+  requests in progress of each client are limited, and whoever is over a limit is told so (408,
+  429, 503). none of these limits cuts short the wait for the user's approval. the rate of a
+  client is counted over all surfaces together, and requests without a token cannot use it up. no
+  single vpn peer can take all workers, with or without a token. a request that waits in line gets its
+  503 in time, also if no worker is free or many others are being turned away, and is never served after
+  that time. one that does not even fit in the line gets a 503 too, unless too many of those come at
+  once: then its connection is just closed. what is read before the token check is limited in total.
+  (an app on the device without a token can still slow the server down, since they all share one
+  address, and so can several vpn peers, or two clients that wait for approvals, together.)
 - R3.2 the intents result must survive `am`/`termux-am` output parsing and need
   no storage permission; the localhost surfaces return plain json.
 - R3.3 every command reports a clear status and error message on failure
@@ -266,3 +277,45 @@ that local server require.
   too little left for the user to answer, they are not asked, and the client is told to retry.
 - R8.19 while a prompt is up, no other command on the screen is authorized or prompted for. a
   token or pairing code on mimic's own screen is masked like a password.
+
+## R9 audit log
+
+- R9.1 the device keeps a log of security events: pairing, tokens made and revoked, modes, grants
+  and denials, blocklist edits, surface switches, the kill switch, and for every command of a
+  client the decision (client id and label, surface, command, class, target package, outcome,
+  time, and an id that all entries of one request share). unknown commands and mcp tools are
+  refused, and count as commands here. repeats of status and of the same refusal, also because
+  the user could not be asked, are counted and written together. a decision that follows another
+  entry of its request is always written.
+- R9.2 mimic never puts tokens, pairing codes, typed text, or other arguments in it, or anything read
+  off the screen. (a label and a target are a client's own choice, within a fixed form.)
+- R9.3 entries are only added. each has a hash over the one before it, so that a changed or missing
+  entry shows. the log is limited in size: the oldest entries are dropped, that is on record, and
+  the rest can still be checked. old files that cannot be deleted are limited in number too, however
+  often the log is rotated or cleared: at the limit nothing is written or cleared until they can be
+  deleted. dropped entries are not shown or exported, also if the log is damaged. if the damage hides
+  which those are, the ui and the export say so. the docs say what the chain does not prove.
+- R9.4 no command that needs permission runs unless its admission is safely in the log. `status` is
+  exempt, as from approval: it runs also if it cannot be logged. a log that cannot be written, or
+  is damaged, stops all other commands, and never what takes access away. the device tells the user.
+  damage counts until the user clears the log, also after a restart. an approval whose command is
+  refused, as it could not be logged or its time was up by then, is not remembered. nor is one whose
+  command did nothing because its first gesture no longer fit in the time left. a command that was let
+  through and did nothing for lack of time is on record as `expired`, with the id of its request.
+- R9.4a a change that gives access is saved together with a record of it, in one step, so that a crash
+  cannot leave access that is not in the log: what is missing there is added at the next start, once.
+  what was in the log is not added again, also if its entry has been dropped since to make room.
+  this holds for tokens, modes, grants, and the blocklist, and also for the surfaces, the kill switch,
+  the server address, and turning approval off. the same goes for what takes access away. entries that
+  could not be written are counted, and that is on record, once, also after a crash, and however many
+  starts fail to add a change that is missing. if there are more of those than can be told apart, or the
+  count itself cannot be saved, it may be off; the first of these is on record. if it cannot be found out at the start what
+  is missing, or it cannot be added, that is tried again until it works, and commands are refused as
+  in R9.4 meanwhile. a record of the switches that cannot be read is itself on record.
+- R9.4b saving a change, above all a revocation, never waits for the log, nor for another change that
+  does. a denial that the user has remembered is in force, and saved, before its request waits for the log.
+- R9.5 the user can view, export, and clear it in the ui. exports that hang hold up nothing else, and
+  are limited in number: one too many is refused before the log is copied, and the ui says so. clearing takes a confirmation, and is the
+  first entry of the new log. nothing from before it comes back, also not after a
+  crash or a restart, if it is cleared while the app starts, or once that first entry has been dropped.
+  if that cannot be made sure, the ui says that the log is not cleared completely. no client can read or clear it on any surface, nor read it off mimic's own screen.

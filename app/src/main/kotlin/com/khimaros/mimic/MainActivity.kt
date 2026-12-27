@@ -3,8 +3,10 @@ package com.khimaros.mimic
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -16,6 +18,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -25,12 +28,18 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONException
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 // a dark, minimal onboarding screen split into bottom tabs: general (accessibility
 // + draw-over status, require-approval, boot, and a global "enable mimic" kill
 // switch at the bottom), clients (pairing + per-client list with each client's
-// grants), surfaces (intents/http/mcp + bind), and blocked (see Blocklist). the kill switch and the three
+// grants), surfaces (intents/http/mcp + bind), blocked (see Blocklist), and audit (see
+// AuditLog). the kill switch and the three
 // surface toggles share state and stay in sync. plain framework widgets, no
 // androidx; no state of its own beyond AppState/TokenStore/Permissions.
 class MainActivity : Activity() {
@@ -81,6 +90,9 @@ class MainActivity : Activity() {
     // thread only.
     private var presenting = 0
 
+    // whether the audit tab is the one that shows.
+    private var auditShown = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -92,6 +104,8 @@ class MainActivity : Activity() {
         overlayState = findViewById(R.id.overlay_state)
         setupTabs()
         setupBlocked()
+        findViewById<Button>(R.id.audit_export).setOnClickListener { chooseExport() }
+        findViewById<Button>(R.id.audit_clear).setOnClickListener { confirmClearAudit() }
 
         findViewById<Button>(R.id.open_settings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -100,7 +114,7 @@ class MainActivity : Activity() {
         // shown, so the common path is one tap.
         findViewById<Button>(R.id.start_pairing).setOnClickListener {
             presenting++
-            val code = TokenStore.startPairing(System.currentTimeMillis())
+            val code = TokenStore.startPairing(applicationContext, System.currentTimeMillis())
             copy(code)
             startCountdown(code)
         }
@@ -153,9 +167,9 @@ class MainActivity : Activity() {
 
     // bottom tabs: show one page at a time, dim the inactive tab labels.
     private fun setupTabs() {
-        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients, R.id.page_blocked)
+        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients, R.id.page_blocked, R.id.page_audit)
             .map { findViewById<View>(it) }
-        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked)
+        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked, R.id.tab_audit)
             .map { findViewById<Button>(it) }
         tabs.forEachIndexed { i, b -> b.setOnClickListener { showTab(i) } }
         showTab(0)
@@ -165,6 +179,111 @@ class MainActivity : Activity() {
         pages.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
         tabs.forEachIndexed { i, b ->
             b.setTextColor(if (i == index) palette.accent else palette.muted)
+        }
+        // keeps the log out of screenshots, screen recordings, and the picture of this app in
+        // recents. a client that dumps the screen gets it masked (see NodeTree.secret).
+        auditShown = pages[index].id == R.id.page_audit
+        if (auditShown) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        refreshAudit()
+    }
+
+    // the audit tab. the files are read and checked off the main thread. it shows the log as it
+    // was when the tab was opened, or this activity came back to it.
+    private fun refreshAudit() {
+        val state = findViewById<TextView>(R.id.audit_state)
+        val list = findViewById<TextView>(R.id.audit_list)
+        list.text = ""
+        if (!auditShown) return
+        state.text = getString(R.string.audit_loading)
+        val app = applicationContext
+        AUDITOR.execute {
+            val view = try { AuditLog.view(app, AUDIT_SHOWN) } catch (_: Exception) { null }
+            val text = view?.lines?.asReversed()?.joinToString("\n\n") { auditEntry(it) } ?: ""
+            ticker.post {
+                if (auditShown) {
+                    state.text = auditState(view)
+                    list.text = text
+                }
+            }
+        }
+    }
+
+    private fun auditState(view: AuditChain.View?): String {
+        val problem = view?.problem
+        val about = when {
+            view == null -> getString(R.string.audit_unreadable)
+            problem != null -> getString(R.string.audit_damaged, problem)
+            else -> getString(R.string.audit_whole, view.dropped + 1, view.last, view.hash)
+        }
+        val dropped = if (view != null && problem == null && view.dropped > 0) getString(R.string.audit_dropped, view.dropped) else null
+        val failing = if (view != null && problem == null && AuditLog.failing) getString(R.string.audit_failing) else null
+        val undeleted = if (view != null && view.undeleted > 0) getString(R.string.audit_undeleted, view.undeleted) else null
+        val unbounded = if (view != null && !view.bounded) getString(R.string.audit_unbounded) else null
+        return listOfNotNull(about, unbounded, dropped, failing, undeleted).joinToString("\n\n")
+    }
+
+    // an entry as it is read, not as it is saved: number, time, and kind, and then the rest.
+    private fun auditEntry(line: String): String = try {
+        val o = JSONObject(line.substringAfter(' '))
+        val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(Date(o.getLong("t")))
+        val rest = o.keys().asSequence().filter { it !in listOf("n", "t", "k") }.joinToString("  ") { "$it=${o.get(it)}" }
+        "#${o.getLong("n")}  $time  ${o.getString("k")}\n$rest"
+    } catch (_: JSONException) {
+        line
+    }
+
+    // to a file that the user picks. not to a share sheet: that would show a piece of the log in
+    // a window of another app, where a client may read it.
+    private fun chooseExport() {
+        // before a file is made for nothing. it is found out for sure in onActivityResult.
+        if (AuditExport.busy()) return tellExportsBusy()
+        val name = SimpleDateFormat("'mimic-audit-'yyyyMMdd-HHmmss'.log'", Locale.ROOT).format(Date())
+        val pick = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, name)
+        try {
+            startActivityForResult(pick, EXPORT_REQUEST)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.audit_not_exported, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val to = data?.data
+        if (requestCode != EXPORT_REQUEST || resultCode != RESULT_OK || to == null) return
+        val app = applicationContext
+        val started = AuditExport.start(app, { app.contentResolver.openOutputStream(to) }) { ok ->
+            tellAudit(app, if (ok) R.string.audit_exported else R.string.audit_not_exported)
+        }
+        if (!started) tellExportsBusy()
+    }
+
+    private fun tellExportsBusy() {
+        Toast.makeText(this, R.string.audit_export_busy, Toast.LENGTH_LONG).show()
+    }
+
+    // the only way to clear the log.
+    private fun confirmClearAudit() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.audit_clear_title)
+            .setMessage(R.string.audit_clear_warning)
+            .setNegativeButton(R.string.audit_keep, null)
+            .setPositiveButton(R.string.audit_clear) { _, _ ->
+                val app = applicationContext
+                AUDITOR.execute {
+                    val ok = try { AuditLog.clear(app); true } catch (_: Exception) { false }
+                    tellAudit(app, if (ok) R.string.audit_cleared else R.string.audit_not_cleared)
+                }
+            }
+            .show()
+    }
+
+    // say how something with the log went, from any thread, and show the log as it is now.
+    private fun tellAudit(app: Context, text: Int) {
+        ticker.post {
+            Toast.makeText(app, text, Toast.LENGTH_LONG).show()
+            refreshAudit()
         }
     }
 
@@ -244,6 +363,7 @@ class MainActivity : Activity() {
         HostService.onBoundChanged = boundListener
         updateAddress()
         onChanged = changedListener
+        refreshAudit()
     }
 
     override fun onPause() {
@@ -551,7 +671,15 @@ class MainActivity : Activity() {
     // like a change, these can outlive the activity it was made from. the two vars are
     // for the main thread only.
     private companion object {
-        val SAVER = Executors.newSingleThreadExecutor()  // one at a time, in order
+        const val AUDIT_SHOWN = 200  // entries; an export has all of them
+        const val EXPORT_REQUEST = 2
+        // one at a time, in order. only for saving changes, and the first load: a revocation
+        // counts at once, but it is safe from a restart only once it has had its turn here.
+        // so nothing here may wait for the audit log.
+        val SAVER = Executors.newSingleThreadExecutor()
+
+        // for the files of the audit log, but not for exports: see AuditExport.
+        val AUDITOR = Executors.newSingleThreadExecutor()
         var changing = 0
         var onChanged: (() -> Unit)? = null
     }

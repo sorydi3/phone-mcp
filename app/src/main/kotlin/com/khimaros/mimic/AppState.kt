@@ -3,8 +3,11 @@ package com.khimaros.mimic
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONException
 
 // per-surface on/off state, persisted across reboots. three independent surfaces
 // expose the same MimicService core:
@@ -22,6 +25,18 @@ object AppState {
     private const val KEY_BIND = "bind_address"
     private const val KEY_APPROVAL = "require_approval"
     private const val KEY_KILL = "kill_restore"   // surfaces to restore after a kill
+    private const val KEY_JOURNAL = "journal"     // see record
+
+    // the changes of switches that may not be in the audit log yet, or null until they are read.
+    // used only with Access's lock.
+    private var journal: List<AuditLog.Change>? = null
+
+    // the journal in the file made no sense when it was read, and what replaces it is not known to
+    // be on disk yet. used only with Access's lock.
+    private var damaged = false
+
+    // the changes that the file may still have, as in Storage. used only with Access's lock.
+    private val owed = LinkedHashSet<AuditLog.Change>()
 
     fun intents(ctx: Context): Boolean = enabled(ctx, Surface.INTENTS)
     fun http(ctx: Context): Boolean = enabled(ctx, Surface.HTTP)
@@ -39,8 +54,88 @@ object AppState {
     // that came in on the surface before it (see Access).
     private fun set(ctx: Context, surface: Surface, value: Boolean) = Access.switch(surface) {
         val changed = enabled(ctx, surface) != value
-        if (changed) prefs(ctx).edit().putBoolean(key(surface), value).apply()
+        if (changed) record(ctx, "surface", "surface" to surface.name.lowercase(), "on" to value) {
+            putBoolean(key(surface), value)
+        }
         changed
+    }
+
+    // change something that the audit log has to know of. the new value and a record of the
+    // change are one edit, and android only ever replaces the file as a whole. so a crash leaves
+    // both or neither, and the next start puts what is missing into the log (see unlogged). the
+    // record goes with the first edit after it is in the log, or sooner (see forgetLogged). does
+    // not wait for the disk. call with Access's lock held.
+    private fun record(
+        ctx: Context, kind: String, vararg fields: Pair<String, Any>, edit: SharedPreferences.Editor.() -> Unit = {},
+    ) {
+        check(Access.held()) { "a switch needs the access lock" }
+        val made = AuditLog.change(kind, *fields)
+        val open = unlogged(ctx).filterNot { it.done } + made
+        val editor = prefs(ctx).edit()
+        editor.edit()
+        editor.putString(KEY_JOURNAL, AuditLog.encode(open).toString()).apply()
+        journal = open
+        owed.add(made)
+        AuditLog.changed(ctx, listOf(made))
+    }
+
+    // the journal. the first time, what an earlier run of the app left in it goes to the log.
+    // call with Access's lock held.
+    //
+    // if it makes no sense, nothing can be learned from it, now or at a later start, so the log
+    // need not wait for it. but it may have had changes that the log has not, so that goes on
+    // record, as a change of its own, and it is not taken for an empty one: see forgetLogged.
+    private fun unlogged(ctx: Context): List<AuditLog.Change> = journal ?: run {
+        val found = saved(ctx)
+        damaged = found == null
+        val notice = if (damaged) listOf(AuditLog.change("journal_unreadable", "journal" to "switches")) else emptyList()
+        val open = found ?: notice
+        journal = open
+        owed.addAll(open)
+        AuditLog.recover(ctx, AuditLog.Journal.SWITCHES, found ?: emptyList())
+        AuditLog.changed(ctx, notice)
+        open
+    }
+
+    // null if it makes no sense. only this app writes it, all at once, so that should not happen.
+    // the switches still count then: app_started has them.
+    private fun saved(ctx: Context): List<AuditLog.Change>? = try {
+        prefs(ctx).getString(KEY_JOURNAL, null)?.let { AuditLog.decode(JSONArray(it)) } ?: emptyList()
+    } catch (_: JSONException) {
+        null
+    } catch (_: ClassCastException) {
+        null
+    }
+
+    // for Storage, when the app starts. once this returns, the log has been handed what was in the
+    // journal, whoever was first to read it. does not wait for the log.
+    internal fun recover(ctx: Context) {
+        prefs(ctx).contains(KEY_JOURNAL)  // waits until the file is read, so that the lock need not
+        Access.exclusive { unlogged(ctx) }
+    }
+
+    // for Storage.forgetLogged: take what is done out of the file, and replace a journal that made
+    // no sense. if there is none, an empty one is written: android takes a file that it cannot
+    // read for an empty one, and leaves it as it is until something changes. false if that failed.
+    internal fun forgetLogged(ctx: Context): Boolean {
+        val gone = Access.exclusive {
+            val all = unlogged(ctx)
+            val left = all.filterNot { it.done }
+            if (left.size < all.size || damaged || !prefs(ctx).contains(KEY_JOURNAL)) {
+                prefs(ctx).edit().putString(KEY_JOURNAL, AuditLog.encode(left).toString()).apply()
+                journal = left
+            }
+            // none of these gets into a later journal: see record.
+            owed.filter { it.done && it !in left }
+        }
+        // this changes nothing, but returns only when the edit above, or a later one, is on disk.
+        if (!prefs(ctx).edit().commit()) return false
+        Access.exclusive {
+            owed.removeAll(gone.toSet())
+            damaged = false
+        }
+        AuditLog.forgotten(AuditLog.Journal.SWITCHES, gone)
+        return true
     }
 
     fun startOnBoot(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_BOOT, false)
@@ -55,7 +150,10 @@ object AppState {
     // onStartCommand notices the address differs. an address out of range is
     // saved as loopback.
     fun setBindAddress(ctx: Context, value: String) {
-        prefs(ctx).edit().putString(KEY_BIND, Net.candidateOrLoopback(value)).apply()
+        val address = Net.candidateOrLoopback(value)
+        Access.exclusive {
+            if (address != bindAddress(ctx)) record(ctx, "bind_address", "address" to address) { putString(KEY_BIND, address) }
+        }
         applyHost(ctx)
     }
 
@@ -67,8 +165,9 @@ object AppState {
     // runs (the token is the only gate).
     fun requireApproval(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_APPROVAL, true)
 
-    fun setRequireApproval(ctx: Context, value: Boolean) =
-        prefs(ctx).edit().putBoolean(KEY_APPROVAL, value).apply()
+    fun setRequireApproval(ctx: Context, value: Boolean) = Access.exclusive {
+        if (requireApproval(ctx) != value) record(ctx, "require_approval", "on" to value) { putBoolean(KEY_APPROVAL, value) }
+    }
 
     // always on: every command must carry a valid token and nothing can turn that
     // off. it remains only so status can report it; a pref saved by an older
@@ -107,7 +206,9 @@ object AppState {
     // notification then clears). on: restore the remembered set, or the localhost
     // server (http + mcp) if nothing was on.
     fun setAllSurfaces(ctx: Context, value: Boolean) {
+        // each surface is an edit, and a record, of its own (see set).
         if (value) {
+            Access.exclusive { record(ctx, "kill_switch", "surfaces_on" to true) }
             val snap = prefs(ctx).getString(KEY_KILL, "") ?: ""
             val none = snap.isEmpty()
             setIntents(ctx, "i" in snap)
@@ -119,7 +220,7 @@ object AppState {
                 if (http(ctx)) append("h")
                 if (mcp(ctx)) append("m")
             }
-            prefs(ctx).edit().putString(KEY_KILL, snap).apply()
+            Access.exclusive { record(ctx, "kill_switch", "surfaces_on" to false) { putString(KEY_KILL, snap) } }
             setIntents(ctx, false)
             setHttp(ctx, false)
             setMcp(ctx, false)

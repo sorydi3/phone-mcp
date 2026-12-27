@@ -89,10 +89,46 @@ object Host {
     // address is chosen, for changes android does not report (see HostService).
     const val BIND_RECHECK_MS = 5_000L
     const val TOKEN_HEADER = "x-mimic-token"
-    // request limits, applied before the token check. far above any real command.
+    const val PAIR_PATH = "/pair"
+    // request limits, applied before the token check. far above any real command. the head is
+    // the request line and all headers together, line breaks included.
     const val MAX_BODY_BYTES = 1 shl 20
-    const val MAX_LINE_CHARS = 64 * 1024
+    const val MAX_HEAD_BYTES = 32 * 1024
     const val MAX_HEADERS = 100
+    // the same for a pairing request, whose body is not only read but also parsed without a token.
+    // a code and the longest label need far less, however they are escaped.
+    const val MAX_PAIR_BYTES = 4_096
+    const val MAX_PAIR_FIELDS = 8
+
+    // how long a request may take to come in: without a byte, and in all, from when a worker
+    // starts to read it. nothing else is limited by these: a request that was read may wait
+    // for the user's answer as long as Defaults.PROMPT_TIMEOUT_HTTP_MS says.
+    const val READ_IDLE_MS = 5_000L
+    const val READ_TOTAL_MS = 10_000L
+    // how long the client may take to accept the response.
+    const val WRITE_TIMEOUT_MS = 30_000L
+
+    // requests served at the same time, and connections that wait for that, and how long they
+    // may. whoever has waited for that long gets a 503, and so does whoever does not fit, as long
+    // as there are not too many of those (see MAX_REFUSING).
+    const val WORKERS = 6
+    const val MAX_QUEUED = 12
+    const val QUEUE_MAX_MS = 10_000L
+    // of one client. fewer than WORKERS, so that one that waits for approvals leaves room.
+    const val MAX_CLIENT_REQUESTS = 3
+    // open connections from one address of the vpn, with or without a token, being served or
+    // waiting. fewer than WORKERS, so that no single peer can take all of them: the rest is
+    // always left to others. more than MAX_CLIENT_REQUESTS, since a peer may have two clients.
+    // all apps on the device share the loopback address, so it is not limited by this. the
+    // server listens on one address only, so loopback never competes with peers.
+    const val MAX_PEER_CONNECTIONS = 4
+    // how long a thread that tells those who waited too long is kept for the next one.
+    const val EXPIRERS_IDLE_MS = 5_000L
+    // connections that are being told that there is no room for them; more are just closed.
+    const val REFUSERS = 4
+    const val MAX_REFUSING = 16
+    const val REFUSE_DRAIN_MS = 500
+
     const val MCP_PROTOCOL = "2025-06-18"
     const val SERVER_NAME = "mimic"
 
@@ -187,6 +223,13 @@ object Defaults {
     const val SCREEN_EVENTS_MS = 200L
     const val SCREENSHOT_RETRY_MS = 1_100L
 
+    // requests per second that a client may make, over all surfaces together, and how many at
+    // once after a pause (see Limits).
+    const val RATE_PER_S = 10.0
+    const val RATE_BURST = 40.0
+    // broadcasts that wait for the one before them.
+    const val INTENTS_MAX_QUEUED = 16
+
     // the longest intent, as text, that the approval prompt takes. it is never cut short.
     const val INTENT_SHOWN_MAX = 2_000
 
@@ -223,6 +266,7 @@ object Defaults {
     // valid only inside it, only once, and only for a bounded number of attempts.
     const val PAIRING_WINDOW_MS = 2 * 60_000L
     const val CODE_ATTEMPTS = 5
+    const val LABEL_MAX = 64           // characters in the label that a client pairs with
     const val TOKEN_BYTES = 24         // per-client secret
     const val TOKEN_ID_BYTES = 16      // non-secret handle, 32 hex chars; opaque to clients
 

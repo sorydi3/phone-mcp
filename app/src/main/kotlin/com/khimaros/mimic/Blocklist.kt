@@ -29,7 +29,11 @@ object Blocklist {
     const val BUSY_ERROR = "permission_required: the device is busy with another request, so the user was not asked; run this again"
 
     // a command may not go on. Commands.run makes it a failed result.
-    class Refused(message: String) : RuntimeException(message)
+    class Refused(message: String) : RuntimeException(message) {
+        // the app it is about, if that is not known otherwise. for the audit log only: the
+        // client does not get to hear it.
+        var about: String? = null
+    }
 
     data class Edits(val added: Set<String> = emptySet(), val removed: Set<String> = emptySet())
 
@@ -103,10 +107,9 @@ object Blocklist {
         }
     }
 
-    fun list(ctx: Context): List<String> {
-        val edits = Storage.state(ctx).blocks
-        return (edits.added + (SEED.keys - edits.removed)).sorted()
-    }
+    fun list(ctx: Context): List<String> = all(Storage.state(ctx).blocks).sorted()
+
+    internal fun all(edits: Edits): Set<String> = edits.added + (SEED.keys - edits.removed)
 
     // gui-only, both in two steps as in TokenStore. blocking takes access away, so it is in
     // force at once.

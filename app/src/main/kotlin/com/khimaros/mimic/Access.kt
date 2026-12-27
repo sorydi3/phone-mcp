@@ -114,6 +114,9 @@ object Access {
         fun forClient(ctx: Context, record: TokenStore.Record): Permit =
             Permit(arrival, surfaces) { TokenStore.current(ctx, record) != null }
 
+        // which surfaces it is for, for the audit log.
+        fun via(): String = surfaces.joinToString("+") { it.name.lowercase() }
+
         // run block if the request may still act, else throw Revoked without running
         // it. a revocation cannot fall between the check and the end of block, so keep
         // it short, and never block in it.

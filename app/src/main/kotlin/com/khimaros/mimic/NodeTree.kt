@@ -196,13 +196,18 @@ object NodeTree {
 
     // a password field. isPassword alone is not enough: android clears it while the user has
     // the password shown. mimic's own token or pairing code counts as one too: a client that
-    // may read mimic's screen could become another client with it.
+    // may read mimic's screen could become another client with it. so does the audit log, which
+    // no client may read.
     fun secret(node: AccessibilityNodeInfo): Boolean = node.isPassword ||
         (node.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) in PASSWORD_TYPES ||
-        (node.viewIdResourceName == CREDENTIAL_ID && node.packageName?.toString() == BuildConfig.APPLICATION_ID)
+        ((node.viewIdResourceName == CREDENTIAL_ID || node.viewIdResourceName in AUDIT_IDS) &&
+            node.packageName?.toString() == BuildConfig.APPLICATION_ID)
 
     // R.id.creds, as android reports it.
     private const val CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"
+
+    // R.id.audit_state and R.id.audit_list.
+    private val AUDIT_IDS = setOf("${BuildConfig.APPLICATION_ID}:id/audit_state", "${BuildConfig.APPLICATION_ID}:id/audit_list")
 
     // whether a screenshot would show a password field, or is taken while one is typed into.
     fun showsSecret(node: AccessibilityNodeInfo): Boolean =

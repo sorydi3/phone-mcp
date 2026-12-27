@@ -17,7 +17,9 @@ import org.json.JSONObject
 // transports it. authentication is handled by the transports, not here.
 object Commands {
 
-    data class Result(val ok: Boolean, val data: Any?, val error: String?) {
+    // late: nothing was done, only because there was too little time left for it. clients are told
+    // that by error alone; runGuarded goes by it.
+    data class Result(val ok: Boolean, val data: Any?, val error: String?, val late: Boolean = false) {
         // binary payloads (screenshot bytes) are base64-encoded for json consumers;
         // transports that can send bytes directly (http) check for ByteArray first.
         fun toJson(): JSONObject = JSONObject().put("ok", ok).also { o ->
@@ -30,8 +32,10 @@ object Commands {
         }
     }
 
+    private const val LATE_ERROR = "too little time is left to run this; run it again, or use http"
+
     private fun ok(data: Any?) = Result(true, data, null)
-    private fun fail(message: String) = Result(false, null, message)
+    private fun fail(message: String, late: Boolean = false) = Result(false, null, message, late)
 
     // run a short-named command (see Cmd). `get` resolves named arguments to
     // strings (intent extras, query params, json fields). bad arguments come back as
@@ -40,7 +44,8 @@ object Commands {
     // here: it runs only on the target it was authorized for (see runGuarded). app is the one
     // that a command on the screen was authorized for: each read and act is refused unless
     // that app is in front right then, and none is without one. endBy (SystemClock.uptimeMillis)
-    // is when its gestures have to have ended.
+    // is when its gestures have to have ended. if that left no time for the first of them, the
+    // Result is late. OutOfTime gets here only then: scrolls catch it, and know how far they got.
     fun run(
         ctx: Context, action: String, get: (String) -> String?, app: String = "", endBy: Long = Defaults.NO_DEADLINE,
     ): Result = try {
@@ -49,6 +54,8 @@ object Commands {
             Cmd.PACKAGES -> packages(ctx, get)   // package listing does not need the mimic service
             else -> withService { service -> dispatch(service, app, action, get, endBy) }
         }
+    } catch (e: MimicService.OutOfTime) {
+        fail(e.message ?: LATE_ERROR, late = true)
     } catch (e: RuntimeException) {
         fail(e.message ?: "bad arguments")
     }
@@ -68,6 +75,15 @@ object Commands {
     // authorized, shown in the prompt, remembered, and started. one that is not simply an
     // app's launcher entry (launch.shown) is always put to the user, who sees all of it: no
     // mode or grant allows it, nor does turning approval off.
+    //
+    // what is decided goes into the audit log. a command that needs permission and is let
+    // through is on disk there before it runs, and does not run if that fails (AuditLog.ERROR).
+    // writing takes a while, so the decision is then made once more, and no command starts
+    // after endBy, whichever it is. a gesture has to end by then, so it may be too late although it
+    // was let through (Result.late). either way it is logged as expired, and an approval for it is
+    // not remembered (see ask). a refusal stands whether it is logged or not. so does
+    // status, which gives nothing of the screen or the apps away, and which a client needs to
+    // see what is wrong. anything that is no command at all is refused here, and logged.
     fun runGuarded(
         ctx: Context,
         action: String,
@@ -77,39 +93,71 @@ object Commands {
         permit: Access.Permit,
         endBy: Long = Defaults.NO_DEADLINE,
     ): Result {
-        val cls = ActionClass.of(action)
-        if (cls == null) {
-            permit.check()
-            return run(ctx, action, get)
+        val entry = AuditLog.Command(ctx, record, permit.via(), action, endBy)
+        val inTime = { start: () -> Result ->
+            if (SystemClock.uptimeMillis() < endBy) {
+                start().also { if (it.late) entry.expired() }
+            } else {
+                entry.expired()
+                fail(LATE_ERROR)
+            }
         }
-        // both ask android, so before the commit.
-        val launch = try {
-            if (action == Cmd.LAUNCH) resolveLaunch(ctx, get) else null
-        } catch (e: RuntimeException) {
-            permit.check()
-            return fail(e.message ?: "bad arguments")
-        }
-        // before anything the user has allowed counts, and before they are asked. what runs
-        // checks again (see start and MimicService): waiting for an answer takes a while.
-        val target = try {
-            (launch?.target ?: targetOf(cls)).also { requireUnblocked(ctx, cls, it) }
-        } catch (e: Blocklist.Refused) {
-            permit.check()
-            return fail(e.message ?: Blocklist.ERROR)
-        }
-        val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }
-        val decision = permit.commit {
-            val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
-            val decided = if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
-            else Permissions.decision(ctx, client.id, client.mode, cls, target)
-            // with nothing to start there is nothing to ask: start only says why.
-            val mustAsk = launch != null && launch.intent != null && launch.shown != null
-            if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided
-        }
-        return when (decision) {
-            Permissions.Decision.ALLOW -> admitted()
-            Permissions.Decision.DENY -> denied(ctx, cls, target)
-            Permissions.Decision.ASK -> ask(ctx, record, cls, target, launch?.shown, promptBy, permit, admitted)
+        try {
+            val cls = ActionClass.of(action)
+            if (cls == null) {
+                permit.check()
+                if (action != Cmd.STATUS) {
+                    entry.log(AuditLog.INVALID)
+                    return fail("unknown command: $action")
+                }
+                entry.log(AuditLog.EXEMPT)
+                return inTime { run(ctx, action, get) }
+            }
+            // both ask android, so before the commit.
+            val launch = try {
+                if (action == Cmd.LAUNCH) resolveLaunch(ctx, get) else null
+            } catch (e: RuntimeException) {
+                permit.check()
+                entry.refused(e)
+                return fail(e.message ?: "bad arguments")
+            }
+            // before anything the user has allowed counts, and before they are asked. what runs
+            // checks again (see start and MimicService): waiting for an answer takes a while.
+            val target = try {
+                (launch?.target ?: targetOf(cls)).also { entry.target = it; requireUnblocked(ctx, cls, it) }
+            } catch (e: Blocklist.Refused) {
+                permit.check()
+                entry.refused(e)
+                return fail(e.message ?: Blocklist.ERROR)
+            }
+            val command = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }
+            val admitted = { inTime(command) }
+            val decide = {
+                permit.commit {
+                    val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
+                    val decided = if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
+                    else Permissions.decision(ctx, client.id, client.mode, cls, target)
+                    // with nothing to start there is nothing to ask: start only says why.
+                    val mustAsk = launch != null && launch.intent != null && launch.shown != null
+                    if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided
+                }
+            }
+            // no else: a decision that is not named here must not compile, let alone run.
+            fun follow(decision: Permissions.Decision, allowed: () -> Result): Result = when (decision) {
+                Permissions.Decision.ALLOW -> allowed()
+                Permissions.Decision.DENY -> {
+                    entry.log(AuditLog.DENIED)
+                    denied(ctx, cls, target)
+                }
+                Permissions.Decision.ASK ->
+                    ask(ctx, record, cls, target, launch?.shown, promptBy, permit, entry, endBy, command)
+            }
+            return follow(decide()) {
+                if (entry.log(AuditLog.ALLOWED)) follow(decide(), admitted) else fail(AuditLog.ERROR)
+            }
+        } catch (e: Access.Revoked) {
+            entry.log(AuditLog.REVOKED)
+            throw e
         }
     }
 
@@ -125,28 +173,35 @@ object Commands {
 
     private fun ask(
         ctx: Context, record: TokenStore.Record, cls: String, target: String, shown: String?, promptBy: Long,
-        permit: Access.Permit, admitted: () -> Result,
+        permit: Access.Permit, entry: AuditLog.Command, endBy: Long, command: () -> Result,
     ): Result {
         val service = MimicService.instance
-            ?: return fail("permission_required: enable the mimic accessibility service to approve")
-        var answer: Permissions.Answer? = null
+        if (service == null) {
+            entry.log(AuditLog.NOT_ASKED)
+            return fail("permission_required: enable the mimic accessibility service to approve")
+        }
+        var approval: Permissions.Answer? = null
         // kept until the approved command has ended, or the next request's prompt would come
         // up over the app that it is for.
-        if (!permit.await { service.takePromptTurn(promptBy) }) return fail(Blocklist.BUSY_ERROR)
+        if (!permit.await { service.takePromptTurn(promptBy) }) {
+            entry.log(AuditLog.NOT_ASKED)
+            return fail(Blocklist.BUSY_ERROR)
+        }
         try {
             // blocks until the user answers the on-device prompt or the window closes.
             val outcome = try {
                 permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy) }
             } catch (e: Blocklist.Refused) {
                 permit.check()
+                entry.refused(e)
                 return fail(e.message ?: Blocklist.ERROR)
-            } ?: return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
-            if (outcome.allowed && onScreen(cls)) permit.await { service.awaitPromptGone() }
-            // remembering the answer and admitting the command are one step, so a revoked
-            // request or client gets neither: no grant is left behind for a command that was
-            // refused. an approval admits only this command until it is saved: others that
-            // it would cover still ask, since the save may fail.
-            answer = permit.commit {
+            }
+            if (outcome == null) {
+                entry.log(AuditLog.NO_ANSWER)
+                return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
+            }
+            // only in a commit.
+            val remember = {
                 if (outcome.scope == Permissions.Scope.ONCE) {
                     null
                 } else {
@@ -154,12 +209,46 @@ object Commands {
                     Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
                 }
             }
-            return if (outcome.allowed) admitted() else denied(ctx, cls, target)
+            // a denial is in force, and saved, before anything waits for the log: that may take
+            // seconds, in which the old rules would count, and the request could be revoked, or
+            // the app die, and the answer be lost.
+            if (!outcome.allowed) {
+                permit.commit { remember() }?.let { Permissions.saveAnswer(ctx, it) }
+                entry.log(AuditLog.USER_DENIED, outcome.scope)
+                return denied(ctx, cls, target)
+            }
+            if (onScreen(cls)) permit.await { service.awaitPromptGone() }
+            // nothing that could not be logged is approved, or remembered as that.
+            if (!entry.log(AuditLog.APPROVED, outcome.scope)) return fail(AuditLog.ERROR)
+            // remembering the answer and admitting the command are one step, so a revoked
+            // request or client gets neither: no grant is left behind for a command that was
+            // refused. an approval admits only this command until it is saved: others that
+            // it would cover still ask, since the save may fail.
+            //
+            // logging took a while, and so may the lock, so the clock is looked at in here: a
+            // command that is too late leaves no grant.
+            val inTime = permit.commit {
+                (SystemClock.uptimeMillis() < endBy).also { if (it) approval = remember() }
+            }
+            if (!inTime) {
+                entry.expired()
+                return fail(LATE_ERROR)
+            }
+            val result = command()
+            // it could start, but there was too little time for its first gesture, so nothing was
+            // done. the approval is not in force yet, and now never will be. a command that did
+            // something, or failed for another reason, keeps it.
+            if (result.late) {
+                approval?.let { Permissions.withdraw(it) }
+                approval = null
+                entry.expired()
+            }
+            return result
         } finally {
             service.endPromptTurn()
             // saved after the command, so that the disk does not come between admitting it
             // and starting it, but before the client hears anything.
-            answer?.let { Permissions.saveAnswer(ctx, it) }
+            approval?.let { Permissions.saveAnswer(ctx, it) }
         }
     }
 
@@ -293,13 +382,18 @@ object Commands {
         var armed = !skipVisible
         var steps = 0
         val outOfTime = {
-            fail("scroll $dir: \"$query\" not found after $steps scroll(s), and no time is left for more; run it again, or use http")
+            fail(
+                "scroll $dir: \"$query\" not found after $steps scroll(s), and no time is left for more; run it again, or use http",
+                late = steps == 0,
+            )
         }
         while (true) {
             val root = service.activeRoot(app)
             val match = NodeTree.firstMatch(root, cfg) != null
             if (!armed && !match) armed = true  // the starting matches have scrolled away
             if (armed && match) return ok(NodeTree.render(root, cfg))
+            // over intents the timeout is cut to the time left, so it may be up only because of that.
+            if (steps == 0 && !MimicService.scrollFits(endBy)) return outOfTime()
             if (steps >= maxSteps || System.currentTimeMillis() >= deadline)
                 return fail("scroll $dir: \"$query\" not found after $steps scroll(s)")
             val before = signature(root)
@@ -347,7 +441,10 @@ object Commands {
             val scrolled = try {
                 service.scroll(app, dir, Defaults.SCROLL_DURATION_MS, endBy)
             } catch (_: MimicService.OutOfTime) {
-                return fail("scroll $dir: scrolled $i of $steps times, and no time is left for more; run it again for the rest, or use http")
+                return fail(
+                    "scroll $dir: scrolled $i of $steps times, and no time is left for more; run it again for the rest, or use http",
+                    late = i == 0,
+                )
             }
             if (!scrolled) return fail("scroll failed (no scrollable view?)")
             if (i < steps - 1) Thread.sleep(Defaults.SCROLL_SETTLE_MS)
@@ -510,7 +607,7 @@ object Commands {
     // a blocked app is refused before its intent is described: that can fail too, and the
     // client would hear of it instead, which tells the two apart.
     private fun asked(ctx: Context, target: String, intent: Intent): Launch {
-        if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)
+        if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR).apply { about = target }
         return Launch(target, intent, shown = describe(intent))
     }
 

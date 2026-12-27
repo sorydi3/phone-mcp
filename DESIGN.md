@@ -24,7 +24,7 @@ exposed over three independent **surfaces**, each separately toggleable:
   it posts an ongoing notification while serving (tapping it opens the app), and
   self-stops -- dropping the notification -- whenever no surface (http or mcp) is
   enabled, so a stale "serving" notice never lingers.
-- **MainActivity** -- an onboarding ui in four bottom tabs using Android 12+
+- **MainActivity** -- an onboarding ui in five bottom tabs using Android 12+
   Material You dynamic colors (`Palette.kt` + `values-v31`/`values-night-v31`
   built-in platform tokens, zero external dependencies, dark OLED and light
   fallbacks on API < 31). general:
@@ -33,7 +33,7 @@ exposed over three independent **surfaces**, each separately toggleable:
   start pairing or reveal a legacy token (both auto-copied to the clipboard), and a
   live list of clients -- each with its mode, its grants, and revoke. surfaces: the
   three surface toggles, the bind interface, and the copyable address. blocked: the
-  apps no client can reach. the kill
+  apps no client can reach. audit: the audit log. the kill
   switch and the three surface toggles drive the same prefs and stay in sync (off
   disables every surface and snapshots them; on restores the set, or the http/mcp
   server by default). it observes `TokenStore` so the client list updates when a
@@ -89,10 +89,13 @@ three off.
   also takes down a prompt the request was waiting on (see revocation, below).
 
   nothing a client sends may crash the app, since the accessibility service shares
-  the process. `parseRequest` limits line, header, and body size before the token
-  check. bodies are parsed only by `parseJsonObject`; one that is not a json object,
-  or has a non-finite number in it (which org.json may read but will not write),
-  gets a 400 on `/v1`, and the json-rpc parse error on `/mcp`. arguments android
+  the process. `parseRequest` limits the size of the head (the request line and all
+  headers together) and of the body before the token check (see request limits, below).
+  with a valid token, bodies are parsed only by `parseJsonObject`; one that is not a json object, or has a non-finite number in it (which org.json may read but will not write),
+  gets a 400 on `/v1`, and the json-rpc parse error on `/mcp`. `/pair` takes no token, so its body
+  is limited to 4 KiB, and `parsePairing` reads it piece by piece without building anything: a flat
+  object with 8 fields at most, of which only `code` and `label` are kept. anything else is a 400,
+  and uses up no attempt. arguments android
   refuses are a failed result, and anything else unexpected is a 500.
 
   `HostService.boundAddress` is where the server is listening now, null if nowhere.
@@ -246,7 +249,8 @@ gone, and what is on disk is in force. a pairing whose token cannot be saved get
 listed until dismissed, and must be done again.
 
 the surface toggles, the approval switch, and the bind address are not covered: they are
-still written in the background, and a crash right after a change can undo it. making
+still written in the background, and a crash right after a change can undo it. (their entries
+in the audit log are covered: see there. a change that did land is never missing in it.) making
 these security settings, the kill switch above all, durable is a separate follow-up.
 
 nothing under the lock blocks, but for that rename, since the main thread takes it. the
@@ -589,7 +593,9 @@ dispatch. so a gesture can last about 6 seconds at most, and no gesture or scrol
 last 3, also not one that the user has just approved. a scroll step that has started may still
 dispatch its continuation (the hold that lifts the finger, see below) in that time, to finish: its
 duration was counted before the drag. `SCROLL` begins no step that does not fit; if it runs out
-of time it fails, and says how many scrolls were done. this covers gestures and waits. reading a
+of time it fails, and says how many scrolls were done. if not even the first gesture of a command
+fits, nothing was done (`Result.late`): it is logged as `expired`, and an approval given for it is
+dropped (see the audit log). this covers gestures and waits. reading a
 very large screen, or a screenshot that is slow or has to be taken again, has no such limit.
 
 a gesture keeps `screen` until android says that it was completed or cancelled. a client may ask
@@ -608,6 +614,272 @@ while a prompt is up, no command on the screen is authorized at all (`MimicServi
 prompt is in front, and is of mimic's own package, so the user would be asked about mimic's
 screen, or a grant for that would cover the prompt. a client that already has access to
 mimic's screen cannot read a prompt either.
+
+## audit log
+
+`AuditLog` records what was decided about access, for the user to look back at. `AuditChain`
+keeps the files, in the app-private directory `files/audit/`.
+
+| kind | when | fields |
+|---|---|---|
+| `command` | a request with a valid token asks for a command | `request`, `client`, `label`, `via` (surface), `cmd`, `class`, `target` (package), `outcome`, `scope` |
+| `command_repeated` | the same refusal, or status, came again within a minute | as the first, and `more`, `since`, `last` |
+| `client_added`, `client_revoked`, `mode_changed` | a token starts or stops to count, or its mode changes | `change`, `client`, `label`, `made_by`, `mode`, `rules_removed` (how many went with a revoked client) |
+| `rule_added`, `rule_removed` | an answer is remembered, or a grant dropped | `change`, `client`, `label`, `class`, `target`, `answer` |
+| `app_blocked`, `app_unblocked` | the blocklist is edited | `change`, `target` |
+| `pairing_opened`, `pairing_refused` | the user starts pairing; a wrong code comes in meanwhile | `attempts_left` |
+| `pairing_closed` | the code can no longer be used | `why`: `code_used`, `expired`, `attempts_used_up`, `replaced`, `cancelled` |
+| `surface`, `kill_switch`, `require_approval`, `bind_address` | the switch or address changes | `change`, `surface`, `on`, `surfaces_on`, `address` |
+| `journal_unreadable` | the journal of the switches made no sense at the start | `change`, `journal` |
+| `app_started` | the app starts | `clients` (how many), and all of the switches as they are |
+| `log_started`, `log_segment`, `log_cleared`, `log_repaired`, `log_exported`, `log_undeleted`, `gap` | the log itself | see below |
+
+outcomes: `exempt` (status), `allowed` (by a rule or the mode, or as approval is off), `denied` (by a
+rule), `approved`, `user_denied` (when asked), `no_answer`, `not_asked`, `blocked`, `refused`,
+`invalid` (no such command or mcp tool, or its arguments make no sense), `revoked`, `expired` (let
+through, but too late, so it did not run, or had no time for its first gesture). all entries of one request have the same `request`, a
+random id, since those of others may come between them; the last one counts. it is the decision that
+is logged, not how the command went: one that was allowed may still have failed, or been refused at
+the last moment because the screen had changed. mcp calls that are no command (`initialize`,
+`tools/list`, `ping`) are not logged.
+
+**never in it**: tokens, pairing codes, arguments (typed text, queries, uris), and anything read
+off the screen. entries are put together only in `AuditLog`, from a fixed set of values. two of
+them can come from a client: its label, cut to 64 letters, digits, and ` ._-@`, and the target,
+which is `(invalid)` unless it looks like a package name. an unknown command is `unknown`.
+requests with a wrong token and those over a limit are not logged: anyone could push everything
+else out of the log with them.
+
+those two are also the limit of that promise. a client picks its own label, and may name any package
+as a target, so it can put up to 64 or 255 characters of its choice into the log. mimic puts no
+secret there, but cannot tell whether a client did.
+
+**repeats.** a client may ask ten times per second. status and refusals (`exempt`, `denied`, `blocked`,
+`refused`, `invalid`, `not_asked`) are written at once the first time, and the same again (client, surface,
+command, target, outcome) is only counted for a minute, and then written as one `command_repeated`.
+what is counted and not yet written is lost if the app ends: up to a minute of repeats, never the
+first. a decision that follows another entry of its request, such as `not_asked` after `allowed`, is
+always written: the entry before it would mislead without it. what is allowed or approved is always written one by one, since it may not run otherwise. so
+a client that **is** allowed a command, or one that varies the target, can still turn the whole log
+over: at ten entries per second, in about an hour. that is on record (`oldest`, and "dropped" in the
+ui), but the entries are gone. export the log if you need to keep it.
+
+**the chain.** an entry is a line: a hash, a space, and json that starts with the entry's
+number. the hash is sha-256 over the hash before it, a line break, and the json (the first goes on
+from 64 zeros). a changed, missing, or moved entry breaks every hash after it.
+
+**rotation.** a segment is a file of up to 512 KiB, and 16 are kept: 8 MiB, about 30,000 entries.
+the first entry of each says which hash it goes on from (`prev`), which segment is the oldest
+that is kept (`oldest`), and the number and hash of the last entry before that one (`after`,
+`after_hash`). it is on disk before the oldest file is deleted. so the rest can still be checked,
+the ui says how many entries were dropped, and any other file that is gone counts as damage.
+an old file that cannot be deleted is no longer part of the log, and is neither shown nor exported,
+also if the log is damaged. a running app knows which segment is the oldest that is kept; after a restart
+the first entry of the newest one says it, if its hash is right. only if that very entry is damaged is
+it not known: then an older segment is asked, or else all of them are taken. that may bring up to 4
+dropped segments back, so the ui says so, and the export begins with a line (`# damaged: ...`) that does.
+it is tried again at each rotation and start; `log_undeleted` and the ui say how many are left. with
+4 of them nothing more is written, also if the newest segment has space left, so every command but
+`status` is refused. the log cannot be cleared then either: clearing begins a new chain, which turns up
+to 16 segments into old files, so it first tries to delete those that are old already, and leaves the
+log as it is if 4 are left. so the files never take more than 16 + 4 segments, however often either is
+tried, and since each try begins with deleting, both work again once that does. there is one exception:
+nothing is dropped before both
+journals have been read (see below). that takes a moment at the start. it lasts longer only while the
+saved clients cannot be read, and then no client is let in, so none can make the log grow.
+clearing reports a failure if anything of the old log is still there.
+
+**durability.** every entry is written and synced (`fsync`) by itself, before anything goes by
+it. a new segment is written beside the others, synced, renamed, and the directory is synced. if
+the app dies in the middle of an entry, the unfinished line was never reported as written: it is cut
+off at the next start, and `log_repaired` says how many bytes. there is one writer thread. it
+takes no lock of the rest of the app, so a change made on the main thread, or under the access
+lock, just hands its entry over. **saving a change does not wait for its entry** (`Storage.save`,
+`give`): the ui saves one change after the other, so a revocation would wait behind the entry of
+whatever came before it, and a crash meanwhile would bring the client back. only a command waits. so
+when the ui says that a change is made, it is saved, and its entry may still be on its way (see the
+next paragraph). exports to a file have threads of their own, and reading or clearing the log in the
+ui has another, so neither holds up the saving of a revocation.
+
+**exports that hang.** the file may be in another app or on a network, which may never answer, and
+android has no way to give up on it. each export has a copy of the whole log in memory (8 MiB, and about
+three times that while it is made) until it ends. so `AuditExport` runs at most 2 at once and keeps no line: one more is refused before the log
+is copied, and a toast says so. if both hang, there is no other export until one ends or the app is
+restarted. nothing else waits for them.
+
+**a change and its entry are saved together.** each change to a client, a mode, a grant, or the
+blocklist goes into `access.json` in the same write as a note of it, the `journal`, with a random id.
+the switches (surfaces, kill switch, approval) and the address are in a preference file, which has a
+journal of its own: the value and the note are one edit, and android replaces that file as a whole.
+a note stays until the entry is known to be in the log. so if the app dies between the two, the next
+start finds the note, looks for its id in the log, and adds the entry if it is not there, with
+`recovered` and `made_at`. the kill switch turns up to three surfaces, each with a note of its own, so
+a crash in the middle leaves some of them as they were, and the log says which. none is missing for a
+change that is on disk, and none is added twice. (one exception: a write that failed, and whose rest
+could not be cut off, may be there after all; `gap` says `uncertain` then.) the other way round is possible: a change is in force and handed to the log before it
+is saved (what takes access away, and all switches), so after a crash its entry may be there without
+the change. `app_started` then shows how the switches really are. an entry that could not be written is
+in a journal too, so it is counted in `gap`, and still comes, `recovered`, at the next start.
+
+**recovery that fails.** a start may be unable to look into the log, or to add what is missing. then each
+change that it has found in a journal stays `pending` until the log has it, or names it. this is tried
+again before every later entry, and when the audit tab is opened. until it works the log may lack a
+change that is in force, so every command but `status` is refused, a toast and the ui say so, and
+refusals and changes are still logged if they can be. a change that is known to be missing and could not
+be added is counted in `gap`, once, however often the app starts before it works (see notes); a lookup
+that failed is not, since nothing may be missing.
+
+**a journal that makes no sense.** for the clients' file that means that it is damaged, and nobody is let
+in. the preference file has no hash, but a journal that is not what mimic writes is not taken for an
+empty one. what was in it cannot be recovered, so `journal_unreadable` says that something may be missing.
+that is a change like any other, in the journal that replaces the damaged one. the start replaces it, and
+so does clearing, which fails until the replacement is known to be on disk. the switches themselves still
+count, as `app_started` shows them.
+
+**clearing and the journals.** a note may outlive its entry until something else is saved. clearing
+the log must not let the next start add it again, so `log_cleared`, the first entry of the new log,
+has the ids of all changes from before it (`retired`), and is there from the moment on that the new
+log counts. a start leaves those out. then both journals are written again without them, and only
+then is the log reported as cleared; if that fails, as with clients that cannot be read, the ui says
+that it is not cleared completely. each start also takes out what it found in the log or added to it.
+
+the user may clear the log while the app is still starting. the writer does one thing after the other,
+so it is enough that it is handed both journals before the clearing: a start hands them over before the
+clients are in force, and `Storage.afterRecovery` hands over the clearing with the monitor that
+whoever reads the clients' file has. that waits for a save that is under way, but no save waits for the
+log.
+
+**notes and rotation.** a note may stay for as long as nothing else is saved, and its entry, or the
+`log_cleared` that retires it, may be dropped meanwhile to make room. so the first entry of each new
+segment names, in `kept`, every change that the log has had, or that was retired, and that a journal may
+still have. it is on disk before anything is dropped, so the next start finds the id, however old it
+is. an id is left out only once its journal is safely on disk without it (synced, for the clients'
+file). a change that could not be written is not in `kept`: it is still to be added.
+
+**notes.** what has to outlast a restart but cannot be an entry yet is in `files/audit/notes`: damage
+that was found, how many entries were lost and since when, and how much was cut off. it is written
+before anything is done about it. the losses are totals that are never reset. `gap` and `log_repaired`
+have, in `told`, the totals that the log has told of with them (commands, events, doubts, bytes), and so
+has the first entry of each segment. what is lost and not told is the difference. so the entry settles
+the loss by itself, in one write: if the app dies right after it, or the notes cannot be written then,
+the next start reads `told` in the newest segment, and does not tell of the same loss twice.
+`log_cleared` settles all losses, and the damage too: that is noted with the number of its chain, and
+counts for no later one. (`old_lost` of a damaged log may include losses that it had told of, if its
+newest segment could not be read after a restart; and `since` may be too early if entries were lost
+while the log could not be read.)
+
+a change that could not be written stays in its journal, so every start finds it missing again. so its
+id is in the notes too (`counted`), written together with the count, and one that is there is not
+counted again. an id is dropped, when another needs the room, once no journal can have the change without
+the log having it. there is room for 150. past that a change is still counted when it is made, but a later
+start cannot tell whether it was (`crowded`): it counts none that it does not know, and `gap` says
+`uncertain`, once.
+
+the file has two slots of 4 KiB with a hash each, overwritten in turn, so it needs no new space when the disk is full. a file system
+that never overwrites in place (f2fs, which many phones use) may refuse even that. the notes are
+then only in memory, and lost if the app dies before there is space again: what was lost may then not be
+counted, or a change be counted again that the log had told of meanwhile.
+
+**if an entry cannot be written**, commands **fail closed**, and what the user does fails open:
+
+- a command that is allowed or approved is on disk before it runs. if that fails, or takes more than
+  5 seconds, it does not run, the client gets `audit_unavailable`, and an approval is not
+  remembered. writing takes a while, so the decision is made once more after it, and over intents
+  no command of any kind starts once the broadcast window is over (`expired`). an approval is
+  remembered in the same step that lets its command through, which looks at the time first: so one
+  that comes too late leaves no grant, though the log has it as `approved` and then `expired`. a
+  gesture needs more time than that, and may turn out too late only after this step. the approval is
+  not in force until it is saved, which is after the command, so it is withdrawn instead
+  (`Permissions.withdraw`): it is not saved, not listed as failed, and cannot be retried. a scroll that
+  has moved at least once, or a command that failed for another reason, keeps its approval. all this
+  is so that nothing that needs permission runs unrecorded: otherwise a client
+  could fill the disk, and then act without a trace. the price is that a full disk or a damaged log stops all commands but `status`, which
+  can be put right only at the device. a toast says so.
+- `status` is the one command that runs without an entry. it needs no permission, gives nothing of the
+  screen or the apps away, and a client needs it to see what is wrong. it is logged if possible.
+- a refusal, revoking, blocking, the kill switch, and everything else in the
+  ui goes ahead. a broken log must not keep the user from taking access away. a denial that the user
+  remembers at a prompt is in force, and saved, before its entry is waited for: only the answer to the
+  client waits, so neither a slow log nor a revocation meanwhile can lose it. pairing goes
+  ahead too: the new client cannot run anything but `status` unrecorded either. such entries are counted, and a
+  `gap` entry comes before the next one that can be written: `lost` in all, of which
+  `commands_not_run` (admissions that failed, so nothing happened) and `events` (which did happen),
+  and the time of the first (`since`). `uncertain` means that some of them may be in the log after
+  all, or that some may not be counted: a write failed, and what it left could not be cut off, or
+  there were too many missing changes to remember each (see notes).
+
+a log that is found damaged is not written to any more, which would hide the damage, so every command
+but `status` is refused until the user clears it. that is remembered over restarts, even if the files look whole
+by then. all of it is checked before the first entry after a start, and whenever the audit tab is
+opened. while the app runs it also knows where the log ended, and before each entry it checks the
+length of the newest file, so entries cut off meanwhile are noticed. if that file is full, this comes
+before the next one is begun. a change that keeps the length, or one to an older file, shows only when
+all of it is checked.
+
+**who can get at it.** there is no command, route, or tool for it. the audit tab shows the last 200
+entries and the state of the chain. "export log" writes all of it to a file that the user picks.
+there is no share sheet: it previews the text in a window of another app, where a client may read
+it. "clear log" asks first. it starts a new chain, whose first entry, `log_cleared`, says
+whether the old one was whole, its last number and hash, and which changes are not to come back (see
+above); only then the old files are deleted.
+on mimic's own screen the log is masked like a password for clients, and the window is
+`FLAG_SECURE` while the tab is open.
+
+**what the chain does not prove.** the hash has no key, so whoever can write the app's private files
+(root, or the app itself if it is taken over) can make up a whole new chain, and cutting off the
+newest entries, or deleting the whole directory while the app is not running, leaves a chain that is
+whole. comparing with an earlier export, or a last hash noted from the ui, shows all three. the notes
+can be changed in the same way.
+
+**not measured yet**: how long the sync before each command takes on a real phone, and what a busy
+client's entries (up to ten syncs per second) mean for the wear of its flash.
+
+## request limits
+
+the numbers are in `Host` and `Defaults`.
+
+| limit | value | answer |
+|---|---|---|
+| the request line and all headers together / headers | 32 KiB / 100 | 400 |
+| the body | 1 MiB | 400 |
+| the body for `/pair` / its fields, none nested | 4 KiB / 8 | 400 |
+| the label of a client that pairs, over http and intents | 64 characters | 400, or a failed result |
+| a request comes in: without a byte / in all | 5 s / 10 s | 408 |
+| a response is taken by the client | 30 s | closed |
+| requests served at once, and in line for that | 6, and 12 for up to 10 s | 503, or closed if too many do not fit |
+| requests of one client in progress | 3 | 429 |
+| connections from one vpn address | 4 | 429 |
+| requests of one client, over all surfaces | 10/s, 40 at once | 429, or a failed result over intents |
+| requests without a valid token, by address | 10/s, 40 at once | 429 |
+| broadcasts in line | 16 | a failed result |
+
+- the time for reading starts when a worker begins to read, and ends with the last byte of the
+  request. **waiting for the user's answer is not part of it**: that has its own 120 s
+  (`PROMPT_TIMEOUT_HTTP_MS`).
+- rest and mcp share the server, so all of it holds for both. intents have no connections: there
+  the rate, the line, and the broadcast window apply.
+- a client that waits for approvals holds 3 of the 6 workers at most. two clients that do so can
+  still take all of them for up to 120 s; others get a 503 then, after 10 s in line. that is on a
+  timer, and does not wait for a worker. the timer may be late (the device was asleep, or is very busy),
+  so a worker looks at the clock as well before it begins: nothing is served after its 10 s.
+- those 503s have threads of their own, as many as there are places in line, so they are sent also while
+  the server is flooded. a connection for which there is no place in line shares 4 threads, and 16
+  places to wait for those, with all others like it. beyond that it is closed **without an answer**.
+- one vpn address has 4 connections at most, with or without a token, so 2 workers are always left
+  to other peers. two hostile peers together can still take all of them.
+- the size limits apply before the token is checked, and so does the memory they allow: for 6 workers,
+  32 KiB of head and 1 MiB of body each, about twice that while a body is decoded. it is not parsed
+  before that: json can take many times its size in memory. the one exception is `/pair`, with its
+  own limits, which are checked before there is room made for the body.
+- the rate of clients and that of addresses are counted apart. at most 256 addresses are kept track
+  of, and more are refused for a while; no number of them can take the place of a client.
+- 429 and 503 come with `Retry-After: 1`. for connections that are turned away without being read, they
+  are sent by those other threads, so neither the thread that accepts nor a worker waits for them.
+- all apps on the device share the loopback address, so connections from it are not limited one by
+  one, and requests without a token are counted together. a hostile app on the device can
+  therefore still get in the way of others, by keeping the workers busy with half requests, or by
+  using up the rate for pairing. it cannot use up the rate of a client. android does not say who
+  sent a broadcast, so the same goes for the line of broadcasts.
 
 ## clients
 
