@@ -1,0 +1,56 @@
+# test, lint and build the debug apk for every push and pull request to main and
+# the hardening branches. nothing here is signed with the release key or
+# published: that is release.yml, which runs only for a vX.Y.Z tag. this workflow
+# must not use secrets, as it also runs code from pull requests.
+#
+# the toolchain setup is the same as in release.yml: the jdk and gradle come from
+# mise.toml, and the android sdk is the runner's, through local.properties.
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "hardening/**"
+  pull_request:
+    branches:
+      - main
+      - "hardening/**"
+
+permissions:
+  contents: read
+
+env:
+  MISE_AUTO_INSTALL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: point the build at the runner's android sdk
+        # local.properties takes precedence over the ANDROID_HOME that mise.toml
+        # sets, which does not exist here (see release.yml).
+        run: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          sdkmanager="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" "platforms;android-34" "build-tools;35.0.0"
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: java gradle
+      # make runs ./gradlew if there is one, and otherwise the gradle from mise.
+      # the e2e suite needs a device, so it cannot run here.
+      - name: test
+        run: make test
+      - name: lint
+        run: make lint
+      - name: build debug apk
+        run: make build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mimic-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
