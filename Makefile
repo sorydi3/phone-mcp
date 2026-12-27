@@ -8,7 +8,7 @@ LEVEL ?= minor
 VERSION ?=
 BUILD ?=
 
-.PHONY: all build release bump install uninstall test test-e2e precommit lint check-release check-brand media clean clean-intermediates wrapper
+.PHONY: all build release bump install uninstall test test-e2e precommit lint check-release check-brand check-access media clean clean-intermediates wrapper
 
 all: build
 
@@ -39,7 +39,10 @@ check-release:
 check-brand:
 	$(PYTHON) tests/check_brand_media.py
 
-test: check-release check-brand
+check-access:
+	$(PYTHON) tests/check_access.py
+
+test: check-release check-brand check-access
 
 lint:
 	$(GRADLE) lintDebug

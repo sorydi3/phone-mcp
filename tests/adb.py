@@ -172,6 +172,21 @@ def find_scrolling(needle):
     return None
 
 
+def tap_button(text):
+    """scroll down to the button with exactly this text and tap it: a message in the ui
+    may have the same words in it."""
+    w, h = screen_size()
+    for _ in range(12):
+        for n in ui().iter("node"):
+            if (n.get("class") or "").endswith("Button") and (n.get("text") or "").strip().lower() == text.lower():
+                _, t, _, b = map(int, re.findall(r"\d+", n.get("bounds")))
+                if 0 <= (t + b) // 2 <= h - 120:
+                    return tap_node(n)
+        shell("input", "swipe", str(w // 2), str(int(h * 0.7)), str(w // 2), str(int(h * 0.3)), "150")
+        time.sleep(0.3)
+    raise AssertionError(f"button not found: {text}")
+
+
 def ensure_switch(label, desired=True):
     node = find_scrolling(label)
     assert node is not None, f"switch not found: {label}"
@@ -206,6 +221,12 @@ def reveal_token():
     # suite never triggers an on-device prompt that would need a manual tap.
     _make_lone_client_allow_all()
     return m.group(1)
+
+
+def shown_token():
+    """the legacy token that the ui shows, or None."""
+    m = _TOKEN_RE.search(_creds_text())
+    return m.group(1) if m else None
 
 
 def _creds_text():
@@ -248,6 +269,12 @@ def start_pairing():
     """open a pairing window in the ui and return the one-time code."""
     select_tab("clients")
     scroll_top()
+    return tap_start_pairing()
+
+
+def tap_start_pairing():
+    """the same, with the top of the clients tab already showing: opening the tab may
+    pause the activity, or start a new one."""
     tap_node(node_with(ui(), "start pairing"))
     creds = node_with(ui(), "pairing code")
     text = creds.get("text") if creds is not None else ""
@@ -424,6 +451,29 @@ def hook(op, **extras):
     resp = _am_broadcast(["-n", HOOKS], {"op": op, **extras})
     assert resp is not None and resp["ok"], f"test hook {op} failed: {resp}"
     return resp["data"]
+
+
+def hook_then_die(op, **extras):
+    """run a hook and kill the app the moment it reports success, then bring the app
+    back. whatever the hook had not written to disk by then is gone."""
+    before = app_pid()
+    assert before
+    # an answer means that the hook failed, and the app was not killed.
+    resp = _am_broadcast(["-n", HOOKS], {"op": op, "die": "true", **extras})
+    assert resp is None, f"test hook {op} failed: {resp}"
+    # android leaves an accessibility service that died alone until it is switched off
+    # and on again.
+    others = [s for s in shell("settings", "get", "secure", "enabled_accessibility_services").strip().split(":")
+              if s not in ("", "null", SERVICE)]
+    if others:
+        shell("settings", "put", "secure", "enabled_accessibility_services", ":".join(others))
+    else:
+        shell("settings", "delete", "secure", "enabled_accessibility_services")
+    time.sleep(1.0)
+    enable_accessibility()
+    launch()
+    wait_http()
+    assert app_pid() not in ("", before), "the app was not killed"
 
 
 def set_surface(name, value):

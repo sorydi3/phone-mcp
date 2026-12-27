@@ -156,6 +156,8 @@ discover and launch apps:
   mimic launch --action ACTION [--uri URI] [--package PKG]
   mimic launch --uri URI                open a uri (ACTION_VIEW)
                   (launch --wait [--timeout S] returns {"launched":true,"foreground":bool})
+                  (--package with --component must name the same app; an --action/--uri
+                  that several apps handle, with no default, needs --package)
 
 screenshot (LAST RESORT -- see below):
   mimic screenshot [PATH] [--format png|jpeg] [--quality 1-100] [--scale 0-1]

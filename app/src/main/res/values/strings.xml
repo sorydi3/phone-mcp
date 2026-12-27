@@ -23,6 +23,19 @@
     <string name="clients_title">paired clients</string>
     <string name="no_clients">no clients yet. start pairing, or reveal a legacy token for manual config.</string>
     <string name="client_row_fmt">%1$s  -  %2$s  (%3$s)</string>
+    <string name="loading">reading the saved clients…</string>
+    <string name="not_saved">not saved: a change is in force now, but is not safely in storage, so a restart may undo it. free some space, then save again.</string>
+    <string name="old_format">clients saved in an old format were found. they are not imported, so every client is rejected. to delete them and start over, tap \"revoke all\", or add a client. every client has to be paired again.</string>
+    <string name="unreadable">the saved clients could not be read, so every client is rejected. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add a client.</string>
+    <string name="storage_problem_toast">mimic has a problem with its saved clients. see its clients tab.</string>
+    <string name="not_saved_client">not saved: client %1$s was not added. free some space, then pair it, or reveal a token, again.</string>
+    <string name="not_saved_mode">not saved: client %1$s was not set to allow_all, and still asks.</string>
+    <string name="not_saved_allow">not saved: your answer to allow client %1$s: %2$s %3$s. you will be asked again.</string>
+    <string name="not_saved_undeny">not saved: client %1$s is still denied: %2$s %3$s.</string>
+    <string name="not_saved_toast">mimic could not save this change. see its clients tab.</string>
+    <string name="not_synced_toast">mimic made this change, but it is not safely in storage: a power loss may undo it. see its clients tab.</string>
+    <string name="retry_save">save again</string>
+    <string name="dismiss_not_saved">dismiss</string>
     <string name="revoke">revoke</string>
     <string name="revoke_desc">revoke %1$s</string>
 

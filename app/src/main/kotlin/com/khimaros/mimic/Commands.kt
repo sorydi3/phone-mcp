@@ -3,6 +3,7 @@ package com.khimaros.mimic
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
@@ -34,12 +35,12 @@ object Commands {
     // run a short-named command (see Cmd). `get` resolves named arguments to
     // strings (intent extras, query params, json fields). bad arguments come back as
     // a failed Result, including ones android refuses (an overlong gesture is an
-    // IllegalStateException). an interrupt is not caught: it means stop.
+    // IllegalStateException). an interrupt is not caught: it means stop. launch is not
+    // here: it runs only on the target it was authorized for (see runGuarded).
     fun run(ctx: Context, action: String, get: (String) -> String?): Result = try {
         when (action) {
             Cmd.STATUS -> ok(status(ctx))
             Cmd.PACKAGES -> packages(ctx, get)   // package listing does not need the mimic service
-            Cmd.LAUNCH -> launch(ctx, get)       // launching does not need the mimic service
             else -> withService { service -> dispatch(service, action, get) }
         }
     } catch (e: RuntimeException) {
@@ -55,6 +56,9 @@ object Commands {
     // token was matched. if the request or its client was revoked by then, this throws
     // Access.Revoked and nothing runs. a command already admitted counts as started.
     // permit must be the client's own (see Access.Permit.forClient).
+    //
+    // a launch is resolved once, here. the app it resolves to is the one that is
+    // authorized, shown in the prompt, remembered, and started.
     fun runGuarded(
         ctx: Context,
         action: String,
@@ -68,16 +72,24 @@ object Commands {
             permit.check()
             return run(ctx, action, get)
         }
-        val target = targetOf(get, cls)  // asks android, so before the commit
+        // both ask android, so before the commit.
+        val launch = try {
+            if (action == Cmd.LAUNCH) resolveLaunch(ctx, get) else null
+        } catch (e: RuntimeException) {
+            permit.check()
+            return fail(e.message ?: "bad arguments")
+        }
+        val target = launch?.target ?: targetOf(cls)
+        val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get) }
         val decision = permit.commit {
             val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
             if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
             else Permissions.decision(ctx, client.id, client.mode, cls, target)
         }
         return when (decision) {
-            Permissions.Decision.ALLOW -> run(ctx, action, get)
+            Permissions.Decision.ALLOW -> admitted()
             Permissions.Decision.DENY -> denied(cls, target)
-            Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit) { run(ctx, action, get) }
+            Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit, admitted)
         }
     }
 
@@ -92,25 +104,31 @@ object Commands {
             ?: return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
         // remembering the answer and admitting the command are one step, so a revoked
         // request or client gets neither: no grant is left behind for a command that was
-        // refused.
-        permit.commit {
-            if (outcome.scope != Permissions.Scope.ONCE) {
+        // refused. an approval admits only this command until it is saved: others that
+        // it would cover still ask, since the save may fail.
+        val answer = permit.commit {
+            if (outcome.scope == Permissions.Scope.ONCE) {
+                null
+            } else {
                 val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
                 Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
             }
         }
-        return if (outcome.allowed) admitted() else denied(cls, target)
+        // saved after the command, so that the disk does not come between admitting it
+        // and starting it, but before the client hears anything.
+        try {
+            return if (outcome.allowed) admitted() else denied(cls, target)
+        } finally {
+            if (answer != null) Permissions.saveAnswer(ctx, answer)
+        }
     }
 
     private fun denied(cls: String, target: String): Result =
         fail("permission_denied: not allowed to ${ActionClass.verb(cls)} ${targetLabel(target)}")
 
-    // the app a request acts on: the launched package for launch, the foreground
-    // app for screen reads and input, all apps for the package listing.
-    private fun targetOf(get: (String) -> String?, cls: String): String = when (cls) {
-        ActionClass.LAUNCH -> get(Extras.PACKAGE)
-            ?: get(Extras.COMPONENT)?.substringBefore('/')?.takeIf { it.isNotEmpty() }
-            ?: "(intent)"
+    // the app a request other than launch acts on: the foreground app for screen reads
+    // and input, all apps for the package listing.
+    private fun targetOf(cls: String): String = when (cls) {
         ActionClass.PACKAGES -> Permissions.TARGET_ANY
         else -> MimicService.instance?.activeRoot()?.packageName?.toString() ?: "(screen)"
     }
@@ -363,36 +381,68 @@ object Commands {
         return prev[b.length]
     }
 
-    // start an activity by package (its launcher), explicit component, or
-    // action/uri. uses the mimic service context when available. note: android
-    // background-activity-launch rules may block this unless the app is
-    // foreground-recent; the screen must be unlocked.
-    private fun launch(ctx: Context, get: (String) -> String?): Result {
-        val component = get(Extras.COMPONENT)
-        val action = get(Extras.ACTION)
-        val uri = get(Extras.URI)
-        val pkg = get(Extras.PACKAGE)
-        val intent = when {
-            component != null -> Intent().setComponent(
-                ComponentName.unflattenFromString(component) ?: return fail("bad component: $component"))
-            action != null -> Intent(action).also { i -> uri?.let { i.data = Uri.parse(it) }; pkg?.let { i.setPackage(it) } }
-            uri != null -> Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-            pkg != null -> ctx.packageManager.getLaunchIntentForPackage(pkg)
-                ?: return fail("no launch intent for package: $pkg")
-            else -> return fail("launch needs one of: package, component, action, uri")
+    // what a launch will start, and the package to authorize it as. the intent can only
+    // start an activity of that package. without an intent there is nothing to start, and
+    // problem says why; that is reported only once authorized, since it can tell which
+    // apps are installed.
+    private class Launch(val target: String, val intent: Intent?, val problem: String? = null)
+
+    // work out a launch from its arguments: a package (its launcher), an explicit
+    // component, or an action/uri, within the package if one is given. throws on
+    // arguments that make no sense, a component outside the given package among them.
+    private fun resolveLaunch(ctx: Context, get: (String) -> String?): Launch {
+        val arg = { k: String -> get(k)?.ifEmpty { null } }
+        val pkg = arg(Extras.PACKAGE)
+        val component = arg(Extras.COMPONENT)?.let {
+            ComponentName.unflattenFromString(it) ?: throw IllegalArgumentException("bad component: $it")
         }
+        val action = arg(Extras.ACTION)
+        val uri = arg(Extras.URI)
+        // as a target, "*" would mean every app.
+        if (pkg == Permissions.TARGET_ANY || component?.packageName == Permissions.TARGET_ANY)
+            throw IllegalArgumentException("bad package: ${Permissions.TARGET_ANY}")
+        if (pkg != null && component != null && pkg != component.packageName)
+            throw IllegalArgumentException("package $pkg does not match component ${component.flattenToShortString()}")
+        return when {
+            component != null -> Launch(component.packageName, Intent().setComponent(component))
+            action != null || uri != null -> {
+                val intent = Intent(action ?: Intent.ACTION_VIEW)
+                uri?.let { intent.data = Uri.parse(it) }
+                if (pkg != null) Launch(pkg, intent.setPackage(pkg)) else resolveImplicit(ctx, intent)
+            }
+            pkg != null -> ctx.packageManager.getLaunchIntentForPackage(pkg)?.let { Launch(pkg, it) }
+                ?: Launch(pkg, null, "no launch intent for package: $pkg")
+            else -> throw IllegalArgumentException("launch needs one of: package, component, action, uri")
+        }
+    }
+
+    // pin an intent that names no app to the activity android would start for it now. if
+    // several apps match and none is the default, android gives its own chooser, which is
+    // not among the matches: what would start is then unknown, so nothing is.
+    private fun resolveImplicit(ctx: Context, intent: Intent): Launch {
+        val pm = ctx.packageManager
+        val found = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
+            ?.let { ComponentName(it.packageName, it.name) }
+        val matches = pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            .map { ComponentName(it.activityInfo.packageName, it.activityInfo.name) }
+        if (found == null || found !in matches)
+            return Launch("(intent)", null, "no single app to launch for this; name one with package")
+        return Launch(found.packageName, intent.setComponent(found))
+    }
+
+    // start what was resolved. uses the mimic service context when available, and does
+    // not need it otherwise. note: android background-activity-launch rules may block
+    // this unless the app is foreground-recent; the screen must be unlocked.
+    private fun start(ctx: Context, launch: Launch, get: (String) -> String?): Result {
+        val intent = launch.intent ?: return fail(launch.problem ?: "nothing to launch")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             (MimicService.instance ?: ctx).startActivity(intent)
-            // --wait: block until the launched app owns the active window (only
-            // possible when the target package is known).
+            val launched = JSONObject().put("launched", true)
+            // --wait: block until the launched app owns the active window.
             val wantWait = get(Extras.WAIT).let { it == "true" || it == "1" }
-            val targetPkg = pkg ?: component?.substringBefore('/')?.takeIf { it.isNotEmpty() }
-            if (wantWait && targetPkg != null) {
-                ok(JSONObject().put("launched", true).put("foreground", waitForeground(targetPkg, waitTimeoutMs(get))))
-            } else {
-                ok(JSONObject().put("launched", true))
-            }
+            if (wantWait) launched.put("foreground", waitForeground(launch.target, waitTimeoutMs(get)))
+            ok(launched)
         } catch (e: Exception) {
             fail("launch failed: ${e.message}")
         }

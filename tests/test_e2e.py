@@ -1054,6 +1054,705 @@ def test_intents_off_and_on_revokes_its_pending_approval(approval_on, token):
     assert adb.rules(ask_id) == []
 
 
+# ---- a change is on disk before it is reported as done ----
+# the app is killed by SIGKILL the moment the change returns, so one that is still on its
+# way to the disk is lost. (clearing everything would end the session's token too, so
+# that is only checked in the source, by check_access.py.)
+
+SETTINGS = "com.android.settings"
+SETTINGS_ACTION = "android.settings.SETTINGS"
+
+
+def test_revocation_survives_a_crash(token):
+    gone_token, gone_id = _ask_client("crashclient")
+    kept_token, _ = _ask_client("keptclient")
+    adb.hook("grant", id=gone_id, **{"class": "launch"}, target=SETTINGS, allow="true")
+    assert adb.http("POST", "/v1/status", gone_token)[0] == 200
+    before = _status(token)["tokens"]
+    adb.hook_then_die("revoke", id=gone_id)
+    assert adb.http("POST", "/v1/status", gone_token)[0] == 401
+    assert adb.rules(gone_id) == []
+    # the control: only that client is gone.
+    assert adb.http("POST", "/v1/status", kept_token)[0] == 200
+    assert _status(token)["tokens"] == before - 1
+
+
+def test_new_client_survives_a_crash(token):
+    before = _status(token)["tokens"]
+    adb.hook_then_die("late_pair", revoke="none", code=adb.start_pairing())
+    assert _status(token)["tokens"] == before + 1
+    adb.hook_then_die("mint")
+    assert _status(token)["tokens"] == before + 2
+
+
+def test_mode_and_grant_changes_survive_a_crash(token):
+    _, client_id = _ask_client("modeclient")
+    adb.hook_then_die("set_mode", id=client_id, mode="allow_all")
+    assert adb.hook("mode", id=client_id) == {"mode": "allow_all"}
+    adb.hook_then_die("set_mode", id=client_id, mode="ask")
+    assert adb.hook("mode", id=client_id) == {"mode": "ask"}
+    adb.hook_then_die("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="true")
+    assert adb.rules(client_id) == [f"true launch {SETTINGS}"]
+    adb.hook_then_die("revoke_grants", id=client_id)
+    assert adb.rules(client_id) == []
+
+
+def _hook_fails_to_save(op, **extras):
+    resp = adb._am_broadcast(["-n", adb.HOOKS], {"op": op, **extras})
+    assert resp is not None and resp["ok"] is False and "NotSaved" in resp["error"], resp
+
+
+def test_change_that_cannot_be_saved_is_not_reported_as_done(token):
+    client_token, client_id = _ask_client("unsavedclient")
+    other_token, other_id = _ask_client("otherclient")
+    before = _status(token)["tokens"]
+    code = adb.start_pairing()
+    try:
+        adb.hook("break_storage", value="true")
+        # what gives access is taken back.
+        _hook_fails_to_save("mint")
+        assert adb.http_pair(code)[0] == 500
+        assert _status(token)["tokens"] == before
+        _hook_fails_to_save("set_mode", id=other_id, mode="allow_all")
+        assert adb.hook("mode", id=other_id) == {"mode": "ask"}
+        # what takes it away is in force all the same.
+        _hook_fails_to_save("revoke", id=client_id)
+        assert adb.http("POST", "/v1/status", client_token)[0] == 401
+        # the two clients and the mode that were not made are listed besides.
+        assert adb.hook("unsaved") == {"unsaved": True, "failures": 3}
+        adb.recreate()
+        adb.select_tab("clients")
+        assert adb.find_scrolling("not saved") is not None, "the ui does not say so"
+    finally:
+        adb.hook("break_storage", value="false")
+    # trying again saves it, though the client is already gone from memory.
+    adb.hook_then_die("revoke", id=client_id)
+    assert adb.hook("unsaved") == SAVED
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    assert adb.http("POST", "/v1/status", other_token)[0] == 200
+
+
+SAVED = {"unsaved": False, "failures": 0}
+
+
+def _denied_client(label):
+    """a client that may do anything but launch settings; returns (token, id)."""
+    client_token, client_id = _ask_client(label)
+    adb.hook("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="false")
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    return client_token, client_id
+
+
+# the steps of replacing the one file (StateFile): write the new one beside it, put that in
+# its place, make sure of the name. a restart finds all of the old state or all of the new.
+
+@pytest.mark.parametrize("change, fails", [
+    ("revoke", "PREPARE"), ("revoke", "LAND"), ("revoke", "SYNC"),
+    # with SYNC this would revoke the session's token too.
+    ("clear", "PREPARE"), ("clear", "LAND"),
+])
+def test_unsaved_revocation_is_undone_whole_or_not_at_all(approval_on, token, change, fails):
+    # a client is revoked, another is denied something, neither is reported as saved, and the
+    # app dies. until the new file is in place, the client is back, as the user was warned,
+    # and exactly as it was: without its denial it could do more than before. after that,
+    # both changes are there.
+    client_token, client_id = _denied_client("wholeclient")
+    _, other_id = _ask_client("otherclient")
+    adb.hook_then_die("unsaved_revocation", change=change, id=client_id, other=other_id, fails=fails)
+    if fails == "SYNC":
+        assert adb.http("POST", "/v1/status", client_token)[0] == 401
+        assert adb.rules(client_id) == []
+        assert adb.rules(other_id) == ["false launch other.app"]
+        return
+    assert adb.hook("mode", id=client_id) == {"mode": "allow_all"}
+    assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
+    s, b = adb.http("POST", "/v1/launch", client_token, {"package": SETTINGS})
+    assert s == 200 and b["ok"] is False and "permission_denied" in b["error"], b
+    assert adb.rules(other_id) == []
+    # the control: once it is saved, the client and its denial go for good.
+    adb.hook_then_die("revoke", id=client_id)
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    assert adb.rules(client_id) == []
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+@pytest.mark.parametrize("change, before", [("allow_all", "ASK"), ("approve", "ASK"), ("drop_denial", "DENY")])
+@pytest.mark.parametrize("fails", ["", "PREPARE", "LAND", "SYNC"])
+def test_access_is_given_only_once_it_is_saved(token, change, before, fails):
+    # "during" is what another request would get after each step, before the app knows how
+    # it went. fails: the step that fails, or none, which is the control.
+    _, client_id = (_denied_client if change == "drop_denial" else _ask_client)("offerclient")
+    made = fails in ("", "SYNC")  # the new file is in place, so a restart would find it
+    try:
+        result = adb.hook("offered", change=change, id=client_id, target=SETTINGS, fails=fails)
+        assert result["during"] and set(result["during"]) == {before}, result
+        assert result["after"] == ("ALLOW" if made else before), result
+        # if the change was not made the file is as it was, so nothing is unsaved, but the
+        # user still has to be told.
+        assert result["failures"] == (0 if made else 1), result
+        assert result["unsaved"] is (fails == "SYNC"), result
+        # it is made, but a power loss could undo it: the user is told at once, and once.
+        assert result["warnings"] == (1 if fails == "SYNC" else 0), result
+        if fails:
+            adb.hook("retry")  # storage works again
+            assert adb.hook("unsaved") == SAVED
+            assert adb.hook("mode", id=client_id) == {"mode": "ask" if change == "approve" else "allow_all"}
+            assert adb.rules(client_id) == ([f"true launch {SETTINGS}"] if change == "approve" else [])
+    finally:
+        adb.hook("revoke", id=client_id)  # which also drops what failed for it
+    assert adb.hook("unsaved") == SAVED
+
+
+def test_revoking_an_approval_never_drops_a_denial_with_it(token):
+    # the ids of two denials come out as those of approvals at first. if they were kept,
+    # revoking the approval would drop the denial too, at once and before it is saved.
+    _, client_id = _ask_client("collisionclient")
+    ids = adb.hook("colliding_ids", id=client_id)
+    assert set(ids) == {"approved.app", "denied.app", "offered.app", "refused.app"}, ids
+    assert len(set(ids.values())) == 4, ids
+    for app in ("approved.app", "offered.app"):
+        assert adb.hook("revoke_grant", id=client_id, rule=ids[app]) == {"found": True}
+    denials = ["false launch denied.app", "false launch refused.app"]
+    assert sorted(adb.rules(client_id)) == denials
+    adb.hook_then_die("unsaved")
+    assert sorted(adb.rules(client_id)) == denials
+    # the control: a denial does go by its own id.
+    adb.hook("revoke_grant", id=client_id, rule=ids["denied.app"])
+    assert adb.rules(client_id) == ["false launch refused.app"]
+    adb.hook("revoke", id=client_id)
+
+
+def test_client_ids_are_never_given_out_twice(token):
+    # the ids of new clients first come out as that of a client that was there at the start
+    # and is revoked since, of one in force, and of one still being saved.
+    _, gone_id = _ask_client("goneclient")
+    assert len(gone_id) == 32, gone_id  # clients must not rely on this
+    adb.hook_then_die("unsaved")
+    made = adb.hook("colliding_clients", id=gone_id)
+    assert set(made) == {"afterrevoked", "besidesaved", "offered", "besideoffered"}, made
+    ids = [c["id"] for c in made.values()]
+    assert len({gone_id, *ids}) == 5, made
+    # so revoking one leaves the others alone.
+    for label in list(made):
+        client = made.pop(label)
+        assert adb.hook("revoke", id=client["id"]) == {"found": True}
+        assert adb.http("POST", "/v1/status", client["token"])[0] == 401
+        for other in made.values():
+            assert adb.http("POST", "/v1/status", other["token"])[0] == 200
+
+
+def test_new_client_does_not_take_the_id_of_a_recovered_one(token):
+    # the file cannot be read at the start. "save again" reads it, but before its clients are
+    # in force a new one is given the id of one of them, which is not known to be taken yet.
+    client_token, client_id = _denied_client("recoveredclient")
+    before = adb.hook("clients")["ids"]
+    assert before.count(client_id) == 1
+    adb.hook_then_die("damage", how="cut")
+    try:
+        assert adb.hook("storage")["problem"] == "UNREADABLE"
+        result = adb.hook("colliding_recovery", id=client_id)
+        # the new client fails before anything is written, and the user is told.
+        assert result == {"recovered": True, "result": "failed", "written": 0, "failures": 1}
+        for _ in range(2):  # the second time after a restart, so also on disk
+            assert adb.hook("clients")["ids"] == before
+            assert adb.hook("storage") == _storage()
+            assert adb.http("POST", "/v1/status", client_token)[0] == 200
+            assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
+            adb.hook_then_die("unsaved")
+        # the control: another new client is made as usual.
+        new_id = adb.hook("mint")["id"]
+        assert adb.hook("clients")["ids"] == [*before, new_id]
+        adb.hook("revoke", id=new_id)
+    finally:
+        if adb.hook("storage")["problem"] == "UNREADABLE":
+            adb.hook_then_die("repair")
+        # by id, so if this test fails, a duplicate goes too and does not break the others.
+        adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("by", ["legacy", "pair"])
+@pytest.mark.parametrize("during", ["", "PREPARE", "LAND"])
+def test_new_client_cancelled_while_it_is_saved_gets_no_token(token, by, during):
+    # "revoke all" comes after a step of saving the new client, or not at all (the control).
+    # it takes the session's own token too, so that is put back at the end.
+    adb.hook_then_die("old_format", how="whole", beside="true")
+    try:
+        made = not during
+        result = adb.hook("cancelled_mint", by=by, during=during)
+        # cancelled is not failed: there is nothing to tell the user, or to save again.
+        assert result == {"minted": made, "valid": made, "failures": 0}
+        assert adb.http("POST", "/v1/status", token)[0] == (200 if made else 401)
+        assert adb.hook("unsaved") == SAVED
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+@pytest.mark.parametrize("change, before", [("allow_all", "ask"), ("approve", "ask"), ("drop_denial", "allow_all")])
+@pytest.mark.parametrize("fails", ["PREPARE", "LAND"])
+def test_access_that_was_not_saved_is_not_there_after_a_restart(token, change, before, fails):
+    # there is nothing to put back after a failure, so nothing that can fail in turn.
+    _, client_id = (_denied_client if change == "drop_denial" else _ask_client)("failedclient")
+    denials = [f"false launch {SETTINGS}"] if change == "drop_denial" else []
+    adb.hook_then_die("offered", change=change, id=client_id, target=SETTINGS, fails=fails)
+    assert adb.hook("mode", id=client_id) == {"mode": before}
+    assert adb.rules(client_id) == denials
+
+
+@pytest.mark.parametrize("denied", [SETTINGS, "*"], ids=["same_app", "all_apps"])
+@pytest.mark.parametrize("again", ["false", "true"], ids=["first_save", "save_again"])
+@pytest.mark.parametrize("during", ["PREPARE", "LAND"])
+def test_later_denial_beats_an_approval_being_saved(token, denied, again, during):
+    # an approval for one app outranks a denial for all of them, so it must not come into
+    # force, or be left on disk, after such a denial.
+    _, client_id = _ask_client("overruledclient")
+    adb.hook_then_die("overruled", id=client_id, target=SETTINGS, denied=denied, again=again, during=during)
+    assert adb.rules(client_id) == [f"false launch {denied}"]
+
+
+def test_denial_for_all_apps_cancels_failed_approvals_it_covers(token):
+    _, client_id = _ask_client("coveredclient")
+    _, other_id = _ask_client("uncoveredclient")
+    try:
+        for i in (client_id, other_id):
+            adb.hook("offered", change="approve", id=i, target=SETTINGS, fails="PREPARE")
+        assert adb.hook("unsaved") == {"unsaved": False, "failures": 2}
+        # the control: a denial for another kind of action covers neither.
+        adb.hook("grant", id=client_id, **{"class": "read"}, target="*", allow="false")
+        assert adb.hook("unsaved")["failures"] == 2
+        adb.hook("grant", id=client_id, **{"class": "launch"}, target="*", allow="false")
+        assert adb.hook("unsaved")["failures"] == 1
+        adb.hook_then_die("retry")
+        assert adb.rules(client_id) == ["false read *", "false launch *"]
+        assert adb.rules(other_id) == [f"true launch {SETTINGS}"]
+    finally:
+        for i in (client_id, other_id):
+            adb.hook("revoke", id=i)  # which also drops what failed for it
+
+
+@pytest.mark.parametrize("during, breaks, reported", [
+    ("PREPARE", "false", {"allowed": True, "denied": True}),  # the controls
+    ("LAND", "false", {"allowed": True, "denied": True}),
+    ("PREPARE", "true", {"allowed": False, "denied": False}),
+    ("LAND", "true", {"allowed": True, "denied": False}),
+])
+def test_denial_while_allow_all_is_saved(token, during, breaks, reported):
+    # a denial comes while allow-all is being saved, and then storage breaks. before the new
+    # file is in place, allow-all is not made, and a restart does not find it. after that,
+    # allow-all is made, and the denial is a later change that is reported as not saved. a
+    # restart always finds what was reported as saved, and nothing else.
+    _, client_id = _ask_client("meanwhileclient")
+    args = {"id": client_id, "target": SETTINGS, "during": during, "breaks": breaks}
+    # the denial is in force in any case.
+    assert adb.hook("denied_meanwhile", **args) == {**reported, "after": "DENY"}
+    adb.hook_then_die("unsaved")
+    assert adb.hook("mode", id=client_id) == {"mode": "allow_all" if reported["allowed"] else "ask"}
+    assert adb.rules(client_id) == ([f"false launch {SETTINGS}"] if reported["denied"] else [])
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("breaks", ["false", "true"])
+def test_denial_cannot_come_between_the_last_check_and_the_rename(token, breaks):
+    # the file with allow-all has passed its last check, and is not in place yet. a denial at
+    # that moment has to wait: in force already, it would be missing from the file. so it is a
+    # change after allow-all, and if it cannot be saved then, that is reported.
+    _, client_id = _ask_client("renameclient")
+    denied = breaks == "false"
+    result = adb.hook("denied_at_rename", id=client_id, target=SETTINGS, breaks=breaks)
+    assert result == {"waited": True, "allowed": True, "denied": denied, "after": "DENY"}
+    adb.hook_then_die("unsaved")
+    assert adb.hook("mode", id=client_id) == {"mode": "allow_all"}
+    assert adb.rules(client_id) == ([f"false launch {SETTINGS}"] if denied else [])
+    adb.hook("revoke", id=client_id)
+
+
+def test_retry_does_not_lose_an_offer_that_is_just_failing(token):
+    _, client_id = _ask_client("retryclient")
+    result = adb.hook("race_retry", id=client_id)
+    assert result["races"] > 0 and result["lost"] == 0, result
+    assert result["given"] == result["races"], result  # each retry found the failed offer
+    assert adb.hook("unsaved") == SAVED
+    adb.hook("revoke", id=client_id)
+
+
+def _storage(problem="", file=True, old=False):
+    return {"problem": problem, "file": file, "old": old}
+
+
+# before there was one file, clients and grants were in two preference files. those are not
+# imported: without the one file, they only keep everybody out until the user starts over.
+
+@pytest.mark.parametrize("how", ["whole", "cut", "grants", "backup"])
+def test_old_format_is_not_imported_and_lets_nobody_in(token, how):
+    # whatever is in them: good files, damaged ones, the grants without the clients, or only
+    # the backups that android keeps while it writes.
+    client_token, client_id = _denied_client("oldclient")
+    adb.hook_then_die("old_format", how=how)
+    try:
+        for _ in range(2):  # a restart does not get over it either
+            for t in (token, client_token):
+                assert adb.http("POST", "/v1/status", t)[0] == 401
+            # nothing is written or deleted.
+            assert adb.hook("storage") == _storage("OLD_FORMAT", file=False, old=True)
+            _hook_fails_to_save("retry")
+            assert adb.hook("storage") == _storage("OLD_FORMAT", file=False, old=True)
+            adb.hook_then_die("unsaved")
+        adb.select_tab("clients")
+        assert adb.find_scrolling("not imported") is not None, "the ui does not say so"
+        assert adb.find_scrolling("save again") is None, "there is nothing to save again"
+    finally:
+        adb.hook_then_die("repair")
+    # the control: it was only for want of the one file.
+    assert adb.hook("storage") == _storage()
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("by", ["new_client", "revoke_all"])
+def test_old_format_can_be_started_over(token, by):
+    adb.hook_then_die("old_format", how="whole")
+    try:
+        if by == "revoke_all":
+            adb.select_tab("clients")
+            adb.tap_button("revoke all")
+            time.sleep(1)
+            assert adb.hook("storage") == _storage()
+        new_token, _ = _ask_client("firstclient")
+        for _ in range(2):  # the second time after a restart
+            assert adb.hook("storage") == _storage()  # the old files are gone
+            assert _status(new_token)["tokens"] == 1
+            assert adb.http("POST", "/v1/status", token)[0] == 401
+            adb.hook_then_die("unsaved")
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_old_format_stays_until_starting_over_is_saved(token):
+    adb.hook_then_die("old_format", how="whole")
+    try:
+        _hook_fails_to_save("clear", fails="PREPARE")
+        assert adb.hook("storage") == _storage("NOT_SAVED", file=False, old=True)
+        adb.hook_then_die("unsaved")
+        assert adb.hook("storage") == _storage("OLD_FORMAT", file=False, old=True)
+        # the new file is in place, but a power loss might undo that.
+        _hook_fails_to_save("clear", fails="SYNC")
+        assert adb.hook("storage") == _storage("NOT_SAVED", old=True)
+        adb.hook("retry")
+        assert adb.hook("storage") == _storage()
+        assert adb.http("POST", "/v1/status", token)[0] == 401
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_old_files_that_cannot_be_deleted_do_not_matter(token):
+    adb.hook_then_die("old_format", how="whole")
+    try:
+        adb.hook("clear", fails="CLEAR")  # reported as done
+        new_token, _ = _ask_client("firstclient")
+        for _ in range(2):  # the second time after a restart
+            assert adb.hook("storage") == _storage(old=True)
+            assert _status(new_token)["tokens"] == 1
+            assert adb.http("POST", "/v1/status", token)[0] == 401
+            adb.hook_then_die("unsaved")
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+@pytest.mark.parametrize("how", ["whole", "cut"])
+def test_old_files_beside_the_one_file_are_ignored(token, how):
+    gone_token, gone_id = _ask_client("goneclient")
+    adb.hook_then_die("old_format", how=how, beside="true")
+    try:
+        assert adb.hook("storage") == _storage(old=True)
+        assert adb.http("POST", "/v1/status", token)[0] == 200
+        # saving works, and what is revoked does not come back from the old files.
+        adb.hook_then_die("revoke", id=gone_id)
+        assert adb.hook("storage") == _storage(old=True)
+        assert adb.http("POST", "/v1/status", gone_token)[0] == 401
+        assert adb.http("POST", "/v1/status", token)[0] == 200
+    finally:
+        adb.hook_then_die("repair")
+    adb.hook("revoke", id=gone_id)  # the repair brought it back
+
+
+@pytest.mark.parametrize("how", ["empty", "cut", "changed", "same_id", "same_subject", "same_client"])
+def test_damaged_storage_lets_nobody_in_and_says_so(token, how):
+    # "changed" is still valid json. the last three are as the app would write them, hash and
+    # all, but an approval and a denial have the same id, or are about the same thing, or two
+    # clients have the same id. good files in the old format are there too, and must not be
+    # used instead.
+    client_token, client_id = _denied_client("damagedclient")
+    adb.hook_then_die("damage", how=how)
+    try:
+        for t in (token, client_token):
+            assert adb.http("POST", "/v1/status", t)[0] == 401
+        # nothing is overwritten or deleted.
+        assert adb.hook("storage") == _storage("UNREADABLE", old=True)
+        _hook_fails_to_save("retry")
+        assert adb.hook("storage")["problem"] == "UNREADABLE"
+        adb.select_tab("clients")
+        assert adb.find_scrolling("could not be read") is not None, "the ui does not say so"
+    finally:
+        adb.hook("repair")
+        adb.hook("retry")  # reads it again
+    assert adb.hook("storage") == _storage()
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
+    adb.hook("revoke", id=client_id)
+
+
+def test_damaged_storage_can_be_started_over(token):
+    adb.hook_then_die("damage", how="cut")
+    try:
+        new_token, _ = _ask_client("firstclient")
+        assert adb.hook("storage")["problem"] == ""
+        adb.hook_then_die("unsaved")
+        assert adb.http("POST", "/v1/status", new_token)[0] == 200
+        assert adb.http("POST", "/v1/status", token)[0] == 401
+        assert adb.hook("storage") == _storage(old=True)  # the old files were not used
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_unsaved_answer_is_shown_and_can_be_retried(token):
+    # the file is in order, so only the record of the failure can show it.
+    _, client_id = _ask_client("toldclient")
+    result = adb.hook("offered", change="approve", id=client_id, target=SETTINGS, fails="PREPARE")
+    assert result["unsaved"] is False and result["failures"] == 1, result
+    adb.recreate()
+    adb.select_tab("clients")
+    assert adb.find_scrolling(f"allow client {client_id}") is not None, "the ui does not say so"
+    button = adb.find_scrolling("save again")
+    assert button is not None, "the ui does not offer to try again"
+    adb.tap_node(button)
+    time.sleep(1)
+    assert adb.hook("unsaved") == SAVED
+    assert adb.rules(client_id) == [f"true launch {SETTINGS}"]
+    assert adb.node_with(adb.ui(), "save again") is None
+
+
+def test_revoking_in_the_ui(token):
+    # the ui saves off its main thread, and rebuilds the list once that is done.
+    client_token, client_id = _ask_client("uiclient")
+    adb.revoke_in_ui(client_id)
+    time.sleep(1)
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    assert adb.node_with(adb.ui(), f"revoke {client_id}") is None
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_revoking_in_the_ui_does_not_wait_for_another_save(token):
+    _, slow_id = _ask_client("slowclient")
+    _, queued_id = _ask_client("queuedclient")
+    _, grant_id = _ask_client("grantclient")
+    gone_token, gone_id = _ask_client("goneclient")
+    adb.hook("grant", id=grant_id, **{"class": "launch"}, target=SETTINGS, allow="true")
+    rule_id = adb.hook("rules", id=grant_id)["ids"][0]
+    adb.select_tab("clients")
+
+    def tap(needle):
+        node = adb.find_scrolling(needle)
+        assert node is not None, f"not in the ui: {needle}"
+        adb.tap_node(node)
+
+    adb.hook("block_save", id=slow_id)
+    try:
+        # the ui's own background thread is now stuck too, behind that save.
+        tap(f"mode {queued_id}")
+        tap(f"revoke {rule_id}")
+        assert adb.rules(grant_id) == []
+        assert adb.http("POST", "/v1/status", gone_token)[0] == 200
+        tap(f"revoke {gone_id}")
+        assert adb.http("POST", "/v1/status", gone_token)[0] == 401
+        # the control: what gives access does wait.
+        assert adb.hook("mode", id=queued_id) == {"mode": "ask"}
+    finally:
+        blocked = adb.hook("release_save")["blocked"]
+    assert blocked, "the save ended too early for this to show anything"
+    time.sleep(2)
+    # then everything is saved, in the end.
+    assert adb.hook("unsaved") == SAVED
+    adb.hook_then_die("unsaved")
+    assert adb.http("POST", "/v1/status", gone_token)[0] == 401
+    assert adb.rules(grant_id) == []
+    for i in (slow_id, queued_id):
+        assert adb.hook("mode", id=i) == {"mode": "allow_all"}
+
+
+@pytest.mark.parametrize("later", ["nothing", "pairing", "home", "replaced"])
+def test_delayed_legacy_token_does_not_replace_a_newer_credential(token, later):
+    # a legacy token is revealed, but the disk takes its time. meanwhile the user starts
+    # pairing, or leaves the app, or its activity is replaced. the token is saved in the end,
+    # but may not be shown then, or be copied over the pairing code. "nothing" is the
+    # control: the token is late, but still the latest.
+    before = set(adb.hook("clients")["ids"])
+    _, slow_id = _ask_client("slowclient")
+    known = before | {slow_id}
+    adb.select_tab("clients")
+    adb.scroll_top()
+    code = adb.tap_start_pairing()
+    assert adb.hook("clipboard") == {"text": code}
+    try:
+        adb.hook("block_save", id=slow_id)
+        try:
+            adb.tap_node(adb.node_with(adb.ui(), "reveal legacy token"))
+            if later == "pairing":
+                code = adb.tap_start_pairing()
+            elif later == "home":
+                adb.shell("input", "keyevent", "KEYCODE_HOME")
+                time.sleep(1)
+            elif later == "replaced":
+                adb.recreate()
+            assert set(adb.hook("clients")["ids"]) == known  # not saved yet
+            assert adb.shown_token() is None
+        finally:
+            blocked = adb.hook("release_save")["blocked"]
+        assert blocked, "the save ended too early for this to show anything"
+        time.sleep(2)
+        assert len(set(adb.hook("clients")["ids"]) - known) == 1, "no token was made"
+        if later in ("home", "replaced"):
+            adb.select_tab("clients")  # in front again, which reading the clipboard needs
+            adb.scroll_top()
+        shown = adb.shown_token()
+        if later == "nothing":
+            assert shown is not None
+            assert adb.hook("clipboard") == {"text": shown}
+            assert adb.http("POST", "/v1/status", shown)[0] == 200
+        else:
+            assert shown is None
+            assert adb.hook("clipboard") == {"text": code}
+        if later == "pairing":
+            assert adb.http_pair(code)[0] == 200
+    finally:
+        for i in set(adb.hook("clients")["ids"]) - before:
+            adb.hook("revoke", id=i)
+
+
+# ---- a launch is authorized as the app it starts ----
+
+@pytest.fixture
+def launcher(approval_on, token):
+    """a client that may launch mimic itself without asking, and nothing else yet. our
+    own ui is in front, so that settings shows only if something starts it."""
+    client_token, client_id = _ask_client("launchclient")
+    adb.hook("grant", id=client_id, **{"class": "launch"}, target=adb.PKG, allow="true")
+    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    adb.launch()
+    yield client_token, client_id
+    adb.http("POST", "/v1/global", token, {"nav": "home"})
+
+
+def _settings_component(token):
+    s, b = adb.http("POST", "/v1/packages", token, {"query": SETTINGS})
+    assert s == 200 and b["ok"], b
+    return next(e["component"] for e in b["data"] if e["package"] == SETTINGS)
+
+
+def _settings_in_front():
+    time.sleep(1.5)
+    return SETTINGS in adb.top_activity()
+
+
+@pytest.mark.parametrize("allow_all", [False, True], ids=["ask", "allow_all"])
+def test_launch_package_and_component_must_match(launcher, token, allow_all):
+    # package names an app the client may launch, component another one.
+    client_token, client_id = launcher
+    if allow_all:
+        adb.hook("set_mode", id=client_id, mode="allow_all")
+    s, b = adb.http("POST", "/v1/launch", client_token,
+                    {"package": adb.PKG, "component": _settings_component(token)})
+    assert s == 200 and b["ok"] is False and "does not match" in b["error"], b
+    assert not _settings_in_front()
+    assert adb.prompt_allow() is None
+    assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
+
+
+def test_launch_component_is_authorized_as_its_own_package(launcher, token):
+    client_token, client_id = launcher
+    request = adb.post_bytes("/v1/launch", client_token, {"component": _settings_component(token)})
+    conn = adb.connect(request)
+    allow = adb.wait_prompt()  # the grant for mimic does not cover it
+    assert adb.node_with(adb.ui(), SETTINGS) is not None, "the prompt names another app"
+    assert not _settings_in_front()
+    adb.tap_node(allow)  # "remember for this app" is preselected
+    assert b'"launched":true' in adb.drain(conn)
+    assert _settings_in_front()
+    assert adb.rules(client_id) == [f"true launch {adb.PKG}", f"true launch {SETTINGS}"]
+
+
+@pytest.mark.parametrize("form", ["package", "component", "both", "action", "action+package"])
+@pytest.mark.parametrize("allow", [True, False], ids=["granted", "denied"])
+def test_launch_every_form_goes_by_the_app_it_starts(launcher, token, form, allow):
+    # one rule for settings decides however settings is asked for. "granted" is the
+    # positive control for the tests above: it launches, and without a prompt.
+    client_token, client_id = launcher
+    component = _settings_component(token)
+    adb.hook("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="true" if allow else "false")
+    args = {
+        "package": {"package": SETTINGS},
+        "component": {"component": component},
+        "both": {"package": SETTINGS, "component": component},
+        "action": {"action": SETTINGS_ACTION},
+        "action+package": {"action": SETTINGS_ACTION, "package": SETTINGS},
+    }[form]
+    s, b = adb.http("POST", "/v1/launch", client_token, args)
+    assert s == 200 and b["ok"] is allow, b
+    if not allow:
+        assert "permission_denied" in b["error"] and SETTINGS in b["error"], b
+    assert _settings_in_front() is allow
+
+
+@pytest.mark.parametrize("args", [{"action": SETTINGS_ACTION}, {"uri": "https://example.com"}],
+                         ids=["action", "uri"])
+def test_launch_stays_in_the_package_it_names(launcher, args):
+    # the client may launch mimic, which handles neither: another app that does must not
+    # start instead.
+    client_token, _ = launcher
+    s, b = adb.http("POST", "/v1/launch", client_token, {**args, "package": adb.PKG})
+    assert s == 200 and b["ok"] is False and "launch failed" in b["error"], b
+    time.sleep(1.5)
+    assert adb.PKG in adb.top_activity()
+
+
+def test_launch_target_is_not_a_wildcard(launcher):
+    # "*" is how a grant for every app is stored.
+    client_token, client_id = launcher
+    for args in ({"package": "*"}, {"component": "*/x"}):
+        s, b = adb.http("POST", "/v1/launch", client_token, args)
+        assert s == 200 and b["ok"] is False and "bad package" in b["error"], b
+    assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
+
+
+CHOOSE_ACTION = "com.khimaros.mimic.test.CHOOSE"  # two activities in the debug build
+
+
+def test_launch_refuses_what_android_would_ask_the_user_to_choose(launcher):
+    # android would start its chooser, from which any of the matches could follow. the
+    # client may launch anything, so only the refusal stops it.
+    client_token, client_id = launcher
+    adb.hook("set_mode", id=client_id, mode="allow_all")
+    s, b = adb.http("POST", "/v1/launch", client_token, {"action": CHOOSE_ACTION})
+    assert s == 200 and b["ok"] is False and "no single app" in b["error"], b
+    time.sleep(1.5)
+    top = adb.top_activity()
+    assert "MainActivity" in top, top  # neither the chooser nor a match
+    assert adb.prompt_allow() is None
+    assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
+    # the control: named, one of the two does start.
+    try:
+        s, b = adb.http("POST", "/v1/launch", client_token, {"component": f"{adb.PKG}/.TestChoiceA"})
+        assert s == 200 and b["ok"], b
+        time.sleep(1.5)
+        assert "TestChoiceA" in adb.top_activity()
+    finally:
+        adb.recreate()  # it shares mimic's task, and would stay on top of its ui
+
+
 # ---- general-tab global kill switch ----
 # runs last: it disables then restores every surface, so its state changes do not
 # disturb the other tests.

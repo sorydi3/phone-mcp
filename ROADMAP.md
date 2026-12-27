@@ -185,8 +185,20 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [x] unauthenticated cli/skill/index routes and `mimic update` removed; `/healthz`
       returns only `{"ok":true}`
 - [x] intents `STATUS` needs a token
+- [x] tokens, modes, and grants are saved in one file that is replaced atomically;
+      damaged or ambiguous storage lets nobody in
+- [x] grant ids are unique, so revoking one never drops another; so are client ids, which
+      are 128 random bits now
+- [x] a legacy token that is saved late does not replace a newer code or token on screen or
+      on the clipboard
+- [x] access given but not safely in storage is told at once; a cancelled token is not shown
+- [x] no migration from the old preference files (the fork never shipped, and will have
+      its own application id): fresh pairing is required. if only old files are found,
+      nobody is let in until the user starts over
 - [x] docs and python e2e updated
 - [ ] build, lint, and e2e on a host with the android sdk and a device
+- [ ] follow-up: make the security settings (surface toggles, the kill switch above all,
+      approval, bind address) durable too
 
 ## backlog
 

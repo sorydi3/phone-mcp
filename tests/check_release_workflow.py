@@ -29,6 +29,18 @@ STRICT_TAG_REGEX = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
 LOCAL_PATH = re.compile(r"(/home/|/Users/)")
 
 
+def kotlin(name):
+    """a kotlin source file without its comments."""
+    return re.sub(r"(?m)(^|\s)//.*$", "", (KOTLIN / name).read_text(encoding="utf-8"))
+
+
+def member(text, signature):
+    """a member function of a top-level object, from its signature to its closing brace.
+    if it is written `= Access.exclusive {` (or revoking), all of it is under the lock."""
+    assert text.count(signature) == 1, f"expected exactly one {signature}"
+    return signature + text.split(signature, 1)[1].split("\n    }\n", 1)[0] + "\n    }\n"
+
+
 class ReleaseWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -187,17 +199,38 @@ class ListenerWiringTest(unittest.TestCase):
             self.assertRegex(text, rf"Commands\.runGuarded\(.*_MS, {permit}\)", name)
         self.assertIn("val client = permit.forClient(ctx, record)", text)
         # a command runs after a check (if exempt from approval), after the commit that
-        # decides, or after the commit that remembers the answer.
-        guarded = (KOTLIN / "Commands.kt").read_text(encoding="utf-8").split("fun runGuarded(", 1)[1]
-        self.assertEqual(guarded.count("run(ctx, action, get)"), 3)
-        self.assertRegex(guarded, r"permit\.check\(\)\n\s+return run\(ctx, action, get\)")
+        # decides, or after the commit that remembers the answer. the last two share one
+        # lambda, admitted, which also starts launches.
+        core = kotlin("Commands.kt")
+        guarded = member(core, "fun runGuarded(")
+        self.assertRegex(guarded, r"if \(cls == null\) \{\n\s+permit\.check\(\)\n\s+return run\(ctx, action, get\)\n\s+\}")
+        self.assertIn("val admitted = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get) }", guarded)
+        # nothing else runs or starts anything: each count is the definition and the uses above.
+        self.assertEqual(len(re.findall(r"\brun\(", core)), 3)
+        self.assertEqual(len(re.findall(r"\bstart\(", core)), 2)
+        self.assertEqual(len(re.findall(r"\bdispatch\(", core)), 2)
+        self.assertIn("dispatch(service, action, get)", member(core, "fun run("))
+        self.assertEqual(core.count("startActivity("), 1)
+        self.assertIn("startActivity(", member(core, "private fun start("))
+        for path in KOTLIN.glob("*.kt"):
+            self.assertNotRegex(kotlin(path.name), r"\bCommands\.run\(", path.name)
+        # the lambda is used twice: on ALLOW, and in ask, which gets it with the permit.
+        self.assertEqual(len(re.findall(r"\badmitted\b", guarded)), 3)
+        order = [guarded.index(s) for s in (
+            "val decision = permit.commit {", "return when (decision) {",
+            "Permissions.Decision.ALLOW -> admitted()",
+            "Permissions.Decision.ASK -> ask(ctx, record, cls, target, promptTimeoutMs, permit, admitted)")]
+        self.assertEqual(order, sorted(order))
         decide = guarded.split("val decision = permit.commit {", 1)[1].split("\n        }\n", 1)[0]
         for step in ("TokenStore.current(ctx, record) ?: throw Access.Revoked()",
                      "AppState.requireApproval(ctx)", "client.mode"):
             self.assertIn(step, decide)
-        self.assertNotIn("record.mode", guarded)  # as old as the token check
-        ask =guarded.split("private fun ask(", 1)[1].split("\n    }\n", 1)[0]
-        order = [ask.index(s) for s in ("permit.await {", "permit.commit {", "Permissions.remember(", "admitted()")]
+        self.assertNotIn("record.mode", core)  # as old as the token check
+        ask = member(core, "private fun ask(")
+        self.assertEqual(len(re.findall(r"\badmitted\b", ask)), 2)  # the parameter and its use
+        order = [ask.index(s) for s in (
+            "permit.await {", "permit.commit {", "Permissions.remember(",
+            "if (outcome.allowed) admitted() else denied(cls, target)", "Permissions.saveAnswer(")]
         self.assertEqual(order, sorted(order))
         # a code is redeemed only inside a commit, and a surface changes only in set().
         tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
@@ -208,20 +241,57 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertNotRegex(state, r"putBoolean\(KEY_(INTENTS|HTTP|MCP)\b")
 
     def test_token_list_changes_only_under_the_lock(self):
-        tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
-        for change in ("fun startPairing(", "fun mintLegacy(", "fun setMode("):
-            self.assertRegex(tokens.split(change, 1)[1], r"\A[^{]*=\s+Access\.exclusive \{", change)
-        for change in ("fun revoke(", "fun clear("):  # these also stop requests in progress
-            self.assertRegex(tokens.split(change, 1)[1], r"\A[^{]*=\s+Access\.revoking \{", change)
-        # nothing else writes: revoke, setMode, mint, and the definition; redeemNow and mintLegacy mint.
-        self.assertEqual(len(re.findall(r"\bsave\(ctx", tokens)), 4)
+        # Storage has the list, and replaces it only under the lock (see check_access.py for
+        # the saving). revoking also stops requests in progress.
+        tokens = kotlin("TokenStore.kt")
+        self.assertRegex(member(tokens, "fun startPairing("), r"\A[^{]*= Access\.exclusive \{\n")
+        self.assertRegex(member(tokens, "internal fun drop("), r"\A[^{]*= Access\.revoking \{\n")
+        # clear is beginClear and then, at once, the save that it returns. beginClear is matched
+        # whole: all it does itself is under the lock, and the save comes after, without it.
+        self.assertRegex(member(tokens, "internal fun beginClear("),
+                         r"\A[^{]*\(\) -> Unit \{\n"
+                         r"\s+Access\.revoking \{\n"
+                         r"\s+Storage\.take\(ctx, \{ true \}\) \{ Storage\.State\(emptyList\(\), emptyMap\(\)\) \}\n"
+                         r"\s+pending = null\n"
+                         r"\s+\}\n"
+                         r"\s+return \{ Storage\.save\(ctx\) \}\n"
+                         r"    \}\n\Z")
+        for name in ("TokenStore.kt", "Permissions.kt"):
+            self.assertNotIn(".edit()", kotlin(name), name)
+        # mint is called with the lock held: by beginMintLegacy, and by redeemNow (in redeem's commit).
         self.assertEqual(len(re.findall(r"\bmint\(ctx", tokens)), 3)
-        self.assertEqual(tokens.count(".edit()"), 2)
-        # grants go in the same step as the token, not in one of the ui's own.
-        ui = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
-        self.assertNotIn("Permissions.clear", ui)
-        self.assertIn("Permissions.clearForToken(ctx, id)", tokens)
-        self.assertIn("Permissions.clearAll(ctx)", tokens)
+        self.assertIn("mint(ctx,", member(tokens, "private fun redeemNow("))
+        # success is reported only after the save; one that fails throws. a begin function
+        # changes memory and returns the save, which the function without begin runs at once.
+        for change, steps in (
+            ("fun redeem(", ("Storage.requireWorker()", "Storage.load(ctx)",
+                             "val minted = permit.commit { redeemNow(ctx, code, nowMs, label) } ?: return null\n",
+                             "return saved(ctx, minted) ?: throw Access.Revoked()\n")),
+            ("fun mintLegacy(", ("Storage.requireWorker()",
+                                 "return beginMintLegacy(ctx, label)()\n")),
+            ("internal fun beginMintLegacy(", (
+                "val minted = Access.exclusive { mint(ctx, Defaults.KIND_LEGACY, label, draw) }\n",
+                "return { saved(ctx, minted) }\n")),
+            ("private fun saved(", (
+                "if (Storage.give(ctx, minted.offer) == Storage.Given.OVERRULED) return null\n",
+                "return minted.record\n")),
+            ("fun revoke(", ("Storage.requireWorker()", "return beginRevoke(ctx, id)()\n")),
+            ("internal fun beginRevoke(", ("val found = drop(ctx, id)\n", "return { Storage.save(ctx); found }\n")),
+            ("fun clear(", ("Storage.requireWorker()", "beginClear(ctx)()\n")),
+            ("fun setMode(", ("Storage.requireWorker()", "return beginSetMode(ctx, id, mode)()\n")),
+            ("internal fun beginSetMode(", (
+                "if (mode == Defaults.MODE_ALLOW_ALL) {", "val offer = Storage.offer(",
+                "return { Storage.give(ctx, offer); true }\n", "Access.exclusive { Storage.take(",
+                "return { Storage.save(ctx); true }\n")),
+        ):
+            code = member(tokens, change)
+            for step in steps:
+                self.assertIn(step, code, change)
+            order = [code.index(s) for s in steps]
+            self.assertEqual(order, sorted(order), change)
+        # drop does not save, so the app itself uses it only through TokenStore.
+        for path in KOTLIN.glob("*.kt"):
+            self.assertNotIn("TokenStore.drop(", kotlin(path.name), path.name)
 
     def test_responses_are_admitted_by_the_clients_permit(self):
         host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
@@ -250,7 +320,9 @@ class ListenerWiringTest(unittest.TestCase):
     def test_test_hooks_are_debug_only_and_need_a_shell_permission(self):
         for path in (ROOT / "app/src/main").rglob("*"):
             if path.suffix in (".kt", ".xml"):
-                self.assertNotIn("TestHooks", path.read_text(encoding="utf-8"), path)
+                text = path.read_text(encoding="utf-8")
+                for name in ("TestHooks", "TestChoice", "FaultyStorage"):
+                    self.assertNotIn(name, text, path)
         self.assertTrue((DEBUG / "kotlin/com/khimaros/mimic/TestHooks.kt").is_file())
         android = "{http://schemas.android.com/apk/res/android}"
         receivers = list(ET.parse(DEBUG / "AndroidManifest.xml").getroot().iter("receiver"))

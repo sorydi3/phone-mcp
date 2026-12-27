@@ -1,16 +1,21 @@
 package com.khimaros.mimic
 
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Process
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
@@ -19,19 +24,29 @@ import java.util.concurrent.TimeUnit
 
 // debug builds only: lets the e2e suite put the app into states no client can reach
 // on cue. it changes surfaces and revokes clients while a prompt covers the ui, stops
-// requests at the authorization boundary, and breaks a pref. it holds no logic of its own: what is
-// tested is always the shipped code. answers like CommandReceiver does.
+// requests at the authorization boundary, breaks a pref or all of storage, and kills the
+// process. it holds no logic of its own: what is tested is always the shipped code.
+// answers like CommandReceiver does, and like it works off the main thread, where
+// android allows network use and the app allows changes that are saved (see Storage).
 class TestHooks : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
         val get = { k: String -> intent.getStringExtra(k) ?: "" }
-        val result = try {
-            Commands.Result(true, run(ctx, get), null)
-        } catch (e: Exception) {
-            Commands.Result(false, null, e.toString())
-        }
-        resultData = Base64.encodeToString(result.toJson().toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val pending = goAsync()
+        Thread {
+            val result = try {
+                Storage.load(ctx)  // some hooks use it with the lock held
+                Commands.Result(true, run(ctx, get), null)
+            } catch (e: Exception) {
+                Commands.Result(false, null, e.toString())
+            }
+            // SIGKILL, the moment the operation reports success: what it has not written
+            // by now is lost. there is no answer then, so an answer means it failed.
+            if (result.ok && get("die") == "true") Process.killProcess(Process.myPid())
+            pending.setResultData(Base64.encodeToString(result.toJson().toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            pending.finish()
+        }.start()
     }
 
     private fun run(ctx: Context, get: (String) -> String): JSONObject = when (val op = get("op")) {
@@ -39,7 +54,73 @@ class TestHooks : BroadcastReceiver() {
             set(ctx, get("surface"), get("value") == "true")
             JSONObject()
         }
-        "rules" -> JSONObject().put("rules", JSONArray(Permissions.rules(ctx, get("id")).map { "${it.allow} ${it.cls} ${it.target}" }))
+        "rules" -> Permissions.rules(ctx, get("id")).let { rules ->
+            JSONObject().put("rules", JSONArray(rules.map { "${it.allow} ${it.cls} ${it.target}" }))
+                .put("ids", JSONArray(rules.map { it.id }))
+        }
+        "grant" -> {
+            answer(ctx, get("id"), get("class"), get("target"), get("allow") == "true")
+            JSONObject()
+        }
+        "revoke_grants" -> {
+            revokeGrants(ctx, get("id"))
+            JSONObject()
+        }
+        "revoke_grant" -> JSONObject().put("found", Permissions.revoke(ctx, get("id"), get("rule")))
+        "colliding_ids" -> collidingIds(ctx, get("id"))
+        "colliding_clients" -> collidingClients(ctx, get("id"))
+        "colliding_recovery" -> collidingRecovery(ctx, get("id"))
+        "clients" -> JSONObject().put("ids", JSONArray(TokenStore.list(ctx).map { it.id }))
+        // android gives it only to the app in front, so an empty answer may just mean that.
+        "clipboard" -> JSONObject().put("text", ctx.getSystemService(ClipboardManager::class.java)
+            .primaryClip?.getItemAt(0)?.text?.toString() ?: "")
+        "cancelled_mint" -> cancelledMint(ctx, get("by"), step(get("during")))
+        "unsaved_revocation" -> unsavedRevocation(ctx, get("change"), get("id"), get("other"), step(get("fails")))
+        "offered" -> offered(ctx, get("change"), get("id"), get("target"), step(get("fails")))
+        "overruled" ->
+            overruled(ctx, get("id"), get("target"), get("denied"), get("again") == "true", checkNotNull(step(get("during"))))
+        "denied_meanwhile" ->
+            deniedMeanwhile(ctx, get("id"), get("target"), checkNotNull(step(get("during"))), get("breaks") == "true")
+        "denied_at_rename" -> deniedAtRename(ctx, get("id"), get("target"), get("breaks") == "true")
+        "race_retry" -> raceRetry(ctx, get("id"))
+        "block_save" -> {
+            blockSave(ctx, get("id"))
+            JSONObject()
+        }
+        "release_save" -> JSONObject().put("blocked", releaseSave())
+        "retry" -> {
+            val fails = step(get("fails"))
+            Storage.retry(if (fails == null) ctx else FaultyStorage(ctx, { step, _ -> step == fails }))
+            JSONObject()
+        }
+        "set_mode" -> JSONObject().put("found", TokenStore.setMode(ctx, get("id"), get("mode")))
+        "mode" -> JSONObject().put("mode", TokenStore.list(ctx).first { it.id == get("id") }.mode)
+        "mint" -> JSONObject().put("id", mint(ctx, "minted").id)
+        "unsaved" -> JSONObject().put("unsaved", Storage.problem() != null).put("failures", Storage.failures().size)
+        "storage" -> JSONObject().put("problem", Storage.problem()?.name ?: "")
+            .put("file", stateFile(ctx).exists())
+            .put("old", OLD.any { oldFile(ctx, it).exists() || oldBackup(ctx, it).exists() })
+        "break_storage" -> {
+            breakStorage(ctx, get("value") == "true")
+            JSONObject()
+        }
+        "old_format" -> {
+            oldFormat(ctx, get("how"), get("beside") == "true")
+            JSONObject()
+        }
+        "clear" -> {
+            val fails = step(get("fails"))
+            TokenStore.clear(FaultyStorage(ctx, { step, _ -> step == fails }))
+            JSONObject()
+        }
+        "damage" -> {
+            damage(ctx, get("how"))
+            JSONObject()
+        }
+        "repair" -> {
+            repair(ctx)
+            JSONObject()
+        }
         "break_approval" -> {
             breakApproval(ctx, get("value") == "true")
             JSONObject()
@@ -55,7 +136,7 @@ class TestHooks : BroadcastReceiver() {
         "revoke" -> JSONObject().put("found", TokenStore.revoke(ctx, get("id")))
         "late_pair" -> latePair(ctx, get("revoke"), get("code"))
         "late_run" -> lateRun(ctx, get("id"), get("revoke") == "true", get("package"))
-        "late_answer" -> offMain { lateAnswer(ctx, get("revoke"), get("at"), get("code")) }
+        "late_answer" -> lateAnswer(ctx, get("revoke"), get("at"), get("code"))
         "race_pair" -> racePair(ctx)
         "locked_changes" -> lockedChanges(ctx)
         else -> throw IllegalArgumentException("unknown op: $op")
@@ -82,6 +163,396 @@ class TestHooks : BroadcastReceiver() {
         edit.apply()
     }
 
+    // remember an answer, as Commands.ask does.
+    private fun answer(ctx: Context, id: String, cls: String, target: String, allow: Boolean) =
+        Permissions.saveAnswer(ctx, Access.exclusive { Permissions.remember(ctx, id, cls, target, allow) })
+
+    private fun revokeGrants(ctx: Context, id: String) {
+        for (r in Permissions.rules(ctx, id)) Permissions.revoke(ctx, id, r.id)
+    }
+
+    private fun mint(ctx: Context, label: String) =
+        checkNotNull(TokenStore.mintLegacy(ctx, label)) { "the new client was cancelled" }
+
+    // remember four answers, while the random ids of the denials first come out as that of an
+    // approval: one in force, and one that is not saved yet.
+    private fun collidingIds(ctx: Context, id: String): JSONObject {
+        val fresh = { UUID.randomUUID().toString() }
+        val remember = { target: String, allow: Boolean, ids: List<String> ->
+            val draws = ids.iterator()
+            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, allow) { draws.next() } }
+        }
+        val first = fresh()
+        val second = fresh()
+        Permissions.saveAnswer(ctx, remember("approved.app", true, listOf(first)))
+        Permissions.saveAnswer(ctx, remember("denied.app", false, listOf(first, first, fresh())))
+        val offered = remember("offered.app", true, listOf(second))
+        Permissions.saveAnswer(ctx, remember("refused.app", false, listOf(second, fresh())))
+        Permissions.saveAnswer(ctx, offered)
+        val out = JSONObject()
+        for (r in Permissions.rules(ctx, id)) out.put(r.target, r.id)
+        return out
+    }
+
+    // revoke a client, and make four, while their random ids first come out as one that was
+    // given out before: that of the revoked client, of one in force, and of one that is not
+    // saved yet.
+    private fun collidingClients(ctx: Context, revoked: String): JSONObject {
+        val fresh = { UUID.randomUUID().toString() }
+        val begin = { label: String, ids: List<String> ->
+            val draws = ids.iterator()
+            TokenStore.beginMintLegacy(ctx, label) { draws.next() }
+        }
+        check(TokenStore.revoke(ctx, revoked)) { "no such client" }
+        val first = fresh()
+        val second = fresh()
+        val out = JSONObject()
+        val save = { mint: (() -> TokenStore.Record?) ->
+            val record = checkNotNull(mint()) { "the new client was cancelled" }
+            out.put(record.label, JSONObject().put("id", record.id).put("token", record.token))
+        }
+        save(begin("afterrevoked", listOf(revoked, first)))
+        save(begin("besidesaved", listOf(first, first, fresh())))
+        val offered = begin("offered", listOf(second))
+        save(begin("besideoffered", listOf(second, fresh())))
+        save(offered)
+        return out
+    }
+
+    // with a damaged file: put the good one back and "save again", and make a new client with
+    // the id of a saved one while that is read: the file has been read by then, but its
+    // clients are not in force. the new client is saved only after that. "recovered": whether
+    // the saved client was in force before that save. "result": how that save ended.
+    // "written": how often a file was written for it.
+    private fun collidingRecovery(ctx: Context, id: String): JSONObject {
+        check(Storage.problem() == Storage.Problem.UNREADABLE) { "the clients can be read" }
+        repair(ctx)
+        var written = 0
+        val counting = FaultyStorage(ctx, { _, _ -> false }, before = { step -> if (step == Step.PREPARE) written++ })
+        var save: (() -> TokenStore.Record?)? = null
+        // find syncs the directory after it has read the file, and before read puts it in force.
+        Storage.retry(FaultyStorage(ctx, { _, _ -> false }, before = { step ->
+            if (step == Step.SYNC && save == null) {
+                check(TokenStore.list(ctx).isEmpty()) { "the clients are in force already" }
+                val draws = listOf(id).iterator()  // drawing again would fail
+                save = TokenStore.beginMintLegacy(counting, "collidingclient") { draws.next() }
+            }
+        }))
+        val mint = checkNotNull(save) { "nothing was read" }
+        val recovered = TokenStore.list(ctx).count { it.id == id } == 1
+        val result = try {
+            if (mint() != null) "minted" else "cancelled"
+        } catch (_: Storage.NotSaved) {
+            "failed"
+        }
+        return JSONObject().put("recovered", recovered).put("result", result).put("written", written)
+            .put("failures", Storage.failures().size)
+    }
+
+    // make a new client (by: legacy or pair), and revoke all after the step `during` of
+    // saving it, if given. "minted": whether the caller got a token.
+    private fun cancelledMint(ctx: Context, by: String, during: Step?): JSONObject {
+        var saveClear: (() -> Unit)? = null
+        val slow = FaultyStorage(ctx, { _, _ -> false }) { step ->
+            // on a thread of its own, as from the ui: it hangs if the save has the lock.
+            if (saveClear == null && step == during) saveClear = onOwnThread { TokenStore.beginClear(ctx) }
+        }
+        val record = when (by) {
+            "legacy" -> TokenStore.mintLegacy(slow, "cancelled")
+            "pair" -> {
+                val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
+                val now = System.currentTimeMillis()
+                val code = TokenStore.startPairing(now)
+                try {
+                    checkNotNull(TokenStore.redeem(permit, slow, code, now, "cancelled")) { "bad code" }
+                } catch (_: Access.Revoked) {
+                    null
+                }
+            }
+            else -> throw IllegalArgumentException("unknown way: $by")
+        }
+        check((saveClear != null) == (during != null)) { "$during was not reached" }
+        saveClear?.invoke()
+        return JSONObject().put("minted", record != null)
+            .put("valid", record != null && TokenStore.verify(ctx, record.token))
+            .put("failures", Storage.failures().size)
+    }
+
+    private fun step(name: String): Step? = if (name.isEmpty()) null else Step.valueOf(name)
+
+    private fun stateFile(ctx: Context) = File(ctx.filesDir, StateFile.NAME)
+
+    private fun backup(ctx: Context) = File(ctx.filesDir, "test-backup")
+
+    // the app can still read its file, but not replace it, also after a restart.
+    private fun breakStorage(ctx: Context, broken: Boolean) =
+        check(ctx.filesDir.setWritable(!broken)) { "could not change the files directory" }
+
+    // put what is in force where, and as, it was kept before there was a StateFile, and keep
+    // a good copy of that file for repair. beside: leave the file itself too. the app does not
+    // notice until it is restarted.
+    private fun oldFormat(ctx: Context, how: String, beside: Boolean) {
+        val file = stateFile(ctx)
+        file.copyTo(backup(ctx), overwrite = true)
+        writeOld(ctx)
+        when (how) {
+            "whole" -> {}
+            // not even xml: the app must not go by what is in it.
+            "cut" -> oldFile(ctx, OLD_CLIENTS).writeText("<map><string name=\"tok")
+            "grants" -> check(oldFile(ctx, OLD_CLIENTS).delete()) { "there were no old clients" }
+            // as after a crash while android was writing them.
+            "backup" -> for (name in OLD) check(oldFile(ctx, name).renameTo(oldBackup(ctx, name))) {
+                "could not leave a backup"
+            }
+            else -> throw IllegalArgumentException("unknown old format: $how")
+        }
+        if (!beside) check(file.delete()) { "there was no file" }
+    }
+
+    private fun oldFile(ctx: Context, name: String) = File(ctx.dataDir, "shared_prefs/$name.xml")
+
+    private fun oldBackup(ctx: Context, name: String) = File("${oldFile(ctx, name).path}.bak")
+
+    private fun writeOld(ctx: Context) {
+        val state = Storage.state(ctx)
+        val clients = ctx.getSharedPreferences(OLD_CLIENTS, Context.MODE_PRIVATE).edit().clear()
+            .putString("tokens", TokenStore.encode(state.clients).toString())
+        val rules = ctx.getSharedPreferences(OLD_RULES, Context.MODE_PRIVATE).edit().clear()
+        for ((id, list) in state.rules) rules.putString("rules:$id", Permissions.encode(list).toString())
+        check(clients.commit() && rules.commit()) { "could not write the old files" }
+    }
+
+    // damage the file, and keep a good copy for repair. good files in the old format are
+    // there too: they must not be used instead.
+    private fun damage(ctx: Context, how: String) {
+        val file = stateFile(ctx)
+        file.copyTo(backup(ctx), overwrite = true)
+        writeOld(ctx)
+        val content = file.readBytes()
+        val text = String(content, Charsets.UTF_8)
+        file.writeBytes(when (how) {
+            "empty" -> ByteArray(0)
+            "cut" -> content.copyOf(content.size / 2)
+            // still json, and still a list of clients: only the hash tells.
+            "changed" -> text.replaceFirst("\"kind\":\"legacy\"", "\"kind\":\"paired\"")
+                .also { check(it != text) { "nothing to change" } }.toByteArray(Charsets.UTF_8)
+            "same_id", "same_subject", "same_client" -> ambiguous(text, how)
+            else -> throw IllegalArgumentException("unknown damage: $how")
+        })
+    }
+
+    // the same content and a hash that is right, but with one more rule, the opposite of one
+    // that is there, which has the id of that rule or is about the same thing; or with one
+    // more client, which has the id of another.
+    private fun ambiguous(text: String, how: String): ByteArray {
+        val all = JSONObject(text.substringAfter('\n'))
+        if (how == "same_client") {
+            val clients = all.getJSONArray("clients")
+            clients.put(JSONObject(clients.getJSONObject(0).toString()).put("t", "other"))
+        } else {
+            val rules = all.getJSONObject("rules")
+            val list = rules.getJSONArray(rules.keys().next())
+            val rule = list.getJSONObject(0)
+            val other = JSONObject(rule.toString()).put("allow", !rule.getBoolean("allow"))
+            list.put(if (how == "same_id") other.put("target", "other.app") else other.put("id", "other"))
+        }
+        val json = all.toString()
+        val hash = MessageDigest.getInstance("SHA-256").digest(json.toByteArray(Charsets.UTF_8))
+        return (hash.joinToString("") { "%02x".format(it) } + "\n" + json).toByteArray(Charsets.UTF_8)
+    }
+
+    // put the good copy back, without files in the old format, which the app would leave there.
+    private fun repair(ctx: Context) {
+        for (name in OLD) check(ctx.deleteSharedPreferences(name)) { "could not delete $name" }
+        check(backup(ctx).renameTo(stateFile(ctx))) { "nothing to repair" }
+    }
+
+    // revoke a client, or all, while a step of saving fails, every time. then, if `other`
+    // is given, remember a denial for that client, which tries to save again. fails if the
+    // change is reported as done.
+    private fun unsavedRevocation(ctx: Context, change: String, id: String, other: String, fails: Step?): JSONObject {
+        val faulty = FaultyStorage(ctx, { step, _ -> step == fails })
+        val reported = try {
+            when (change) {
+                "revoke" -> TokenStore.revoke(faulty, id)
+                "clear" -> TokenStore.clear(faulty)
+                else -> throw IllegalArgumentException("unknown change: $change")
+            }
+            false
+        } catch (_: Storage.NotSaved) {
+            true
+        }
+        check(reported) { "reported as done" }
+        check(TokenStore.list(ctx).none { it.id == id }) { "still in force" }
+        if (other.isNotEmpty()) answer(faulty, other, ActionClass.LAUNCH, "other.app", false)
+        return JSONObject()
+    }
+
+    // what a client may do about launching target while a change that gives it that access
+    // is being saved (after each step), and afterwards. the step `fails` fails, if given.
+    private fun offered(ctx: Context, change: String, id: String, target: String, fails: Step?): JSONObject {
+        val decide = {
+            // on a thread of its own, like another request: it hangs if the save has the lock.
+            onOwnThread {
+                Access.exclusive {
+                    val mode = TokenStore.list(ctx).first { it.id == id }.mode
+                    Permissions.decision(ctx, id, mode, ActionClass.LAUNCH, target).name
+                }
+            }
+        }
+        val during = JSONArray()
+        val faulty = FaultyStorage(ctx, { step, _ -> step == fails }) { during.put(decide()) }
+        try {
+            when (change) {
+                "allow_all" -> TokenStore.setMode(faulty, id, Defaults.MODE_ALLOW_ALL)
+                "approve" -> answer(faulty, id, ActionClass.LAUNCH, target, true)
+                "drop_denial" -> revokeGrants(faulty, id)
+                else -> throw IllegalArgumentException("unknown change: $change")
+            }
+        } catch (_: Storage.NotSaved) {
+            // counted in the failures below.
+        }
+        return JSONObject().put("during", during).put("after", decide())
+            .put("unsaved", Storage.problem() != null).put("failures", Storage.failures().size)
+            .put("warnings", faulty.warnings)
+    }
+
+    // the user denies what they approved a moment before, for `denied` (an app, or all of
+    // them), after the step `during` of saving that approval. again: it could not be saved
+    // at first, and is now being saved again.
+    private fun overruled(
+        ctx: Context, id: String, target: String, denied: String, again: Boolean, during: Step,
+    ): JSONObject {
+        var later: Permissions.Answer? = null
+        val slow = FaultyStorage(ctx, { _, _ -> false }) { step ->
+            if (later == null && step == during) later = Access.exclusive {
+                Permissions.remember(ctx, id, ActionClass.LAUNCH, denied, false)
+            }
+        }
+        if (again) {
+            answer(FaultyStorage(ctx, { step, _ -> step == Step.PREPARE }), id, ActionClass.LAUNCH, target, true)
+            check(Storage.problem() == null && Storage.failures().size == 1) { "nothing to save again" }
+            Storage.retry(slow)
+        } else {
+            answer(slow, id, ActionClass.LAUNCH, target, true)
+        }
+        Permissions.saveAnswer(ctx, checkNotNull(later) { "nothing was written" })
+        check(Storage.failures().isEmpty()) { "the approval is still offered" }
+        return JSONObject()
+    }
+
+    // set a client to allow-all, and deny it target just after the step `during` of saving
+    // that; then save the denial. breaks: from the denial on, nothing can be prepared any
+    // more. says whether each of the two was reported as done, and what the client may do
+    // then.
+    private fun deniedMeanwhile(ctx: Context, id: String, target: String, during: Step, breaks: Boolean): JSONObject {
+        var denial: Permissions.Answer? = null
+        val faulty = FaultyStorage(ctx, { step, _ -> breaks && denial != null && step == Step.PREPARE }) { step ->
+            if (denial == null && step == during) denial = onOwnThread {
+                Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false) }
+            }
+        }
+        val allowed = try {
+            TokenStore.setMode(faulty, id, Defaults.MODE_ALLOW_ALL)
+        } catch (_: Storage.NotSaved) {
+            false
+        }
+        Permissions.saveAnswer(faulty, checkNotNull(denial) { "$during was not reached" })
+        val mode = TokenStore.list(ctx).first { it.id == id }.mode
+        return JSONObject().put("allowed", allowed).put("denied", Storage.problem() == null)
+            .put("after", Permissions.decision(ctx, id, mode, ActionClass.LAUNCH, target).name)
+    }
+
+    // set a client to allow-all, and deny it target from another thread between the last check
+    // of that change and the rename that makes it. "waited": the denial had to wait for the
+    // rename, and was not in force before it. the rest is as for deniedMeanwhile.
+    private fun deniedAtRename(ctx: Context, id: String, target: String, breaks: Boolean): JSONObject {
+        val denying = FutureTask(Callable {
+            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false) }
+        })
+        val thread = Thread(denying)
+        var reached = false
+        var waited = false
+        val faulty = FaultyStorage(
+            ctx,
+            fails = { step, _ -> breaks && reached && step == Step.PREPARE },
+            before = { step ->
+                if (step == Step.LAND && !reached) {
+                    reached = true
+                    val held = Access.held()
+                    thread.start()
+                    // it either gets stuck at the lock, or gets through and ends.
+                    val stopped = setOf(Thread.State.BLOCKED, Thread.State.TERMINATED)
+                    val deadline = System.currentTimeMillis() + WAIT_S * 1000
+                    while (thread.state !in stopped && System.currentTimeMillis() < deadline) Thread.sleep(1)
+                    waited = held && thread.state == Thread.State.BLOCKED && Permissions.rules(ctx, id).isEmpty()
+                }
+            },
+        )
+        val allowed = try {
+            TokenStore.setMode(faulty, id, Defaults.MODE_ALLOW_ALL)
+        } catch (_: Storage.NotSaved) {
+            false
+        }
+        check(reached) { "the rename was not reached" }
+        Permissions.saveAnswer(faulty, denying.get(WAIT_S, TimeUnit.SECONDS))
+        val mode = TokenStore.list(ctx).first { it.id == id }.mode
+        return JSONObject().put("waited", waited)
+            .put("allowed", allowed).put("denied", Storage.problem() == null)
+            .put("after", Permissions.decision(ctx, id, mode, ActionClass.LAUNCH, target).name)
+    }
+
+    // "save again" at the very moment an approval turns out not to be saved, many times
+    // over: the retry already waits for the disk when the step fails, so it goes on as soon
+    // as the failed save lets go of it. "lost": approvals that are then neither in force
+    // nor still listed as failed.
+    private fun raceRetry(ctx: Context, id: String): JSONObject {
+        var lost = 0
+        repeat(RACES) { i ->
+            val target = "race.app$i"
+            var waited = false
+            val retry = Thread { try { Storage.retry(ctx) } catch (_: Storage.NotSaved) {} }
+            val faulty = FaultyStorage(ctx, { step, _ -> step == Step.PREPARE }) {
+                retry.start()
+                val deadline = System.currentTimeMillis() + WAIT_S * 1000
+                while (retry.state != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) Thread.sleep(1)
+                waited = retry.state == Thread.State.BLOCKED
+            }
+            answer(faulty, id, ActionClass.LAUNCH, target, true)
+            check(waited) { "the retry did not wait for the save" }
+            retry.join(WAIT_S * 1000)
+            val given = Permissions.rules(ctx, id).any { it.target == target }
+            if (!given && Storage.failures().isEmpty()) lost++
+        }
+        return JSONObject().put("races", RACES).put("lost", lost)
+            .put("given", Permissions.rules(ctx, id).size)
+    }
+
+    // set a client to allow-all, with a disk that does not answer until releaseSave. any
+    // other save, also of the ui, then waits for this one.
+    private fun blockSave(ctx: Context, id: String) {
+        val blocked = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val slow = FaultyStorage(ctx, { _, _ -> false }) {
+            blocked.countDown()
+            done.await(BLOCK_MAX_S, TimeUnit.SECONDS)
+        }
+        unblock = done
+        saver = Thread { TokenStore.setMode(slow, id, Defaults.MODE_ALLOW_ALL) }.also { it.start() }
+        check(blocked.await(WAIT_S, TimeUnit.SECONDS)) { "nothing was written" }
+    }
+
+    // whether the save was blocked until now.
+    private fun releaseSave(): Boolean {
+        val thread = checkNotNull(saver) { "no save is blocked" }
+        val blocked = thread.isAlive
+        unblock?.countDown()
+        thread.join(WAIT_S * 1000)
+        check(!thread.isAlive) { "still saving" }
+        saver = null
+        return blocked
+    }
+
     // take the authorization lock and keep it, so every request stops where it next
     // tries to act. release switches a surface off and on, or revokes a client (if one
     // is given), before letting go: the revocation then falls exactly between a
@@ -104,12 +575,14 @@ class TestHooks : BroadcastReceiver() {
         check(thread.isAlive) { "the hold timed out" }
         onRelease = {
             if (surface.isNotEmpty()) offAndOn(ctx, surface)
-            if (client.isNotEmpty()) TokenStore.revoke(ctx, client)
+            // only what is in memory: this runs with the lock held.
+            if (client.isNotEmpty()) TokenStore.drop(ctx, client)
         }
         released?.countDown()
         thread.join(WAIT_S * 1000)
         check(!thread.isAlive) { "still holding the lock" }
         holder = null
+        if (client.isNotEmpty()) TokenStore.revoke(ctx, client)  // now save it
     }
 
     // redeem a code on a permit that was valid when checked, and is revoked (or not)
@@ -164,7 +637,7 @@ class TestHooks : BroadcastReceiver() {
         val record = checkNotNull(TokenStore.redeem(permit, ctx, code, System.currentTimeMillis(), "late")) { "bad code" }
         // on a thread of its own, as from the ui: it hangs here if sending holds the lock.
         val strike = {
-            offMain {
+            onOwnThread {
                 when (revoke) {
                     "client" -> TokenStore.revoke(ctx, record.id)
                     "listener" -> generation.retire()
@@ -213,7 +686,7 @@ class TestHooks : BroadcastReceiver() {
         var back = 0
         var lost = 0
         repeat(RACES) {
-            val victim = TokenStore.mintLegacy(ctx, "victim")
+            val victim = mint(ctx, "victim")
             val code = TokenStore.startPairing(System.currentTimeMillis())
             val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
             val start = CyclicBarrier(2)
@@ -236,9 +709,9 @@ class TestHooks : BroadcastReceiver() {
     // waits while someone else has the lock, and takes effect once they let go.
     private fun lockedChanges(ctx: Context): JSONObject {
         val original = TokenStore.list(ctx).map { it.id }
-        val client = TokenStore.mintLegacy(ctx, "locked")
+        val client = mint(ctx, "locked")
         val changes = listOf<Pair<String, () -> Any>>(
-            "mint" to { TokenStore.mintLegacy(ctx, "locked") },
+            "mint" to { mint(ctx, "locked") },
             "mode" to { TokenStore.setMode(ctx, client.id, Defaults.MODE_ALLOW_ALL) },
             "revoke" to { TokenStore.revoke(ctx, client.id) },
         )
@@ -257,8 +730,7 @@ class TestHooks : BroadcastReceiver() {
         return out
     }
 
-    // broadcasts arrive on the main thread, where android refuses network use.
-    private fun <T> offMain(block: () -> T): T {
+    private fun <T> onOwnThread(block: () -> T): T {
         val task = FutureTask(Callable { block() })
         Thread(task).start()
         return task.get(WAIT_S, TimeUnit.SECONDS)
@@ -267,12 +739,20 @@ class TestHooks : BroadcastReceiver() {
     // a manifest receiver is a new object for each broadcast; the state is not.
     private companion object {
         const val HOLD_MAX_S = 30L
+        const val BLOCK_MAX_S = 180L  // the suite goes through the ui meanwhile, which is slow
         const val WAIT_S = 5L
         const val SETTLE_MS = 300L
         const val RACES = 50
 
+        // the preference files of the old format.
+        const val OLD_CLIENTS = "auth"
+        const val OLD_RULES = "perms"
+        val OLD = listOf(OLD_CLIENTS, OLD_RULES)
+
         @Volatile var holder: Thread? = null
         @Volatile var released: CountDownLatch? = null
         @Volatile var onRelease: (() -> Unit)? = null
+        @Volatile var saver: Thread? = null
+        @Volatile var unblock: CountDownLatch? = null
     }
 }

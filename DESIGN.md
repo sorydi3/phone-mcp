@@ -143,15 +143,114 @@ is about to act:
   to cancel, and a revocation after admission does not stop it. the answer to `/pair`
   carries a token, so it is sent on the new client's own permit.
 
-every change to the token list (pairing, minting, modes, revoking) rewrites all of it,
-so each holds the same lock from read to write; otherwise a pairing could save the
-list it read before a revocation, and bring the revoked client back. a client's grants
-go in the same step as its token.
+the clients and their grants that are in force are one immutable value in `Storage`, which
+is replaced only under the same lock; otherwise a pairing could put back the list it read
+before a revocation, and the revoked client with it. requests go only by that value.
 
-nothing under the lock blocks, since the main thread takes it. the interfaces are read
-before it is taken and the generation is checked after, under it. a revoked http or
-mcp request is dropped unanswered; a broadcast gets an error. a command already
-admitted counts as started: retiring its listener interrupts it, but switching off
+the disk has a copy, all of it in one app-private file, `access.json`: a line with the
+sha-256 of the rest, then json with the clients, their modes, and their grants. the pairing
+window is not in it: a restart closes it. the file is only ever replaced as a whole
+(`StateFile`): the new content is written beside it and synced, renamed over it, and the
+directory is synced. **a save either lands whole or not at all**: a restart finds one state
+that was saved, never a client without its denials, and a save that fails has nothing to put
+back. the rename is the point where it lands. if only the directory sync after it fails, a
+restart of the app finds the new state but a power loss might not, so the change counts as
+made, and is reported as not safely saved. that includes a file system that cannot sync a
+directory at all (`EINVAL`): there, every change is reported so. for a change that gives
+access, `Storage.give` itself shows that toast, so it comes wherever the change was made: in
+the ui, by a remembered approval over another app, or by a client that pairs.
+
+a change reports success (in the ui, or by sending a client its token) only once it is on
+disk, so a crash cannot undo it. what happens before that depends on the change:
+
+- one that takes access away (revoking, clearing, ask mode, a remembered denial, dropping
+  an approval) is in force at once, and then saved. if that fails it stays in force, but
+  a restart may undo it.
+- one that gives access (a new token, allow-all, a remembered approval, dropping a denial)
+  is an offer: it is saved first, and in force only after that, so it lets no concurrent
+  request through if it fails. a remembered approval admits just the command it was given
+  for until then. a later change to the same thing overrules an offer that is still being
+  saved, or that failed and could be saved again. a denial for all apps also overrules
+  the offers for single apps that it covers, since a rule for one app would outrank it
+  (an approval already in force does, as always).
+  an offer is written together with everything in force, so it cannot land without a
+  denial from before it. access can be taken away at any moment, so that is checked again
+  just before the rename, and the lock is held for both, so nothing comes between them: if
+  anything has changed, the new file is dropped and written again with the change in it.
+  so a denial that comes while allow-all is being written is in the same file, or, if that
+  cannot be written, allow-all does not land either. what is taken away once the offer has landed is a later change on top of it, with its own save
+  and its own report, like any other.
+  an overruled offer is neither made nor failed, and `Storage.give` says so: a token that
+  "revoke all" cancelled while it was being saved is not shown, copied, or sent (a pairing
+  request is dropped like any revoked one).
+
+a grant is revoked by its id, and whether that takes access away or gives it depends on the
+grant, so an id must mean one grant. ids are 128 random bits, and one that any grant in force
+has, or that was given out before since the app started (also to an offer), is drawn again.
+revoking drops exactly the grant that was looked at.
+
+a client is revoked, and its grants are found, by its id, so that has to mean one client. ids
+are made in the same way, and those loaded at the start are not given out again either, even
+once their clients are revoked. if the saved clients could not be read, a new client may get
+its id before "save again" recovers them, so its id is compared again with the clients in
+force when it is saved, under the same monitor that recovery needs. if a recovered client has
+it, the new one fails like one that cannot be saved: nothing is written, no token is given
+out, the failure is listed, and it must be added again. clients must treat an id as an opaque
+string: it is 32 hex characters now, and was 6 before. a short one that is already saved
+stays valid, and is not replaced. (only the e2e suite looks at the length, to notice if ids get shorter again.)
+
+a file that is damaged, cut short, of an unknown version, or that cannot be read lets nobody
+in, and so does one that is ambiguous (two clients with the same id, two grants with the same
+id, or two grants of one client for the same action and app): no client is in force, a toast
+and the clients tab say so, and the file is left alone.
+"save again" reads it once more; "revoke all" or a new client starts over and replaces it.
+only a file that does not exist counts as empty.
+
+**there is no migration.** `access.json` is the only state file. upstream mimic, and this
+fork before it, had two preference files, `auth` (clients) and `perms` (grants). they are
+never read: every client has to be paired again. if there is no `access.json` but either of
+them (or the backup android keeps of it while writing) exists, whatever is in it, that is
+treated like a damaged file: nobody is let in, and a toast and the clients tab say that data
+in an old format was found and is not imported. there is nothing to "save again" then.
+"revoke all" or a new client starts over: `access.json` is written, and once it and the
+directory are synced the old files are deleted. that is tried once. if it fails, or the app
+dies before it, they are leftovers: once `access.json` exists, readable or not, they are
+ignored, so they cannot bring back a client, or get in the way of a start or a save.
+
+`Storage` uses the disk without the lock, and refuses to on the main thread or with the
+lock held. the one exception is the rename: the main thread may have to wait for it, but
+not for writing or syncing. the first read is no exception: until it is done, the ui lists
+nothing and can change nothing, or start pairing.
+the ui makes a change in two steps: what is in memory at once, on the main thread (access
+is taken away, or an offer is announced), and the save on one background thread. so a
+revocation never waits behind another save, and overrules the offers made before it even if their save has not begun. the client list is not rebuilt
+until all changes are saved, except in a new activity, which has none yet.
+
+a legacy token is shown and copied only once it is saved, which may be late. so the activity
+counts what makes an earlier credential outdated: starting to pair, revealing a token,
+"revoke all", and being paused (it may be replaced then). if the count has gone up since the
+token was asked for, it is neither shown nor copied, so it cannot take the place of a newer
+code or token on the clipboard. its client is made all the same, and is in the list: nobody
+has the token, so the user can revoke it and reveal another.
+
+two things are tracked when a save fails: whether the file differs from what is in force
+(access taken away, but not saved), and offers that were not made, for which the file is in
+order but the user did not get what they asked for. an offer is either being saved or
+listed as failed, and moves between the two in one step under the lock, so a "save again"
+at the moment it fails cannot lose it. a toast tells of any failure in the ui or of a
+remembered answer, and the clients tab lists both, with "save again", until saved, dismissed
+(offers), or overruled by a later change. the list is in memory: after a restart it is
+gone, and what is on disk is in force. a pairing whose token cannot be saved gets a 500, is
+listed until dismissed, and must be done again.
+
+the surface toggles, the approval switch, and the bind address are not covered: they are
+still written in the background, and a crash right after a change can undo it. making
+these security settings, the kill switch above all, durable is a separate follow-up.
+
+nothing under the lock blocks, but for that rename, since the main thread takes it. the
+interfaces are read before it is taken and the generation is checked after, under it. a
+revoked http or mcp request is dropped unanswered; a broadcast gets an error. a command
+already admitted counts as started: retiring its listener interrupts it, but switching off
 only its surface, or revoking its client, lets it finish and drops the result, and an
 action already handed to android, such as a tap in progress, cannot be undone.
 
@@ -272,10 +371,10 @@ loopback bind, is the real gate). there is no setting that turns the token gate
 off, and `STATUS` is behind it on every surface, intents included; only pairing and
 `/healthz` are not.
 
-`TokenStore` keeps a set of per-client tokens in app-private shared preferences (a
-json array, unreadable by other apps without root) and verifies a candidate in
-constant time against every one. each record carries the secret, a short non-
-secret `id`, a label, a kind, and a creation time.
+`TokenStore` keeps a set of per-client tokens in an app-private file (see revocation,
+above; unreadable by other apps without root) and verifies a candidate in constant
+time against every one. each record carries the secret, a non-
+secret, opaque `id`, a label, a kind, and a creation time.
 
 a client gets a token two ways. **pairing**: the user taps "start pairing", which
 opens a short in-memory window (`PAIRING_WINDOW_MS`) and shows a one-time,
@@ -299,6 +398,20 @@ wildcard, and with no rule the token's `mode` decides (`allow_all` -> allow,
 `ask` -> prompt). the target is the launched package for launch, the foreground
 app (`rootInActiveWindow.packageName`) for reads/input/screenshot, and `*` for the
 listing; `status`/`pair` are exempt from approval (`status` still needs a token).
+
+a launch is resolved once, before it is authorized (`Commands.resolveLaunch`), and the
+result is used for the decision, the prompt, the remembered rule, and `startActivity`, so
+what starts is what was approved:
+
+- `component`: that component, authorized as its package. a `package` that differs is an
+  error, whatever the client's grants.
+- `action`/`uri` with `package`: confined to that package.
+- `action`/`uri` alone: pinned to the one activity android would start, and authorized as
+  its package. if android would show its chooser, or no app is visible to mimic, nothing
+  is launched, and the client is told to name a package.
+- `package`: its launcher activity.
+
+that an app is missing or has nothing to launch is reported only after authorization.
 
 an `ask` decision calls `MimicService.promptPermission`, which posts an allow/deny
 overlay to the main thread and blocks the request thread on a latch until the user

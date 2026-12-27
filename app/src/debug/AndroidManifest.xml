@@ -11,5 +11,20 @@
             android:name=".TestHooks"
             android:exported="true"
             android:permission="android.permission.DUMP" />
+
+        <!-- see TestChoices.kt. exported because android 14 hides activities that are not
+             from implicit intents. they are blank and do nothing. -->
+        <activity android:name=".TestChoiceA" android:exported="true">
+            <intent-filter>
+                <action android:name="com.khimaros.mimic.test.CHOOSE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".TestChoiceB" android:exported="true">
+            <intent-filter>
+                <action android:name="com.khimaros.mimic.test.CHOOSE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

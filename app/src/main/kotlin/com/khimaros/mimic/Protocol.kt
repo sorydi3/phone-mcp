@@ -199,7 +199,7 @@ object Defaults {
     const val PAIRING_WINDOW_MS = 2 * 60_000L
     const val CODE_ATTEMPTS = 5
     const val TOKEN_BYTES = 24         // per-client secret
-    const val TOKEN_ID_BYTES = 3       // short handle, 6 hex chars
+    const val TOKEN_ID_BYTES = 16      // non-secret handle, 32 hex chars; opaque to clients
 
     // a token's kind, recorded for display and provenance.
     const val KIND_PAIRED = "paired"   // minted by redeeming a one-time code

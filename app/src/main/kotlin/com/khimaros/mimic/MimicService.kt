@@ -26,6 +26,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.RadioGroup
 import android.widget.TextView
+import android.widget.Toast
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -90,6 +91,17 @@ class MimicService : AccessibilityService() {
             mainHandler.post { removePrompt() }
             promptLock.unlock()
         }
+    }
+
+    // the user has just answered a prompt, over some other app, and the answer could not
+    // be saved. the clients tab says more, and offers to try again.
+    fun tellNotSaved() = tell(R.string.not_saved_toast)
+
+    // something is wrong with the saved clients, found at start: the ui may not be open.
+    fun tellStorageProblem() = tell(R.string.storage_problem_toast)
+
+    private fun tell(text: Int) {
+        mainHandler.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
     }
 
     private fun showPrompt(label: String, id: String, cls: String, target: String, onResult: (PromptOutcome) -> Unit) {

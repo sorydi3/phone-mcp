@@ -13,8 +13,9 @@ enum class Surface { INTENTS, HTTP, MCP }
 // with the check, and revocation waits for it or comes first. nothing that blocks
 // belongs under the lock, since the main thread takes it: waits for the user go
 // through Permit.await, which revocation interrupts, responses are sent through
-// Permit.deliver, which revocation cancels, and the interfaces are read before it is
-// taken.
+// Permit.deliver, which revocation cancels, the interfaces are read before it is
+// taken, and changes are saved to disk without it, but for the rename at the end, which
+// is short (see Storage).
 object Access {
     private val lock = Any()
 
@@ -34,6 +35,9 @@ object Access {
     class Revoked : IOException("revoked: the client, surface, or address this request used was turned off")
 
     fun <T> exclusive(block: () -> T): T = synchronized(lock) { block() }
+
+    // whether this thread has the lock.
+    fun held(): Boolean = Thread.holdsLock(lock)
 
     // run a state change that may revoke requests. those that it does revoke are
     // stopped before this returns: a wait is interrupted, and an admitted response is

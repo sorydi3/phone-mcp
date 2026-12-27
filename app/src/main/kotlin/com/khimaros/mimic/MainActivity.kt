@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -24,6 +23,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 
 // a dark, minimal onboarding screen split into bottom tabs: general (accessibility
 // + draw-over status, require-approval, boot, and a global "enable mimic" kill
@@ -62,14 +62,22 @@ class MainActivity : Activity() {
 
     // a client pairing over http mints a token from a server worker thread, off
     // the ui; refresh the list live so it does not require an exit/reopen. always
-    // posted: a change made on the main thread calls this with Access's lock held.
-    private val authListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        clients.post { refresh() }
-    }
+    // posted, so that it never runs inside whatever made the change. the same goes for a
+    // remembered answer, and for either one failing to save.
+    private val storageListener: () -> Unit = { clients.post { refresh() } }
+
+    // a change made from the ui has ended (see change).
+    private val changedListener: () -> Unit = { refresh() }
 
     // ticks down the visible pairing code, clearing it once used or expired.
     private val ticker = Handler(Looper.getMainLooper())
     private var countdown: Runnable? = null
+
+    // goes up whenever what is shown and copied as the latest credential is outdated: the
+    // user asks for another one, or revokes all, or this activity is paused (it may be
+    // replaced then). a result that comes later than that is neither shown nor copied. main
+    // thread only.
+    private var presenting = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,22 +96,31 @@ class MainActivity : Activity() {
         // the code and token are copied to the clipboard the moment they are
         // shown, so the common path is one tap.
         findViewById<Button>(R.id.start_pairing).setOnClickListener {
+            presenting++
             val code = TokenStore.startPairing(System.currentTimeMillis())
             copy(code)
             startCountdown(code)
         }
         findViewById<Button>(R.id.legacy_token).setOnClickListener {
+            val mine = ++presenting
             stopCountdown()
-            val rec = TokenStore.mintLegacy(this, Defaults.KIND_LEGACY)
-            creds.text = getString(R.string.legacy_fmt, rec.token)
-            refresh()
-            copy(rec.token)
+            change({ TokenStore.beginMintLegacy(applicationContext, Defaults.KIND_LEGACY) }) { rec ->
+                // saving can take a while, so there may be a newer code or token by now. or
+                // "revoke all" may have cancelled this one, or revoked it just now, and a
+                // token that does not work is neither shown nor copied.
+                if (mine == presenting && rec != null && TokenStore.current(applicationContext, rec) != null) {
+                    creds.text = getString(R.string.legacy_fmt, rec.token)
+                    copy(rec.token)
+                }
+            }
         }
         findViewById<Button>(R.id.clear_paired).setOnClickListener {
+            val mine = ++presenting
             stopCountdown()
-            TokenStore.clear(this)
-            creds.text = getString(R.string.cleared)
-            refresh()
+            creds.text = ""
+            change({ TokenStore.beginClear(applicationContext) }) {
+                if (mine == presenting) creds.text = getString(R.string.cleared)
+            }
         }
 
         // the global "enable mimic" kill switch (general tab) and the three per-
@@ -218,15 +235,19 @@ class MainActivity : Activity() {
         AppState.applyHost(this)
         showState(serviceStatus, R.string.service_state, MimicService.isEnabled())
         showState(overlayState, R.string.overlay_state, Settings.canDrawOverlays(this))
+        Storage.onChanged = storageListener  // before the refresh, to miss nothing
+        if (!Storage.loaded()) SAVER.execute { Storage.load(applicationContext) }
         refresh()
         HostService.onBoundChanged = boundListener
         updateAddress()
-        TokenStore.observe(this, authListener)
+        onChanged = changedListener
     }
 
     override fun onPause() {
+        presenting++
         if (HostService.onBoundChanged === boundListener) HostService.onBoundChanged = null
-        TokenStore.unobserve(this, authListener)
+        if (Storage.onChanged === storageListener) Storage.onChanged = null
+        if (onChanged === changedListener) onChanged = null
         stopCountdown()
         super.onPause()
     }
@@ -257,15 +278,88 @@ class MainActivity : Activity() {
         countdown = null
     }
 
+    // make a change to the clients or their grants. begin runs here and now, so that what
+    // takes access away does not wait behind other changes that are being saved. it
+    // returns the rest, which runs off the main thread, since it returns only once the
+    // change is saved, which can take a while (see TokenStore and Storage). until then
+    // nothing on screen says it is done: the list is not rebuilt, and done runs only if it
+    // was saved, or cancelled by a later change (see beginMintLegacy). if it was not, a toast
+    // says so, even if this activity is gone by then, and the rebuilt list says what was not
+    // saved. if it was, but might not survive a power loss, Storage.give has its own toast.
+    private fun <T> change(begin: () -> (() -> T), done: (T) -> Unit = {}) {
+        val app = applicationContext
+        val save = begin()
+        changing++
+        SAVER.execute {
+            val saved = try { Saved(save()) } catch (_: Storage.NotSaved) { null }
+            ticker.post {
+                changing--
+                if (saved != null) done(saved.result)
+                else Toast.makeText(app, R.string.not_saved_toast, Toast.LENGTH_LONG).show()
+                onChanged?.invoke()  // this activity may have been replaced meanwhile
+            }
+        }
+    }
+
     // rebuild the clients list (clients tab): one block per token.
     private fun refresh() {
+        // change does this when it ends. but a new activity has no list yet, and without
+        // one nobody could be revoked until then.
+        if (changing > 0 && clients.childCount > 0) return
         clients.removeAllViews()
+        // the first read of the disk is not done here either (see onResume). until it is,
+        // there is nothing to change.
+        val loaded = Storage.loaded()
+        for (id in listOf(R.id.start_pairing, R.id.legacy_token, R.id.clear_paired))
+            findViewById<Button>(id).isEnabled = loaded
+        if (!loaded) {
+            clients.addView(mutedText(getString(R.string.loading)))
+            return
+        }
+        showNotSaved(Storage.problem(), Storage.failures())
         val records = TokenStore.list(this)
         if (records.isEmpty()) {
             clients.addView(mutedText(getString(R.string.no_clients)))
             return
         }
         for (r in records) clients.addView(clientRow(r))
+    }
+
+    // above the list: what is wrong with the copy on disk, and each change that was not made
+    // because it could not be saved. trying again does both, except for a new client, which
+    // has to be added again; dismissing gives up on the second, but the first stays until
+    // it is solved. for data in the old format there is nothing to try again, only to start
+    // over.
+    private fun showNotSaved(problem: Storage.Problem?, failures: List<Storage.Offer>) {
+        if (problem == null && failures.isEmpty()) return
+        when (problem) {
+            Storage.Problem.UNREADABLE -> R.string.unreadable
+            Storage.Problem.OLD_FORMAT -> R.string.old_format
+            Storage.Problem.NOT_SAVED -> R.string.not_saved
+            null -> null
+        }?.let { clients.addView(mutedText(getString(it))) }
+        for (f in failures) clients.addView(mutedText(f.text(this)))
+        val retry = { Storage.retry(applicationContext) }
+        val again = problem != null && problem != Storage.Problem.OLD_FORMAT
+        if (again || failures.any { it.again }) clients.addView(Button(this).apply {
+            text = getString(R.string.retry_save)
+            contentDescription = getString(R.string.retry_save)
+            palette.styleButton(this, compact = true)
+            setOnClickListener {
+                isEnabled = false
+                change({ retry })
+            }
+        })
+        if (failures.isEmpty()) return
+        clients.addView(Button(this).apply {
+            text = getString(R.string.dismiss_not_saved)
+            contentDescription = getString(R.string.dismiss_not_saved)
+            palette.styleButton(this, compact = true)
+            setOnClickListener {
+                Storage.dismissFailures()
+                refresh()
+            }
+        })
     }
 
     // one client: a neutral card (label/id/kind, mode toggle, revoke) followed by
@@ -301,8 +395,8 @@ class MainActivity : Activity() {
             ).apply { marginEnd = dp(6) }
             setOnClickListener {
                 val next = if (r.mode == Defaults.MODE_ALLOW_ALL) Defaults.MODE_ASK else Defaults.MODE_ALLOW_ALL
-                TokenStore.setMode(this@MainActivity, r.id, next)
-                refresh()
+                isEnabled = false
+                change({ TokenStore.beginSetMode(applicationContext, r.id, next) })
             }
         })
         header.addView(Button(this).apply {
@@ -311,8 +405,8 @@ class MainActivity : Activity() {
             contentDescription = getString(R.string.revoke_desc, r.id)
             palette.styleButton(this, compact = true)
             setOnClickListener {
-                TokenStore.revoke(this@MainActivity, r.id)
-                refresh()
+                isEnabled = false
+                change({ TokenStore.beginRevoke(applicationContext, r.id) })
             }
         })
         block.addView(header)
@@ -337,8 +431,8 @@ class MainActivity : Activity() {
             contentDescription = getString(R.string.revoke_desc, g.id)
             palette.styleButton(this, compact = true)
             setOnClickListener {
-                Permissions.revoke(this@MainActivity, tokenId, g.id)
-                refresh()
+                isEnabled = false
+                change({ Permissions.beginRevoke(applicationContext, tokenId, g.id) })
             }
         })
         return row
@@ -391,5 +485,16 @@ class MainActivity : Activity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+    }
+
+    // what a change that did not fail returned, which may be null.
+    private class Saved<T>(val result: T)
+
+    // like a change, these can outlive the activity it was made from. the two vars are
+    // for the main thread only.
+    private companion object {
+        val SAVER = Executors.newSingleThreadExecutor()  // one at a time, in order
+        var changing = 0
+        var onChanged: (() -> Unit)? = null
     }
 }

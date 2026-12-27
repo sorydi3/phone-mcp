@@ -181,7 +181,9 @@ that local server require.
 - R7.3 an opt-in "start on boot" restores the surfaces after a reboot.
 - R7.4 the ui lists active clients (label, id, kind) and updates live as clients
   pair; it copies the code and token to the clipboard when shown and the bind
-  address on demand, so the common path needs no manual selection.
+  address on demand, so the common path needs no manual selection. a token that is
+  ready only after the user has asked for a newer code or token, or has left the
+  screen, is neither shown nor copied.
 - R7.5 the bind interface is chosen in the ui from loopback and each detected
   vpn tunnel address, shown with its interface name; a non-loopback choice is
   flagged as plain http over a vpn that mimic cannot identify.
@@ -200,7 +202,9 @@ that local server require.
   read (dump/find/wait), interact (tap/long-press/swipe/click/scroll/global), type
   (set-text), launch, screenshot, packages; status and pair are exempt. the target
   is the launched app for launch, the foreground app for reads/input/screenshot,
-  and all apps for the package listing.
+  and all apps for the package listing. the app a launch is authorized as is the app
+  it starts, however it is asked for; a package and component that disagree are
+  refused.
 - R8.3 each token has a mode: ask (prompt on an unknown class/app) or allow-all
   (never prompt). every client defaults to ask; a headless client that cannot
   answer a prompt is set to allow-all from its row in the ui.
@@ -216,3 +220,17 @@ that local server require.
   with the token when it is revoked). the ui lists each client's grants and mode.
   remembering and revoking grants happen at the device (prompt or ui), never from
   a remote client.
+- R8.7 a change to tokens, modes, or grants is on disk before it is reported as done,
+  so a crash cannot bring back a revoked client or grant. one that gives access has no
+  effect before that. tokens, modes, and grants are saved as one: a save lands whole or
+  not at all, so a restart never finds a mix of two states, whatever failed. any change
+  that cannot be saved is reported at the device, and can be tried again (a new client
+  must be added again). one that is made, but might not survive a power loss, is reported
+  too. a new token that is revoked before it is saved is never shown or given out.
+- R8.8 saved tokens, modes, and grants that are damaged, ambiguous (two clients or two
+  grants with one id, or two grants for the same thing), or cannot be read let no client
+  in, and the device says so. they are not overwritten until the user starts over.
+- R8.9 clients and grants saved in the older format (upstream mimic's) are not migrated:
+  every client must be paired again. if only such data is found, R8.8 applies: no client
+  is let in, and the device says that it was found and is not imported. it is deleted only
+  when the user starts over. next to data in the current format it is ignored.
