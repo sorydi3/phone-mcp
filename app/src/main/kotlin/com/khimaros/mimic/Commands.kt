@@ -178,7 +178,7 @@ object Commands {
         val service = MimicService.instance
         if (service == null) {
             entry.log(AuditLog.NOT_ASKED)
-            return fail("permission_required: enable the mimic accessibility service to approve")
+            return fail("permission_required: enable the Phone MCP accessibility service to approve")
         }
         var approval: Permissions.Answer? = null
         // kept until the approved command has ended, or the next request's prompt would come

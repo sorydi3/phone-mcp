@@ -16,7 +16,7 @@ object Blocklist {
     // all a client hears: not which app, nor whether it is installed.
     const val ERROR = "blocked"
     const val PASSWORD_ERROR = "refused: password field"
-    const val OWN_ERROR = "refused: only the user can operate mimic's own screen"
+    const val OWN_ERROR = "refused: only the user can operate Phone MCP's own screen"
     const val UNKNOWN_ERROR = "cannot tell which apps are on screen; try again"
     // these name no app either: which one it is now is not for the client to know.
     const val FRONT_ERROR = "refused: the app in front changed; look at the screen again"

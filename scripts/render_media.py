@@ -22,9 +22,10 @@ APK = ROOT / "app/build/outputs/apk/debug/app-debug.apk"
 ICON_SVG = ROOT / "docs/media/icon.svg"
 HERO_PNG = ROOT / "docs/media/hero.png"
 
-PKG = "com.khimaros.mimic"
-ACTIVITY = f"{PKG}/{PKG}.MainActivity"
-SERVICE = f"{PKG}/{PKG}.MimicService"
+PKG = "com.sorydi3.phonemcp"  # the applicationId
+CLASSES = "com.khimaros.mimic"  # the namespace
+ACTIVITY = f"{PKG}/{CLASSES}.MainActivity"
+SERVICE = f"{PKG}/{CLASSES}.MimicService"
 DEVICE_PORT = 8473
 DEFAULT_ADB_PORT = 5054
 DEFAULT_SERIAL = "emulator-5576"
@@ -348,7 +349,7 @@ def capture_live_frames(dev: AdbDevice, frames_dir: pathlib.Path, host_port: int
         select_tab(dev, "general")
         ensure_switch(dev, "fine-grained permissions", True)
         ensure_switch(dev, "restart surfaces on boot", False)
-        ensure_switch(dev, "enable mimic", True)
+        ensure_switch(dev, "enable Phone MCP", True)
         select_tab(dev, "surfaces")
         ensure_switch(dev, "intents", True)
         ensure_switch(dev, "local http", True)
@@ -462,7 +463,7 @@ def build_compose_html(icon_markup: str, frames: list[pathlib.Path]) -> str:
   <div class="topbar">
     <div class="brand">
       {icon_markup}
-      <span class="brand-name">mimic</span>
+      <span class="brand-name">Phone MCP</span>
       <span class="brand-sep">|</span>
       <span class="brand-sub">android accessibility automation over intents, http, and mcp</span>
     </div>

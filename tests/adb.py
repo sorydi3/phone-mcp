@@ -18,11 +18,12 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-PKG = "com.khimaros.mimic"
-ACTIVITY = f"{PKG}/{PKG}.MainActivity"
-SERVICE = f"{PKG}/{PKG}.MimicService"
-RECEIVER = f"{PKG}/.CommandReceiver"
-HOOKS = f"{PKG}/.TestHooks"  # debug builds only
+PKG = "com.sorydi3.phonemcp"  # the applicationId
+CLASSES = "com.khimaros.mimic"  # the namespace. it differs, so "PKG/.Class" names no class
+ACTIVITY = f"{PKG}/{CLASSES}.MainActivity"
+SERVICE = f"{PKG}/{CLASSES}.MimicService"
+RECEIVER = f"{PKG}/{CLASSES}.CommandReceiver"
+HOOKS = f"{PKG}/{CLASSES}.TestHooks"  # debug builds only
 ACTION = PKG + ".action."
 PORT = 8473
 BASE = f"http://127.0.0.1:{PORT}"
@@ -312,10 +313,10 @@ def set_approval(value):
 
 
 def set_master(value):
-    """toggle the global 'enable mimic' kill switch (general tab); off disables
+    """toggle the global 'enable Phone MCP' kill switch (general tab); off disables
     every surface."""
     select_tab("general")
-    ensure_switch("enable mimic", value)
+    ensure_switch("enable Phone MCP", value)
 
 
 def host_notifications():
@@ -584,7 +585,7 @@ def wait_http(timeout=15):
 
 def prompt_allow():
     """the approval prompt's allow button, or None if no prompt is showing."""
-    return node_with(ui(), "mimic allow action")
+    return node_with(ui(), "Phone MCP allow action")
 
 
 def wait_prompt(shown=True, timeout=10):

@@ -1,12 +1,12 @@
-# <img src="docs/media/icon.svg" alt="" width="40"> mimic
+# <img src="docs/media/icon.svg" alt="" width="40"> Phone MCP
 
-an Android accessibility service that exposes screen reading and UI interaction to local automation over intents, HTTP, and MCP.
+an Android accessibility service that exposes screen reading and UI interaction to local automation over intents, HTTP, and MCP. a hardened fork of [khimaros/mimic](FORK.md), under the same license, GPL-3.0; the CLI, the MCP tools, and the code are still called `mimic`, and so is the app in most of the docs.
 
 ![mimic 3-up dark OLED Android screens](docs/media/hero.png)
 
 status: active | tags: android, ai, cli
 
-driving an Android device from a script or agent usually means slow screenshots, brittle coordinates, or root access. mimic reads the live accessibility tree on-device, filters it down to named actionable elements, and drives taps, typing, scrolling, and app launches over three independently toggleable, token-gated surfaces.
+driving an Android device from a script or agent usually means slow screenshots, brittle coordinates, or root access. Phone MCP reads the live accessibility tree on-device, filters it down to named actionable elements, and drives taps, typing, scrolling, and app launches over three independently toggleable, token-gated surfaces.
 
 ## features
 
@@ -25,9 +25,9 @@ make
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-> **warning:** upstream mimic releases do not include this fork's hardening. do not install them or point an app updater at the upstream repository. the fork still shares upstream's package name and version number, so neither tells the two apart. if upstream mimic is installed, uninstall it first: android will not replace it with a build signed by a different key, and uninstalling also clears its tokens and settings.
+> **warning:** upstream mimic releases do not include this fork's hardening. do not install them or point an app updater at the upstream repository. this fork is **Phone MCP**, `com.sorydi3.phonemcp`; upstream is **mimic**, `com.khimaros.mimic`. if upstream mimic is installed, uninstall it first: it is a separate app to Android, so installing this one neither replaces it nor turns it off, and both use port 8473.
 
-open **mimic**, enable the accessibility service in system settings, turn on **local http** (plus **mcp** or **intents** as needed) on the **surfaces** tab, and tap **start pairing** on **clients**. then copy the CLI from a checkout of this repo and run your first screen dump (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first). the dump waits for you to approve it on the device:
+open **Phone MCP**, enable the accessibility service in system settings, turn on **local http** (plus **mcp** or **intents** as needed) on the **surfaces** tab, and tap **start pairing** on **clients**. then copy the CLI from a checkout of this repo and run your first screen dump (from a host over ADB, run `adb forward tcp:8473 tcp:8473` first). the dump waits for you to approve it on the device:
 
 ```sh
 cp cli/mimic ./mimic && chmod +x mimic

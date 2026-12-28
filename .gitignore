@@ -8,6 +8,11 @@ captures/
 *.ap_
 *.dex
 
+# signing keys never belong here (docs/fork/SIGNING.md)
+*.jks
+*.keystore
+*.p12
+
 # ide
 .idea/
 *.iml

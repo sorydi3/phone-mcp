@@ -16,13 +16,13 @@
              from implicit intents. they are blank and do nothing. -->
         <activity android:name=".TestChoiceA" android:exported="true">
             <intent-filter>
-                <action android:name="com.khimaros.mimic.test.CHOOSE" />
+                <action android:name="${applicationId}.test.CHOOSE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
         <activity android:name=".TestChoiceB" android:exported="true">
             <intent-filter>
-                <action android:name="com.khimaros.mimic.test.CHOOSE" />
+                <action android:name="${applicationId}.test.CHOOSE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>

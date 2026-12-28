@@ -21,6 +21,11 @@ MISE_TOML =ROOT / "mise.toml"
 MAKEFILE = ROOT / "Makefile"
 GRADLE = ROOT / "app/build.gradle.kts"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
+SIGNING = ROOT / "docs/fork/SIGNING.md"
+
+APP_ID = "com.sorydi3.phonemcp"
+NAMESPACE = "com.khimaros.mimic"
+SECRETS = {"PHONEMCP_KEYSTORE_BASE64", "PHONEMCP_KEYSTORE_PASSWORD", "PHONEMCP_KEY_ALIAS", "PHONEMCP_KEY_PASSWORD"}
 
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 FULL_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -117,7 +122,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("actions/checkout@", publish_job)
         self.assertIn('--notes "$(cat .github/release-notes.md)"', publish_job)
         self.assertIn("--generate-notes", publish_job)
-        self.assertIn("mimic-*.apk", publish_job)
+        self.assertIn("phone-mcp-*.apk", publish_job)
         self.assertIn("SHA256SUMS", publish_job)
 
     def test_mise_and_makefile_contract(self):
@@ -152,6 +157,100 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("dump badging", self.text)
         self.assertIn("apksigner", self.text)
         self.assertIn("CN=Android Debug", self.text)
+
+    def test_runs_only_for_a_tag_and_not_without_the_forks_key(self):
+        trigger = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(trigger.split(), ["push:", "tags:", "-", '"v[0-9]*.[0-9]*.[0-9]*"'])
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", self.text)), SECRETS)
+        # it gives up before it builds.
+        self.assertLess(self.text.index('if [ -z "$KEYSTORE_BASE64" ]'), self.text.index("make release"))
+        # the build reads what the workflow sets.
+        gradle = GRADLE.read_text(encoding="utf-8")
+        for name in re.findall(r'\benv\("(\w+)"\)', gradle):
+            self.assertRegex(self.text, rf"(?m)^          {name}: \$\{{\{{ ", name)
+        for text in (self.text, gradle, MAKEFILE.read_text(encoding="utf-8")):
+            self.assertNotRegex(text, r"MIMIC_KEY")
+
+    def test_signing_docs_name_the_secrets_and_no_values(self):
+        docs = SIGNING.read_text(encoding="utf-8")
+        for name in SECRETS:
+            self.assertIn(f"`{name}`", docs)
+        self.assertIsNone(re.search(r"[A-Za-z0-9+/=]{80,}", docs), "this looks like a key")
+        self.assertNotRegex(docs, r"-(store|key)pass\b")
+        ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+        self.assertIn("*.jks", ignored)
+
+
+class IdentityTest(unittest.TestCase):
+    """the app is APP_ID to android, and its classes are in NAMESPACE. whatever mixes the two
+    up fails only on a device, or worse: the app would not recognize its own screen."""
+
+    def test_gradle_has_the_forks_id_and_upstreams_namespace(self):
+        gradle = GRADLE.read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'\bapplicationId = "([^"]+)"', gradle), [APP_ID])
+        self.assertEqual(re.findall(r'\bnamespace = "([^"]+)"', gradle), [NAMESPACE])
+        self.assertNotIn("applicationIdSuffix", gradle)  # the cli and the tests know one id
+
+    def test_code_does_not_spell_out_either_name(self):
+        for path in (ROOT / "app/src").rglob("*.kt"):
+            code = re.sub(r"(?m)^package .*$", "", path.read_text(encoding="utf-8"))
+            for name in (APP_ID, NAMESPACE):
+                self.assertNotIn(name, code, path)
+
+    def test_own_app_is_recognized_by_its_application_id(self):
+        service, tree = kotlin("MimicService.kt"), kotlin("NodeTree.kt")
+        self.assertIn("isOwn(root: AccessibilityNodeInfo): Boolean = root.packageName?.toString() == packageName",
+                      service)
+        self.assertIn("if (owner == packageName) throw", service)
+        self.assertEqual(service.count("if (app == packageName && "), 2)
+        self.assertIn("node.packageName?.toString() == BuildConfig.APPLICATION_ID", tree)
+        for name in ("creds", "audit_state", "audit_list"):
+            self.assertIn(f'"${{BuildConfig.APPLICATION_ID}}:id/{name}"', tree)
+
+    def test_intent_actions_are_under_the_application_id(self):
+        self.assertIn('const val PREFIX = "${BuildConfig.APPLICATION_ID}.action."', kotlin("Protocol.kt"))
+        name = "{http://schemas.android.com/apk/res/android}name"
+        for path, prefix in ((MANIFEST, "${applicationId}.action."),
+                             (DEBUG / "AndroidManifest.xml", "${applicationId}.test.")):
+            actions = [a.get(name) for a in ET.parse(path).getroot().iter("action")]
+            own = [a for a in actions if not a.startswith("android.")]
+            self.assertTrue(own, path)
+            for action in own:
+                self.assertTrue(action.startswith(prefix), action)
+
+    def test_settings_activity_is_a_class_name(self):
+        # android puts the applicationId in front of it by itself.
+        config = ET.parse(ROOT / "app/src/main/res/xml/accessibility_service_config.xml").getroot()
+        self.assertEqual(config.get("{http://schemas.android.com/apk/res/android}settingsActivity"),
+                         f"{NAMESPACE}.MainActivity")
+
+    def test_components_are_written_in_full(self):
+        cli = (ROOT / "cli/mimic").read_text(encoding="utf-8")
+        self.assertIn(f'\nPKG="{APP_ID}"\nCOMPONENT="$PKG/{NAMESPACE}.CommandReceiver"\n'
+                      'ACT_PREFIX="$PKG.action."\n', cli)
+        for path in ("tests/adb.py", "scripts/render_media.py"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertRegex(text, rf'(?m)^PKG = "{re.escape(APP_ID)}"', path)
+            self.assertRegex(text, rf'(?m)^CLASSES = "{re.escape(NAMESPACE)}"', path)
+        for path in ("tests/adb.py", "tests/test_e2e.py", "scripts/render_media.py"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"PKG\}/(\.|\{PKG\})", path)
+        self.assertIn(f"adb uninstall {APP_ID}\n", MAKEFILE.read_text(encoding="utf-8"))
+
+    def test_the_user_sees_the_forks_name(self):
+        strings = {s.get("name"): s.text for s in ET.parse(STRINGS).getroot().iter("string")}
+        self.assertEqual(strings["app_name"], "Phone MCP")
+        self.assertIn("setContentTitle(getString(R.string.app_name))", kotlin("HostService.kt"))
+        # the cli and the header keep their names.
+        for name, text in strings.items():
+            self.assertNotIn("mimic", re.sub(r"mimic pair|x-mimic-token", "", text), name)
+
+    def test_upstream_is_credited(self):
+        fork = (ROOT / "FORK.md").read_text(encoding="utf-8")
+        for part in ("Fork of khimaros/mimic (GPL-3.0)", "30013eb9b7c270525278500e098d57ccfea2c590", APP_ID, NAMESPACE):
+            self.assertIn(part, fork)
+        self.assertIn("khimaros/mimic", README.read_text(encoding="utf-8"))
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", (ROOT / "LICENSE").read_text(encoding="utf-8"))
 
 
 class ForkDocsTest(unittest.TestCase):

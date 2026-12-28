@@ -1863,7 +1863,7 @@ def test_launch_target_is_not_a_wildcard(launcher):
     assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
 
 
-CHOOSE_ACTION = "com.khimaros.mimic.test.CHOOSE"  # two activities in the debug build
+CHOOSE_ACTION = f"{adb.PKG}.test.CHOOSE"  # two activities in the debug build
 
 
 def test_launch_refuses_what_android_would_ask_the_user_to_choose(launcher):
@@ -1880,7 +1880,7 @@ def test_launch_refuses_what_android_would_ask_the_user_to_choose(launcher):
     assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
     # the control: named, one of the two does start.
     try:
-        _, answer = _launch_approved(client_token, {"component": f"{adb.PKG}/.TestChoiceA"})
+        _, answer = _launch_approved(client_token, {"component": f"{adb.PKG}/{adb.CLASSES}.TestChoiceA"})
         assert b'"launched":true' in answer, answer
         time.sleep(1.5)
         assert "TestChoiceA" in adb.top_activity()
@@ -1935,7 +1935,7 @@ def test_approval_is_for_the_app_that_was_in_front(approval_on, token, leave):
 
 # ---- prompts and what they come up over ----
 
-OWN_SCREEN = "refused: only the user can operate mimic's own screen"
+OWN_SCREEN = "refused: only the user can operate Phone MCP's own screen"
 
 
 def test_prompt_does_not_come_up_under_a_gesture(token):
@@ -2043,7 +2043,7 @@ def test_waiting_prompt_does_not_interrupt_an_approved_command(approval_on, toke
     shown = adb.ui()
     if not remember:
         adb.tap_node(adb.node_with(shown, "just this once"))
-    adb.tap_node(adb.node_with(shown, "mimic allow action"))
+    adb.tap_node(adb.node_with(shown, "Phone MCP allow action"))
     # it runs for its whole time. the other prompt would put mimic in front, and end it. do
     # not look at the ui meanwhile: uiautomator suspends the accessibility service.
     answer = adb.drain(first)
@@ -2310,7 +2310,7 @@ def test_audit_log_has_the_users_denial(audit, approval_on, token):
     client_token, client_id = _ask_client("refusedclient")
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
     adb.wait_prompt()
-    adb.tap_node(adb.node_with(adb.ui(), "mimic deny action"))
+    adb.tap_node(adb.node_with(adb.ui(), "Phone MCP deny action"))
     assert b"permission_denied" in adb.drain(conn)
     entries = [e for e in _since(0) if e.get("client") == client_id and e["k"] in ("command", "rule_added")]
     assert [(e["k"], e.get("outcome") or e["answer"]) for e in entries] == [
@@ -2322,7 +2322,7 @@ def test_remembered_denial_does_not_wait_for_a_stuck_audit_log(audit, approval_o
     client_token, client_id = _ask_client("denyclient")
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
     adb.wait_prompt()
-    deny = adb.node_with(adb.ui(), "mimic deny action")
+    deny = adb.node_with(adb.ui(), "Phone MCP deny action")
     adb.hook("stall_audit", ms=60_000)
     t0 = time.monotonic()
     adb.tap_node(deny)  # "remember for this app" is preselected
@@ -2974,7 +2974,7 @@ def test_repeated_requests_that_cannot_be_asked_about_are_counted(audit, approva
             time.sleep(0.25)
         for _ in range(5):
             r = adb.http("POST", "/v1/packages", client_token, {})[1]
-            assert r["ok"] is False and "enable the mimic accessibility service" in r["error"], r
+            assert r["ok"] is False and "enable the Phone MCP accessibility service" in r["error"], r
     finally:
         adb.enable_accessibility()
     ran = [e["outcome"] for e in _since(0) if e["k"] == "command" and e["client"] == client_id]
@@ -3279,7 +3279,7 @@ def _http_unreachable(token):
 
 
 def test_global_kill_switch(token):
-    # the general-tab "enable mimic" kill switch disables every surface -- the
+    # the general-tab "enable Phone MCP" kill switch disables every surface -- the
     # intents receiver and the http/mcp server (whose notification then clears) --
     # and restores them when turned back on.
     adb.select_tab("surfaces")

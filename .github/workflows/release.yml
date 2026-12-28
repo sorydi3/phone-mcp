@@ -6,9 +6,10 @@
 # alone, so nothing version-shaped is injected here. the tag is only checked
 # against the built apk.
 #
-# the apk is signed with the project's persistent release key, held in the
-# MIMIC_KEYSTORE_* secrets. never fall back to the debug key: android refuses to
-# update an installed app whose signing key changed (see CONTRIBUTING.md).
+# the apk is signed with this fork's persistent release key, held in the
+# PHONEMCP_KEYSTORE_* and PHONEMCP_KEY_* secrets. until those are set, a tag fails
+# here and nothing is published. never fall back to the debug key: android refuses to
+# update an installed app whose signing key changed (see docs/fork/SIGNING.md).
 #
 # the jdk and gradle come from mise.toml so ci builds with the pinned versions.
 # the android sdk is not vendored (license-gated and large), so the runner's
@@ -88,11 +89,11 @@ jobs:
         # decoded outside the workspace so it cannot be picked up by a later step
         # or archived with the build output.
         env:
-          KEYSTORE_BASE64: ${{ secrets.MIMIC_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.PHONEMCP_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "!! MIMIC_KEYSTORE_BASE64 is not set; refusing to publish an" \
-                 "unsigned or debug-signed apk (see CONTRIBUTING.md)" >&2
+            echo "!! PHONEMCP_KEYSTORE_BASE64 is not set; refusing to publish an" \
+                 "unsigned or debug-signed apk (see docs/fork/SIGNING.md)" >&2
             exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
@@ -103,12 +104,12 @@ jobs:
       - name: build release apk
         env:
           # env names match what app/build.gradle.kts reads (PASS, not PASSWORD).
-          MIMIC_KEYSTORE: ${{ runner.temp }}/release.jks
-          MIMIC_KEYSTORE_PASS: ${{ secrets.MIMIC_KEYSTORE_PASSWORD }}
-          MIMIC_KEY_ALIAS: ${{ secrets.MIMIC_KEY_ALIAS }}
-          MIMIC_KEY_PASS: ${{ secrets.MIMIC_KEY_PASSWORD }}
+          PHONEMCP_KEYSTORE: ${{ runner.temp }}/release.jks
+          PHONEMCP_KEYSTORE_PASS: ${{ secrets.PHONEMCP_KEYSTORE_PASSWORD }}
+          PHONEMCP_KEY_ALIAS: ${{ secrets.PHONEMCP_KEY_ALIAS }}
+          PHONEMCP_KEY_PASS: ${{ secrets.PHONEMCP_KEY_PASSWORD }}
         run: |
-          for var in MIMIC_KEYSTORE_PASS MIMIC_KEY_ALIAS MIMIC_KEY_PASS; do
+          for var in PHONEMCP_KEYSTORE_PASS PHONEMCP_KEY_ALIAS PHONEMCP_KEY_PASS; do
             if [ -z "${!var}" ]; then
               echo "!! $var is not set; refusing to build an unsigned apk" >&2
               exit 1
@@ -146,14 +147,14 @@ jobs:
           fi
           grep "SHA-256 digest" certs.txt
           mkdir -p dist
-          cp "$apk" "dist/mimic-${{ steps.v.outputs.name }}.apk"
+          cp "$apk" "dist/phone-mcp-${{ steps.v.outputs.name }}.apk"
       - name: clean up the keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mimic-apk
-          path: dist/mimic-*.apk
+          name: phone-mcp-apk
+          path: dist/phone-mcp-*.apk
           if-no-files-found: error
 
   publish:
@@ -166,11 +167,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mimic-apk
+          name: phone-mcp-apk
           path: dist
       - name: write checksums
         working-directory: dist
-        run: LC_ALL=C sha256sum mimic-*.apk > SHA256SUMS
+        run: LC_ALL=C sha256sum phone-mcp-*.apk > SHA256SUMS
       - name: create github release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,4 +186,4 @@ jobs:
             --notes "$(cat .github/release-notes.md)" \
             --verify-tag \
             --generate-notes \
-            dist/mimic-*.apk dist/SHA256SUMS
+            dist/phone-mcp-*.apk dist/SHA256SUMS

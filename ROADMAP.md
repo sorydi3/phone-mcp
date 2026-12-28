@@ -260,6 +260,17 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] try an export to a real provider that hangs (a debug hook only stands in for one), and pairing
       windows that expire: no test does
 
+## fork identity (code complete; not yet built or run on a device)
+
+- [x] applicationId `com.sorydi3.phonemcp`, and intent actions under it; upstream's namespace kept
+- [x] app label, notification, prompts, and messages say Phone MCP; the cli, header, and mcp names stay
+- [x] components written in full in the cli, the e2e suite, and the media script
+- [x] signing variables and secrets renamed to `PHONEMCP_*`; docs/fork/SIGNING.md
+- [x] version 0.10.0, static checks, and docs
+- [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
+- [ ] regenerate docs/media/hero.png (`make media`): it still shows the old name
+- [ ] make the release key, back it up, and set the secrets
+
 ## backlog
 
 - a key from the android keystore for the audit chain, so that root cannot simply make up a new one.

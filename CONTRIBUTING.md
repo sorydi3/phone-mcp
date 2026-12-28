@@ -16,6 +16,11 @@ Makefile            build / install / test entry points
 mise.toml           pinned toolchain
 ```
 
+the installed app is `com.sorydi3.phonemcp` (applicationId); its classes are in upstream's
+`com.khimaros.mimic` (namespace), see [FORK.md](FORK.md). in code, compare with `packageName`
+or `BuildConfig.APPLICATION_ID`, never with a literal. write components in full, as
+`com.sorydi3.phonemcp/com.khimaros.mimic.MainActivity`.
+
 ## toolchain
 
 `mise` pins the jdk, gradle, python, and uv toolchains. install them with:
@@ -56,16 +61,10 @@ checked into the repo:
 
 - with no env set, you get `app-release-unsigned.apk` (sign it yourself with
   `zipalign` + `apksigner`).
-- set the signing env to get a signed `app-release.apk` directly:
-
-  ```
-  # one-time: create a keystore kept outside the repo
-  keytool -genkeypair -v -keystore ~/.local/share/secrets/mimic/release.jks \
-      -alias mimic -keyalg RSA -keysize 2048 -validity 10000
-
-  MIMIC_KEYSTORE=~/.local/share/secrets/mimic/release.jks MIMIC_KEYSTORE_PASS=... \
-  MIMIC_KEY_ALIAS=mimic MIMIC_KEY_PASS=... make release
-  ```
+- set the signing env (`PHONEMCP_KEYSTORE`, `PHONEMCP_KEYSTORE_PASS`,
+  `PHONEMCP_KEY_ALIAS`, `PHONEMCP_KEY_PASS`) to get a signed `app-release.apk`
+  directly. [docs/fork/SIGNING.md](docs/fork/SIGNING.md) has the commands, and how
+  to make the key.
 
   updates to an installed copy must use the same key (android rejects a re-sign
   with a different key unless you uninstall first).
@@ -81,29 +80,17 @@ after the tag. it refuses to publish rather than ship something unusable:
   the workflow. checking the artifact rather than grepping the build file means
   the check cannot quietly stop matching when that file is refactored.
 - the tag must not already have a release; the workflow will not overwrite one.
-- `MIMIC_KEYSTORE_BASE64` must be set, and the built apk must not carry a debug
+- `PHONEMCP_KEYSTORE_BASE64` must be set, and the built apk must not carry a debug
   key, or every install would be un-upgradable.
 
-repository secrets, to be set on this fork's own repository with the fork's own
-key (upstream's key and secrets are not available here):
+the secrets (`PHONEMCP_KEYSTORE_BASE64`, `PHONEMCP_KEYSTORE_PASSWORD`,
+`PHONEMCP_KEY_ALIAS`, `PHONEMCP_KEY_PASSWORD`) are set on this fork's own repository,
+with the fork's own key: upstream's are not available here. **neither the key nor the
+secrets exist yet**, so the workflow is dormant: a tag fails without publishing.
 
-| secret | holds |
-| --- | --- |
-| `MIMIC_KEYSTORE_BASE64` | `base64 -w0 < mimic-release.jks` |
-| `MIMIC_KEYSTORE_PASSWORD` | the keystore password |
-| `MIMIC_KEY_ALIAS` | `mimic` |
-| `MIMIC_KEY_PASSWORD` | the key password (same as the keystore's; pkcs12 requires it) |
-
-secrets are per-repository on a personal account -- there is no org to share them
-from, so another repo's keystore secrets are not reachable here.
-
-**the keystore is the release identity and cannot be regenerated.** it lives at
-`~/.local/share/secrets/mimic/release.jks` with its password beside it in
-`~/.local/share/secrets/mimic/password` (both mode 600, outside the repo). back both up
-somewhere durable: if they are lost, no future build can ever upgrade an
-installed copy, and every user has to uninstall first. releases up to v0.5.0
-shipped `app-release-unsigned.apk` and carry no key at all, so the first signed
-release starts that identity rather than continuing one.
+**the keystore is the release identity and cannot be regenerated.** if it is lost, no
+future build can upgrade an installed copy. [docs/fork/SIGNING.md](docs/fork/SIGNING.md)
+says how to make it, back it up offline, and set the secrets.
 
 to release, run `make bump` (defaults to `LEVEL=minor`, or pass `LEVEL=patch|major`
 or `VERSION=X.Y.Z`) or edit one line at the top of `app/build.gradle.kts`, then

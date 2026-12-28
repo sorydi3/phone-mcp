@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">mimic</string>
+    <string name="app_name">Phone MCP</string>
     <string name="tab_general">general</string>
     <string name="tab_clients">clients</string>
     <string name="tab_surfaces">surfaces</string>
@@ -27,13 +27,13 @@
     <string name="not_saved">not saved: a change is in force now, but is not safely in storage, so a restart may undo it. free some space, then save again.</string>
     <string name="old_format">clients saved in an old format were found. they are not imported, so every client is rejected. to delete them and start over, tap \"revoke all\", or add a client. every client has to be paired again.</string>
     <string name="unreadable">the saved clients could not be read, so every client is rejected. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add a client. the blocked apps then go back to the default list, so add yours again first thing.</string>
-    <string name="storage_problem_toast">mimic has a problem with its saved clients. see its clients tab.</string>
+    <string name="storage_problem_toast">Phone MCP has a problem with its saved clients. see its clients tab.</string>
     <string name="not_saved_client">not saved: client %1$s was not added. free some space, then pair it, or reveal a token, again.</string>
     <string name="not_saved_mode">not saved: client %1$s was not set to allow_all, and still asks.</string>
     <string name="not_saved_allow">not saved: your answer to allow client %1$s: %2$s %3$s. you will be asked again.</string>
     <string name="not_saved_undeny">not saved: client %1$s is still denied: %2$s %3$s.</string>
-    <string name="not_saved_toast">mimic could not save this change. see its clients tab.</string>
-    <string name="not_synced_toast">mimic made this change, but it is not safely in storage: a power loss may undo it. see its clients tab.</string>
+    <string name="not_saved_toast">Phone MCP could not save this change. see its clients tab.</string>
+    <string name="not_synced_toast">Phone MCP made this change, but it is not safely in storage: a power loss may undo it. see its clients tab.</string>
     <string name="retry_save">save again</string>
     <string name="dismiss_not_saved">dismiss</string>
     <string name="revoke">revoke</string>
@@ -52,16 +52,16 @@
     <string name="bind_title">bind interface (http/mcp)</string>
     <string name="address_fmt">address: %1$s</string>
     <string name="address_none">address: not listening</string>
-    <string name="bind_warning">reachable over this vpn by plain http. mimic cannot tell which vpn this is: an address in 100.64.0.0/10 is not proof of tailscale. check in your vpn app that this is its address; only that vpn encrypts the traffic.</string>
+    <string name="bind_warning">reachable over this vpn by plain http. Phone MCP cannot tell which vpn this is: an address in 100.64.0.0/10 is not proof of tailscale. check in your vpn app that this is its address; only that vpn encrypts the traffic.</string>
     <string name="bind_unavailable">the server cannot use %1$s right now and falls back to 127.0.0.1. either no vpn tunnel has that address, another interface has it too, or its port is taken. the server moves back by itself once that clears.</string>
 
     <string name="boot">restart surfaces on boot</string>
 
-    <string name="sw_master">enable mimic (all surfaces)</string>
+    <string name="sw_master">enable Phone MCP (all surfaces)</string>
     <string name="approval">enable fine-grained permissions</string>
     <string name="overlay_state">draw over apps: %1$s</string>
     <string name="overlay_perm">grant draw over apps</string>
-    <string name="prompt_title">mimic: allow this action?</string>
+    <string name="prompt_title">Phone MCP: allow this action?</string>
     <string name="prompt_fmt">%1$s (%2$s) wants to %3$s %4$s.</string>
     <string name="scope_once">just this once</string>
     <string name="scope_this_app">remember for this app</string>
@@ -69,8 +69,8 @@
     <string name="prompt_intent_fmt">this time only, with exactly this:\n\n%1$s</string>
     <string name="prompt_allow">allow</string>
     <string name="prompt_deny">deny</string>
-    <string name="prompt_allow_desc">mimic allow action</string>
-    <string name="prompt_deny_desc">mimic deny action</string>
+    <string name="prompt_allow_desc">Phone MCP allow action</string>
+    <string name="prompt_deny_desc">Phone MCP deny action</string>
 
     <string name="tab_blocked">blocked</string>
     <string name="blocked_intro">no client can launch, read, or control these apps, or take a screenshot while one is on screen, whatever it is allowed otherwise. the list cannot know every bank or password app: check that yours are on it, and add those that are not.</string>
@@ -91,7 +91,7 @@
     <string name="audit_loading">checking the log…</string>
     <string name="audit_whole">whole: entries %1$d to %2$d, unchanged since they were written. to compare later, note the last hash:\n%3$s</string>
     <string name="audit_dropped">%1$d older entries were dropped to make room.</string>
-    <string name="audit_damaged">damaged: %1$s. something other than mimic may have changed the log. every command but status is refused until you clear it; export it first to keep the evidence.</string>
+    <string name="audit_damaged">damaged: %1$s. something other than Phone MCP may have changed the log. every command but status is refused until you clear it; export it first to keep the evidence.</string>
     <string name="audit_unbounded">the damage also hides where the log begins. the oldest entries here, and in an export, may be ones that were dropped earlier and could not be deleted. an export says so in its first line.</string>
     <string name="audit_unreadable">the log could not be read. every command but status is refused while it cannot be written.</string>
     <string name="audit_failing">the last entry could not be written, or a change from before a restart may still be missing here. every command but status is refused while that is so. free some space.</string>
@@ -100,13 +100,13 @@
     <string name="audit_clear">clear log</string>
     <string name="audit_exported">log exported.</string>
     <string name="audit_not_exported">the log could not be exported.</string>
-    <string name="audit_export_busy">not exported: earlier exports are still being written, and there can be no more at the same time. try again once one has ended. if they hang, force-stop mimic and open it again.</string>
+    <string name="audit_export_busy">not exported: earlier exports are still being written, and there can be no more at the same time. try again once one has ended. if they hang, force-stop Phone MCP and open it again.</string>
     <string name="audit_cleared">log cleared.</string>
     <string name="audit_not_cleared">the log could not be cleared, or not completely: some or all of what was in it may still be in storage. try again.</string>
     <string name="audit_clear_title">clear the audit log?</string>
     <string name="audit_clear_warning">all entries are deleted for good, and none of them comes back after a restart. a new log begins, and its first entry says that the old one was cleared.</string>
     <string name="audit_keep">keep log</string>
-    <string name="audit_problem_toast">mimic cannot write or check its audit log, so it refuses every command but status. see its audit tab.</string>
+    <string name="audit_problem_toast">Phone MCP cannot write or check its audit log, so it refuses every command but status. see its audit tab.</string>
 
     <string name="mode_fmt">mode: %1$s</string>
     <string name="mode_desc">mode %1$s</string>

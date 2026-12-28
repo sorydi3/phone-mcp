@@ -15,9 +15,9 @@ all: build
 build:
 	$(GRADLE) assembleDebug
 
-# assemble the release apk. signed if MIMIC_KEYSTORE (+ MIMIC_KEYSTORE_PASS /
-# MIMIC_KEY_ALIAS / MIMIC_KEY_PASS) is set, otherwise unsigned. output is under
-# app/build/outputs/apk/release/.
+# assemble the release apk. signed if PHONEMCP_KEYSTORE (+ PHONEMCP_KEYSTORE_PASS /
+# PHONEMCP_KEY_ALIAS / PHONEMCP_KEY_PASS) is set, otherwise unsigned. output is under
+# app/build/outputs/apk/release/. see docs/fork/SIGNING.md.
 release:
 	$(GRADLE) assembleRelease
 
@@ -31,7 +31,7 @@ install: build
 	$(GRADLE) installDebug
 
 uninstall:
-	adb uninstall com.khimaros.mimic
+	adb uninstall com.sorydi3.phonemcp
 
 check-release:
 	$(PYTHON) tests/check_release_workflow.py

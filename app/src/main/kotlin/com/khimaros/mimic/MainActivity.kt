@@ -238,7 +238,7 @@ class MainActivity : Activity() {
     private fun chooseExport() {
         // before a file is made for nothing. it is found out for sure in onActivityResult.
         if (AuditExport.busy()) return tellExportsBusy()
-        val name = SimpleDateFormat("'mimic-audit-'yyyyMMdd-HHmmss'.log'", Locale.ROOT).format(Date())
+        val name = SimpleDateFormat("'phone-mcp-audit-'yyyyMMdd-HHmmss'.log'", Locale.ROOT).format(Date())
         val pick = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, name)
         try {
@@ -345,7 +345,7 @@ class MainActivity : Activity() {
     private fun copy(value: String?) {
         if (value.isNullOrEmpty()) return
         getSystemService(ClipboardManager::class.java)
-            .setPrimaryClip(ClipData.newPlainText("mimic", value))
+            .setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), value))
         Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
     }
 

@@ -81,21 +81,21 @@
             android:enabled="false"
             android:exported="true">
             <intent-filter>
-                <action android:name="com.khimaros.mimic.action.DUMP" />
-                <action android:name="com.khimaros.mimic.action.FIND" />
-                <action android:name="com.khimaros.mimic.action.TAP" />
-                <action android:name="com.khimaros.mimic.action.LONG_PRESS" />
-                <action android:name="com.khimaros.mimic.action.SWIPE" />
-                <action android:name="com.khimaros.mimic.action.CLICK" />
-                <action android:name="com.khimaros.mimic.action.SET_TEXT" />
-                <action android:name="com.khimaros.mimic.action.GLOBAL" />
-                <action android:name="com.khimaros.mimic.action.SCROLL" />
-                <action android:name="com.khimaros.mimic.action.WAIT" />
-                <action android:name="com.khimaros.mimic.action.LAUNCH" />
-                <action android:name="com.khimaros.mimic.action.SCREENSHOT" />
-                <action android:name="com.khimaros.mimic.action.PACKAGES" />
-                <action android:name="com.khimaros.mimic.action.PAIR" />
-                <action android:name="com.khimaros.mimic.action.STATUS" />
+                <action android:name="${applicationId}.action.DUMP" />
+                <action android:name="${applicationId}.action.FIND" />
+                <action android:name="${applicationId}.action.TAP" />
+                <action android:name="${applicationId}.action.LONG_PRESS" />
+                <action android:name="${applicationId}.action.SWIPE" />
+                <action android:name="${applicationId}.action.CLICK" />
+                <action android:name="${applicationId}.action.SET_TEXT" />
+                <action android:name="${applicationId}.action.GLOBAL" />
+                <action android:name="${applicationId}.action.SCROLL" />
+                <action android:name="${applicationId}.action.WAIT" />
+                <action android:name="${applicationId}.action.LAUNCH" />
+                <action android:name="${applicationId}.action.SCREENSHOT" />
+                <action android:name="${applicationId}.action.PACKAGES" />
+                <action android:name="${applicationId}.action.PAIR" />
+                <action android:name="${applicationId}.action.STATUS" />
             </intent-filter>
         </receiver>
 

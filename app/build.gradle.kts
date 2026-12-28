@@ -8,7 +8,7 @@ plugins {
 // payload). the git tag that publishes it prepends one, `v0.6.0`, and the release
 // workflow strips it before comparing. versionCode is derived below, so the tag,
 // the name and the code cannot disagree.
-val mimicVersionName = "0.9.0"
+val mimicVersionName = "0.10.0"
 
 // (MAJOR * 10_000 + MINOR * 100 + PATCH) * 10_000. fixed field widths keep the
 // code monotonic across every bump -- 0.7.0 (7000000) < 0.9.0 (9000000) <
@@ -37,11 +37,16 @@ val mimicVersionCode = run {
 }
 
 android {
+    // where the classes, R, and BuildConfig are: upstream's, so that its changes still
+    // merge. android does not know the app by it. code that means this app must use
+    // packageName or BuildConfig.APPLICATION_ID, and a component is written in full
+    // (applicationId/namespace.Class): "applicationId/.Class" names a class that is not there.
     namespace = "com.khimaros.mimic"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.khimaros.mimic"
+        // the installed identity, this fork's own. never change it after a release.
+        applicationId = "com.sorydi3.phonemcp"
         minSdk = 26
         targetSdk = 34
         versionCode = mimicVersionCode
@@ -49,18 +54,19 @@ android {
     }
 
     // env-gated release signing; the keystore stays out of the repo. set
-    // MIMIC_KEYSTORE (+ MIMIC_KEYSTORE_PASS / MIMIC_KEY_ALIAS / MIMIC_KEY_PASS) to
-    // produce a signed release apk; without it, assembleRelease stays unsigned.
+    // PHONEMCP_KEYSTORE (+ PHONEMCP_KEYSTORE_PASS / PHONEMCP_KEY_ALIAS / PHONEMCP_KEY_PASS)
+    // to produce a signed release apk; without it, assembleRelease stays unsigned. see
+    // docs/fork/SIGNING.md.
     // providers.environmentVariable reads the invoking env even under the daemon.
     fun env(name: String): String? = providers.environmentVariable(name).orNull
-    val releaseSigning = env("MIMIC_KEYSTORE")?.let { path ->
+    val releaseSigning = env("PHONEMCP_KEYSTORE")?.let { path ->
         val keystore = file(path)
         if (!keystore.exists()) null
         else signingConfigs.create("release") {
             storeFile = keystore
-            storePassword = env("MIMIC_KEYSTORE_PASS")
-            keyAlias = env("MIMIC_KEY_ALIAS")
-            keyPassword = env("MIMIC_KEY_PASS")
+            storePassword = env("PHONEMCP_KEYSTORE_PASS")
+            keyAlias = env("PHONEMCP_KEY_ALIAS")
+            keyPassword = env("PHONEMCP_KEY_PASS")
         }
     }
 

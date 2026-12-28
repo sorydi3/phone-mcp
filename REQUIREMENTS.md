@@ -1,6 +1,6 @@
 # requirements
 
-product requirements for the mimic service. it is never
+product requirements for Phone MCP, called "mimic" below (see [FORK.md](FORK.md)). it is never
 okay to regress on these in a release.
 
 ## scope

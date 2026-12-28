@@ -2,7 +2,12 @@
 
 ## overview
 
-a single android app, package `com.khimaros.mimic`. one accessibility core is
+a single android app, **Phone MCP**, applicationId `com.sorydi3.phonemcp`. its classes stay
+in upstream's `com.khimaros.mimic` (the gradle namespace), and "mimic" below means this app
+unless it says upstream; [FORK.md](FORK.md) says why. the two names differ, so a component is
+`com.sorydi3.phonemcp/com.khimaros.mimic.CommandReceiver`, never the short
+`com.sorydi3.phonemcp/.CommandReceiver`. all that recognizes the app itself (its own screen, its
+prompts, the masked fields) goes by `packageName` or `BuildConfig.APPLICATION_ID`. one accessibility core is
 exposed over three independent **surfaces**, each separately toggleable:
 
 - **MimicService** -- the `AccessibilityService` (singleton) holding the live
@@ -29,7 +34,7 @@ exposed over three independent **surfaces**, each separately toggleable:
   built-in platform tokens, zero external dependencies, dark OLED and light
   fallbacks on API < 31). general:
   accessibility + draw-over status (each with a "grant" button), require-approval,
-  launch-on-boot, and a global "enable mimic" kill switch at the bottom. clients:
+  launch-on-boot, and a global "enable Phone MCP" kill switch at the bottom. clients:
   start pairing or reveal a legacy token (both auto-copied to the clipboard), and a
   live list of clients -- each with its mode, its grants, and revoke. surfaces: the
   three surface toggles, the bind interface, and the copyable address. blocked: the
@@ -45,7 +50,7 @@ everything runs in one process, so the surfaces call the `MimicService` singleto
 directly with no ipc.
 
 ```
-  clients                         app process (com.khimaros.mimic)
+  clients                         app process (com.sorydi3.phonemcp)
   -------                         ------------------------------------
   am/termux-am/adb broadcast --> CommandReceiver --\
   curl/agent  -> 127.0.0.1/v1 --> HostService(rest) --> Commands --> MimicService
@@ -288,7 +293,7 @@ returns image bytes -- `Commands.Result.data` is a `ByteArray`. http sends it ra
 
 each surface maps its transport onto this:
 
-- intents: action = `com.khimaros.mimic.action.<CMD>`, arguments = `--es` extras.
+- intents: action = `com.sorydi3.phonemcp.action.<CMD>`, arguments = `--es` extras.
   reply = `base64(json)` in the ordered-broadcast result data (no quotes/newlines,
   so a single regex extracts it from `am` output; needs no storage permission).
 - rest: `POST /v1/<cmd>` with a json body of arguments (or query params), token in

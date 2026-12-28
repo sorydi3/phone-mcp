@@ -16,6 +16,9 @@ real phone.
 - GitHub fork via connector failed 2026-12-26 (403, integration cannot fork).
   Options: user forks in browser, or push to a new sorydi3 repo (no fork
   relationship). Local work does not depend on this choice.
+- As built: applicationId `com.sorydi3.phonemcp`, label Phone MCP, version
+  0.10.0; the Kotlin package stays upstream's (see FORK.md). The key does not
+  exist yet: SIGNING.md has the steps. Not yet compiled or run on a device.
 
 ## Slice 0 — baseline before changes
 

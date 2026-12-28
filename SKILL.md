@@ -7,12 +7,12 @@ description: Drive an android device from a shell with the `mimic` cli -- read t
 
 `mimic` is a shell command that reads and acts on an android device's
 accessibility tree: dump/query the ui, then tap, swipe, click, type, scroll, and
-navigate. it talks to the **mimic** app over whatever transport is
+navigate. it talks to the **Phone MCP** app (`com.sorydi3.phonemcp`) over whatever transport is
 available and auto-selects one, so you just run `mimic <command>`.
 
 ## setup (one time)
 
-1. install and open the **mimic** app; enable its accessibility
+1. install and open the **Phone MCP** app; enable its accessibility
    service when prompted.
 2. turn on at least one surface (the **local http** surface is the most portable).
 3. tap **start pairing** in the app, then pair the cli with the shown code:
@@ -43,7 +43,7 @@ parse it as json -- that is the intended interface, and it needs no extra tools.
 for `--format compact` (newline-joined lines; json-escaped, so a parser restores
 the tabs/newlines), and `{"performed":true}` for actions.
 
-don't have the cli yet? copy it from a checkout of the mimic repo (the app does not
+don't have the cli yet? copy it from a checkout of the Phone MCP repo (the app does not
 serve it). from the repo root:
 ```
 cp cli/mimic ~/.local/bin/mimic && chmod +x ~/.local/bin/mimic
@@ -256,7 +256,7 @@ app's **http** surface and the cli will use it.
   password managers, and the like). no approval changes that; do not try to get around it.
 - `refused: password field`: password fields read as `[password]`, and cannot be tapped, typed
   into, or be in a screenshot. ask the user to fill them in.
-- `refused: only the user can operate mimic's own screen`: go to another app first. it also
+- `refused: only the user can operate Phone MCP's own screen`: go to another app first. it also
   comes up while another client's approval prompt is showing.
 - `cannot tell which apps are on screen`: usually a transition; try again.
 - `refused: the app in front changed`: a command is only for the app that was in front when it

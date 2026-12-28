@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# mimic -- drive the mimic service from a shell (termux/adb).
+# mimic -- drive the Phone MCP app from a shell (termux/adb).
 #
 # it speaks to whichever surface is reachable:
 #   http     -- POST to the localhost rest api (works from proot, native termux,
@@ -18,8 +18,10 @@
 
 set -u
 
-PKG="com.khimaros.mimic"
-COMPONENT="$PKG/.CommandReceiver"
+# the installed app (applicationId), and where its classes are (namespace). they differ,
+# so the component has to be written in full: "$PKG/.CommandReceiver" does not exist.
+PKG="com.sorydi3.phonemcp"
+COMPONENT="$PKG/com.khimaros.mimic.CommandReceiver"
 ACT_PREFIX="$PKG.action."
 
 HOST="${MIMIC_HOST:-127.0.0.1:8473}"

@@ -63,7 +63,8 @@ object ActionClass {
 }
 
 object Actions {
-    const val PREFIX = "com.khimaros.mimic.action."
+    // as in the manifest: ${applicationId}.action.
+    const val PREFIX = "${BuildConfig.APPLICATION_ID}.action."
 
     const val DUMP = PREFIX + Cmd.DUMP
     const val FIND = PREFIX + Cmd.FIND
