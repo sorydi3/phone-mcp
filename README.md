@@ -36,7 +36,7 @@ cp cli/mimic ./mimic && chmod +x mimic
 ./mimic --pretty dump --filter interactive,visible --format compact
 ```
 
-for MCP clients, pair a separate read-only client per integration. see the [MCP wire contract and dry Codex configuration](docs/fork/MCP-CONFORMANCE.md).
+for MCP clients, pair a separate read-only client per integration. see the [MCP wire contract, live checks and read-only Codex example](docs/fork/MCP-CONFORMANCE.md).
 
 ## usage
 
@@ -65,7 +65,7 @@ CLI / curl / MCP / am  ->  token + permission gate  ->  MimicService (Accessibil
 
 three gates protect the device: Android's system accessibility toggle, per-client secret tokens, encrypted at rest with an Android Keystore key, that expire after 30 days unless you **renew** them on the **clients** tab (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is one in `100.64.0.0/10` (the range Tailscale uses) on a VPN tunnel interface (`tunN` or `tailscaleN`); LAN, cellular, and all-interface binds are refused. if the VPN goes away, or another interface has the same address, the server falls back to `127.0.0.1` until that clears; the app and `status` show the address in use. **this is not proof of Tailscale**: mobile carriers and other VPNs use that range too, and Android does not tell mimic which VPN owns a tunnel. the interface check rules out carrier addresses, not other VPNs, so confirm the address in your Tailscale app before choosing it. traffic is plain HTTP, encrypted only by the VPN itself. **enable fine-grained permissions**, on by default, shows per-`(token, action class, target app)` approval overlays over the foreground app.
 
-on top of that, no client can reach the apps on the **blocked** tab, whatever it is allowed otherwise. authenticators, password managers, and major Spanish and EU banking apps are there by default; **check that yours are, and add those that are not**. password fields are masked, and cannot be typed into or captured in a screenshot. an app that draws its own PIN pad is not recognized, so block it. the package names in the default list have not been checked against the Play Store yet ([DESIGN.md](DESIGN.md) says how sure each one is).
+on top of that, no client can reach the apps on the **blocked** tab, whatever it is allowed otherwise. authenticators, password managers, and major Spanish and EU banking apps are there by default; **check that yours are, and add those that are not**. password fields are masked, and cannot be typed into or captured in a screenshot. an app that draws its own PIN pad is not recognized, so block it. none of the default package IDs have been verified against the Play Store ([DESIGN.md](DESIGN.md) says how sure each one is).
 
 a client can start an app the way a launcher does, within its grants. opening any other activity, action, or link asks you every time, and shows exactly what would be started. a tap on an icon or a notification is opened by Android, not by mimic: mimic refuses it if it carries the name of a blocked app, but cannot always tell. a blocked app opened that way still cannot be read or controlled.
 

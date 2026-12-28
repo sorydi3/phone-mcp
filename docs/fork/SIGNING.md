@@ -1,7 +1,10 @@
 # release signing
 
-how to make this fork's release key, back it up, and give it to github. nothing here has been
-done yet: no key exists, no secret is set, and the release workflow is dormant.
+**2026-12-28 to 2026-12-29** — the signed v0.10.0 release was installed on the user's phone.
+the CI certificate fingerprint matched the release key generated on the MacBook.
+
+**backup pending.** the key exists only on the MacBook and in GitHub Actions secrets.
+the password is not yet in a password manager. continue with step 2 for the existing key.
 
 never put a key, a password, or the base64 of a key into this repository, an issue, a chat, or a
 log. this file names the secrets, and never holds their values.
@@ -42,8 +45,6 @@ keytool -list -v -keystore ~/.local/share/secrets/phonemcp/release.jks -alias ph
 ```
 
 ## 2. back it up offline
-
-before the first release, not after it:
 
 - copy `release.jks` to two offline media (such as encrypted usb sticks), kept in different places.
 - keep the password in a password manager, and a copy of it offline, apart from the keystore.

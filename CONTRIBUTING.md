@@ -85,8 +85,8 @@ after the tag. it refuses to publish rather than ship something unusable:
 
 the secrets (`PHONEMCP_KEYSTORE_BASE64`, `PHONEMCP_KEYSTORE_PASSWORD`,
 `PHONEMCP_KEY_ALIAS`, `PHONEMCP_KEY_PASSWORD`) are set on this fork's own repository,
-with the fork's own key: upstream's are not available here. **neither the key nor the
-secrets exist yet**, so the workflow is dormant: a tag fails without publishing.
+with the fork's own key. the workflow is active and publishes on tags that pass
+the checks above. **offline key backup is still pending.**
 
 **the keystore is the release identity and cannot be regenerated.** if it is lost, no
 future build can upgrade an installed copy. [docs/fork/SIGNING.md](docs/fork/SIGNING.md)

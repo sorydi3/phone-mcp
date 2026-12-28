@@ -1,8 +1,26 @@
 # Slice 5 · Phone MCP over Streamable HTTP
 
 Target revision **2025-06-18**, the version declared at base 66514ec. This is a
-stateless JSON endpoint at `/mcp`. The user-reported Pi Claude read-only proof
-was on 13a3b9b. It does not verify this change or Codex.
+stateless JSON endpoint at `/mcp`.
+
+## Signed v0.10.0 closeout · 2026-12-28 to 2026-12-29
+
+- Claude and Codex on the Pi paired separately with the user's phone. Both
+  returned live `mimic_status` results.
+- An approved `mimic_dump` succeeded. A denied dump returned
+  `permission_denied` with `isError: true`.
+- `mimic_tap` executed after one-time approval. Both clients have tap enabled
+  with approval required every time. The Pi’s existing home-ops queue limits Claude’s
+  `phone-mcp` jobs to `mimic_status`, `mimic_dump`, `mimic_find` and `mimic_tap`.
+  Codex’s `enabled_tools` allows the same four. Both restrictions apply outside
+  the phone. The MCP server exposes additional tools. On-device approvals and
+  the blocklist remain the enforcement boundary.
+- Only MCP was enabled, bound to Tailscale. Local HTTP and intents were off,
+  authentication and approvals were on, and the phone listed two tokens.
+- Android reported 0% battery usage for Phone MCP over 7h53m, including
+  7h44m in the background. The user explicitly waived the full-day observation
+  gate for tap. The kill switch was proven on an earlier debug build. The token
+  revocation test remains open and has not been run.
 
 References for this review include the MCP [message rules](https://modelcontextprotocol.io/specification/2025-06-18/basic),
 [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
@@ -32,7 +50,7 @@ checks, concurrency admission and the MCP surface permit before MCP diagnostics.
 Transport errors use HTTP status, independently of JSON-RPC method errors.
 Clients must send Content-Length for bodies. The listener does not decode chunked requests.
 
-## Codex on the Pi · dry example
+## Codex on the Pi · read-only starter example
 
 The [Codex configuration reference](https://developers.openai.com/codex/config-reference/)
 documents env_http_headers. This disabled example belongs in the Pi user's
@@ -47,7 +65,7 @@ env_http_headers = { "x-mimic-token" = "PHONE_MCP_CODEX_TOKEN" }
 enabled_tools = ["mimic_status", "mimic_dump"]
 ```
 
-**Separate user pairing step for a future trial.** On the phone, keep approvals
+**For a new client.** On the phone, keep approvals
 on, open a pairing window and pair a new client labelled Codex Pi through the
 trusted Pi pairing flow. Restrict its phone grants to the intended read-only
 scope. Supply its secret privately to the Codex process through the named
@@ -65,18 +83,10 @@ Proposed route: Rosco submits an authenticated, allowlisted read job to the Pi
 queue. A Pi worker validates the target and arguments, calls Phone MCP with a
 separate Rosco credential, and returns only the needed fields. Keep the phone
 secret on the Pi. If the worker uses REST instead, the independent HTTP surface
-must be explicitly enabled and restricted. Leave it off for an MCP-only trial.
-No queue or bridge is deployed by this change.
-
-**NEEDS_INPUT** before expanding authentication: keep the existing custom
-header (recommended for both clients), or design a separate Bearer/OAuth
-integration if a client requires it. This patch keeps the custom header.
+must be explicitly enabled and restricted. Leave it off for MCP-only use.
+The Pi queue exists. The proposed Rosco bridge is not deployed.
 
 Host checks run with `python3 tests/check_access.py` and
 `python3 tests/check_release_workflow.py`. They inspect source. Device contracts
 in `tests/test_e2e.py` require an isolated test device and can change device
-state. Live acceptance remains open. On a separately authorized test build,
-verify both Pi clients negotiate, list tools and dump a harmless foreground
-app. With a dedicated test identity and a preconfigured denial, confirm a
-denied call returns isError and an audit entry. Avoid capturing secrets or
-screen contents in the report.
+state. The full device e2e suite was not run during closeout.

@@ -17,8 +17,10 @@ real phone.
   Options: user forks in browser, or push to a new sorydi3 repo (no fork
   relationship). Local work does not depend on this choice.
 - As built: applicationId `com.sorydi3.phonemcp`, label Phone MCP, version
-  0.10.0; the Kotlin package stays upstream's (see FORK.md). The key does not
-  exist yet: SIGNING.md has the steps. Not yet compiled or run on a device.
+  0.10.0; the Kotlin package stays upstream's (see FORK.md). The signing key
+  is in use. Offline backup is pending (see SIGNING.md). Signed v0.10.0 was
+  installed and passed [limited live checks](MCP-CONFORMANCE.md). The full
+  device e2e suite was not run.
 
 ## Slice 0 — baseline before changes
 
@@ -73,7 +75,7 @@ real phone.
   tokens are rate-limited by address and not logged, and there is no further
   backoff: tokens are 192 random bits, and a pairing code allows 5 attempts.
   Repeated refusals and status calls are counted, not logged one by one, and
-  `status` runs even if it cannot be logged. Not yet compiled or run on a device.
+  `status` runs even if it cannot be logged.
 
 ## Slice 4 — token lifecycle
 
@@ -94,8 +96,7 @@ real phone.
   not detected; that takes write access to the app's private data. While the
   clock is set back by a day or more no token works, and clients can be neither
   added nor renewed, until it is right again or the user confirms on the clients
-  tab that it is right now, which ends every token for good until renewed. Not
-  yet compiled or run on a device.
+  tab that it is right now, which ends every token for good until renewed.
 
 ## Slice 5 — MCP conformance and client proof
 
@@ -114,6 +115,11 @@ Tailscale bind only, separate tokens per client, read-only grants first,
 blocklist seeded with banking/auth apps before first token is minted.
 Verify revoke + kill switch cut access immediately. One full day of
 battery/foreground-service observation before interact/type grants.
+
+Trial results: Android reported 0% usage over 7h53m, short of a full day.
+The user explicitly waived the full-day gate for tap and enabled it with
+approval required each time. The kill switch was proven on an earlier debug
+build. The token revocation test remains open and has not been run.
 
 ## Out of scope for v1 fork
 

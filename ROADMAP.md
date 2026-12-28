@@ -157,7 +157,7 @@
 - [x] docs updated (requirements R7.6, design, readme) + python e2e (kill switch
       disables intents + http + notification, then restores them)
 
-## fork slice 1: safe defaults (code complete; not yet built or run on a device)
+## fork slice 1: safe defaults
 
 see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 
@@ -192,7 +192,7 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [x] a legacy token that is saved late does not replace a newer code or token on screen or
       on the clipboard
 - [x] access given but not safely in storage is told at once; a cancelled token is not shown
-- [x] no migration from the old preference files (the fork never shipped, and will have
+- [x] no migration from the old preference files (the fork shipped with
       its own application id): fresh pairing is required. if only old files are found,
       nobody is let in until the user starts over
 - [x] docs and python e2e updated
@@ -200,7 +200,7 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] follow-up: make the security settings (surface toggles, the kill switch above all,
       approval, bind address) durable too
 
-## fork slice 2: blocked apps and password fields (code complete; not yet built or run on a device)
+## fork slice 2: blocked apps and password fields
 
 - [x] blocklist above modes, grants, and the approval switch; checked at admission and right
       before every act, read, and screenshot, against every window on screen
@@ -224,7 +224,7 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
 - [ ] check the seeded package names against the play store (see how sure each is in DESIGN.md)
 
-## fork slice 3: audit log and request limits (code complete; not yet built or run on a device)
+## fork slice 3: audit log and request limits
 
 - [x] append-only log of security events and command decisions, with a hash chain, synced entry by
       entry, in bounded segments whose rotation keeps the rest checkable
@@ -233,34 +233,34 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [x] no route, tool, or intent for it; masked on mimic's own screen
 - [x] limits on reading, writing, waiting, rate, and requests in progress (408, 429, 503)
 - [x] static checks, debug hooks, e2e tests, and docs
-- [x] review findings, written but not yet compiled: 4 connections per vpn peer; exports apart from
+- [x] review findings: 4 connections per vpn peer; exports apart from
       saving; access saved together with its audit entry; 32 KiB for all headers; gaps, damage, and
       repairs outlast a restart; request ids; files that cannot be deleted; a timer for the line;
       clients and addresses counted apart; no command starts late; repeats counted
-- [x] findings of the second review, not yet compiled either: no save waits for the log; switches, the
+- [x] findings of the second review: no save waits for the log; switches, the
       address, and revocations are saved together with their entries; the length of a full file is
       checked before the next one is begun; a deadline, and threads of their own, for requests in line;
       cleared entries do not come back; the ui says that `status` still runs
-- [x] findings of the third review, not yet compiled either: clearing waits for the journals of a start;
+- [x] findings of the third review: clearing waits for the journals of a start;
       what a journal may still have is named in each new segment, so rotation brings nothing back;
       repeats of `not_asked` are counted
-- [x] findings of the fourth review, not yet compiled either: a remembered denial is in force and saved
+- [x] findings of the fourth review: a remembered denial is in force and saved
       before the log is waited for; recovery is tried again until each change is accounted for, with
       commands refused meanwhile; a damaged journal of the switches is on record, and clearing fails
       until it is replaced; the limit on files that cannot be deleted holds for clearing, and at once
-- [x] findings of the fifth review, not yet compiled either: pairing requests are small, flat, and
+- [x] findings of the fifth review: pairing requests are small, flat, and
       parsed without building a tree, and their labels are limited; a loss is told once, whenever the
       app dies; dropped entries stay out of the export of a damaged log, or it says that they may not
-- [x] findings of the sixth review, not yet compiled either: an approval whose command is too late is not
+- [x] findings of the sixth review: an approval whose command is too late is not
       remembered; a missing change is counted once over any number of starts; at most 2 exports at once
-- [x] finding of the seventh review, not yet compiled either: an approval is not remembered if there was
+- [x] finding of the seventh review: an approval is not remembered if there was
       no time left for the first gesture of its command, and the log says `expired`
 - [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
 - [ ] measure what the sync before each command costs on a phone, in time and in wear
 - [ ] try an export to a real provider that hangs (a debug hook only stands in for one), and pairing
       windows that expire: no test does
 
-## fork identity (code complete; not yet built or run on a device)
+## fork identity
 
 - [x] applicationId `com.sorydi3.phonemcp`, and intent actions under it; upstream's namespace kept
 - [x] app label, notification, prompts, and messages say Phone MCP; the cli, header, and mcp names stay
@@ -269,9 +269,11 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [x] version 0.10.0, static checks, and docs
 - [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
 - [ ] regenerate docs/media/hero.png (`make media`): it still shows the old name
-- [ ] make the release key, back it up, and set the secrets
+- [x] 2026-12-28 to 2026-12-29 · created the release key, configured GitHub Actions secrets,
+      installed signed v0.10.0 and [verified live MCP calls](docs/fork/MCP-CONFORMANCE.md)
+- [ ] [back up the signing key](docs/fork/SIGNING.md) and store the password in a password manager
 
-## fork slice 4: token lifecycle (code complete; not yet compiled, tested, or run on a device)
+## fork slice 4: token lifecycle
 
 - [x] every token expires after 30 days; refused and on record then; shown per client, with last use
 - [x] renewing in the ui, as an offer that a revocation overrules
@@ -282,7 +284,7 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [x] a content that was given up does not count after the next save, and a start syncs the anchor it finds
 - [x] `clock.seen`: no token works while the clock is set back by more than a day
 - [x] a request goes by the end its token had when it came in, whatever is renewed meanwhile
-- [x] findings of the third review, not yet compiled either: the time seen is saved while the clock is behind;
+- [x] findings of the third review: the time seen is saved while the clock is behind;
       tokens end for good (`ended`), and only by the user's own word that the clock is right; renewals and
       requests from before that are dropped; an approval does not outlive the token of its request; a content
       whose rename was never tried is taken out of the anchor even if the file cannot be read

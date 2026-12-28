@@ -758,8 +758,9 @@ also not covered:
 - a screenshot in which something changed inside a window, or in which a window came and
   went, and android said so too late (more than `SCREEN_EVENTS_MS`).
 
-**how sure the seeded package names are.** a wrong one protects nothing. none has been looked
-up in a store, or on a phone, for this list: this was written offline. "high" is a name long
+**how sure the seeded package names are.** a wrong one protects nothing. no seeded package ID
+has been verified against the Play Store. spot checks from memory do not count as
+store verification. "high" is a name long
 known and in wide use, from memory. "medium" is from memory too, and less sure. check your
 own with `adb shell pm list packages`, or on the blocked tab against the app's store page.
 
