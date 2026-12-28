@@ -807,6 +807,37 @@ class PasswordTest(unittest.TestCase):
         self.assertIn("android.R.string.paste", body(service, "isPaste"))
 
 
+class McpContractTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_transport_after_auth(self):
+        host = source("HostService.kt")
+        self.assertOrder(body(host, "route"), "TokenStore.find(", "Limits.allowClient(", "401 Unauthorized",
+                         "Limits.enter(", "command(req,", "Limits.leave(")
+        self.assertOrder(body(host, "command"), 'req.path == "/mcp"', "Surface.MCP", "forClient(",
+                         "Mcp.handle(", "respond(client, status, body, permit)")
+        self.assertIn("fun token(): String? = headers[Host.TOKEN_HEADER]", host)
+        self.assertIn("Allow: POST", host)
+        mcp = source("Mcp.kt")
+        self.assertOrder(mcp, '"origin" in headers', '"mcp-protocol-version"', "400 Bad Request",
+                         "405 Method Not Allowed", "415 Unsupported Media Type", "406 Not Acceptable", "mcpJson(body)")
+        self.assertNotIn("mcp-session-id", mcp.lower())
+
+    def test_envelope_before_dispatch(self):
+        mcp = source("Mcp.kt")
+        self.assertOrder(mcp, "mcpJson(body)", "-32700", "-32600", 'req.opt("jsonrpc") != "2.0"',
+                         'if (!req.has("id")) return', '"202 Accepted" to ""', "id !is String", "id !is Long",
+                         "-32602", "when (method)", '"ping" -> JSONObject()', '"tools/list"', '"tools/call" ->',
+                         "!validArguments(", "callTool(ctx,", "-32603", "-32601")
+        self.assertIn('.put("protocolVersion", Host.MCP_PROTOCOL)', mcp)
+        self.assertIn('const val MCP_PROTOCOL = "2025-06-18"', source("Protocol.kt"))
+        self.assertOrder(mcp, "Commands.runGuarded(", "toolResult(text, isError = !result.ok)")
+        self.assertEqual(mcp.count("Commands.runGuarded("), 1)
+        parser = source("McpJson.kt")
+        for guard in ("JsonToken.END_DOCUMENT", "depth <= 64", "!obj.has(key)", "it.isFinite()"):
+            self.assertIn(guard, parser)
+
+
 class AuditTest(unittest.TestCase):
     assertOrder = DurableChangesTest.assertOrder
 
@@ -827,8 +858,10 @@ class AuditTest(unittest.TestCase):
         # what is no command does not run, and is on record.
         self.assertRegex(guarded, r"if \(action != Cmd\.STATUS\) \{\n\s+entry\.log\(AuditLog\.INVALID\)\n\s+return fail\(")
         mcp = source("Mcp.kt")
-        self.assertIn("val action = TOOL_ACTION[name] ?: NO_ACTION\n", mcp)
-        self.assertOrder(mcp, "?: NO_ACTION", "Commands.runGuarded(ctx, action,", 'action == NO_ACTION -> "unknown tool: $name"')
+        self.assertIn("val action = name?.let { TOOL_ACTION[it] } ?: NO_ACTION\n", mcp)
+        self.assertOrder(mcp, "?: NO_ACTION", "!validArguments(name, args)", "Commands.invalidCall(",
+                         'rpcError(id, -32602, "unknown tool")', "Commands.runGuarded(ctx, action,")
+        self.assertOrder(body(commands, "invalidCall"), "permit.check()", "AuditLog.Command(", ".log(AuditLog.INVALID)")
         self.assertOrder(body(commands, "ask"), "if (!entry.log(AuditLog.APPROVED, outcome.scope)) return fail(AuditLog.ERROR)",
                          "val inTime = permit.commit {", "val result = command()")
         # refusals are logged too, and do not depend on it.

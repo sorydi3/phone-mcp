@@ -434,6 +434,9 @@ without a query it performs `steps` drags and reports `performed`.
 
 ## mcp
 
+See the [2025-06-18 wire contract](docs/fork/MCP-CONFORMANCE.md) for version
+negotiation, headers, protocol errors, and stateless operation.
+
 `HostService` answers `/mcp` with a minimal mcp server (streamable http, json-rpc
 2.0): `initialize`, `tools/list`, `tools/call`, `ping`; notifications get a 202.
 each POST is handled statelessly and answered with `application/json`. the tools

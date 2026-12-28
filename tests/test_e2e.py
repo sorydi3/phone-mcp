@@ -220,7 +220,7 @@ def test_malformed_json(same_process, token, body):
     if len(body) <= PAIR_BYTES:  # a longer one is not even read
         assert adb.http_body("/pair", "", body)[0] == 400
     s, b = adb.http_body("/mcp", token, body)
-    assert s == 200 and b["error"]["code"] == -32700, b  # the json-rpc parse error
+    assert s == 400 and b["error"]["code"] == (-32600 if body == b"[]" else -32700), b
 
 
 @pytest.mark.parametrize("number", [b"NaN", b"Infinity", b"-Infinity", b"1e999"])
@@ -231,7 +231,7 @@ def test_non_finite_number_is_malformed(same_process, token, number):
         assert s == 400 and b["ok"] is False and "json" in b["error"], b
     for rid in (number, b"[%s]" % number):
         s, b = adb.http_body("/mcp", token, b'{"jsonrpc":"2.0","id":%s,"method":"ping"}' % rid)
-        assert s == 200 and b["error"]["code"] == -32700, b
+        assert s == 400 and b["error"]["code"] == -32700, b
 
 
 def test_unexpected_error_is_a_500(same_process, token):
@@ -240,8 +240,10 @@ def test_unexpected_error_is_a_500(same_process, token):
     call = {"name": "mimic_packages", "arguments": {}}
     try:
         adb.hook("break_approval", value="true")
-        for s, b in (adb.http("POST", "/v1/packages", token, {}), adb.mcp(token, "tools/call", call)):
-            assert s == 500 and b == {"ok": False, "error": "internal error"}, b
+        s, b = adb.http("POST", "/v1/packages", token, {})
+        assert s == 500 and b == {"ok": False, "error": "internal error"}, b
+        s, b = adb.mcp(token, "tools/call", call)
+        assert s == 200 and b["error"]["code"] == -32603 and "result" not in b
     finally:
         adb.hook("break_approval", value="false")
     s, b = adb.http("POST", "/v1/packages", token, {})
@@ -1381,8 +1383,65 @@ def test_clipboard_is_not_cleared_blindly_from_the_background(token, foreign):
 
 # ---- mcp surface ----
 
+def _wire(token, message, verb="POST", extra=None):
+    data = json.dumps(message).encode() if message is not None else b""
+    headers = {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(data)),
+               "Accept": "application/json, text/event-stream", **(extra or {})}
+    if token:
+        headers["x-mimic-token"] = token
+    head = f"{verb} /mcp HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    raw = adb.drain(adb.connect(head.encode() + b"\r\n" + data))
+    response, payload = raw.split(b"\r\n\r\n", 1)
+    assert b"mcp-session-id:" not in response.lower()
+    return int(response.split()[1]), response.lower(), payload
+
+
+def test_mcp_headers(token):
+    ping = {"jsonrpc": "2.0", "id": "p", "method": "ping"}
+    assert _wire("", ping, extra={"Authorization": "Bearer invalid", "Origin": "null"})[0] == 401
+    for verb in ("GET", "DELETE"):
+        assert _wire("", None, verb)[0] == 401
+        status, headers, _ = _wire(token, None, verb, {"Mcp-Session-Id": "unused"})
+        assert status == 405 and b"allow: post" in headers
+    for extra, expected in [
+        ({"Origin": "null"}, 403), ({"Content-Type": "text/plain"}, 415),
+        ({"Accept": "text/event-stream"}, 406), ({"Accept": "*/*, application/json;q=0"}, 406),
+        ({"MCP-Protocol-Version": "unknown"}, 400),
+        ({"MCP-Protocol-Version": "2025-06-18", "Mcp-Session-Id": "unused"}, 200),
+    ]:
+        assert _wire(token, ping, extra=extra)[0] == expected
+
+
+def test_mcp_lifecycle(token):
+    params = {"protocolVersion": "future", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    _, reply = adb.mcp(token, "initialize", params, rid="init")
+    assert reply["id"] == "init" and reply["result"]["protocolVersion"] == "2025-06-18"
+    for method, params in [("notifications/initialized", {}), ("ping", {}), ("tools/call", {"name": "mimic_status"})]:
+        status, _, payload = _wire(token, {"jsonrpc": "2.0", "method": method, "params": params})
+        assert status == 202 and payload == b""
+    for rid in ("007", 0, -7, 9007199254740993):
+        assert adb.mcp(token, "ping", rid=rid) == (200, {"jsonrpc": "2.0", "id": rid, "result": {}})
+
+
+def test_mcp_errors(token):
+    for rid in (None, True, 1.5, [], {}):
+        status, reply = adb.mcp(token, "ping", rid=rid)
+        assert status == 400 and reply["id"] is None and reply["error"]["code"] == -32600
+    for method, params in [("unknown", {}), ("initialize", {}), ("ping", []), ("tools/list", {"cursor": 2}),
+                           ("tools/call", {"name": "mimic_status", "arguments": []}),
+                           ("tools/call", {"name": "mimic_find", "arguments": {"query": 1}}),
+                           ("tools/call", {"name": "mimic_find"})]:
+        status, reply = adb.mcp(token, method, params, rid="err")
+        assert status == 200 and reply["id"] == "err" and "result" not in reply
+        assert reply["error"]["code"] == (-32601 if method == "unknown" else -32602)
+    for data, code in [(b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]', -32600),
+                       (b'{}{}', -32700), (b'{"id":1,"id":2}', -32700), (b'{foo:1}', -32700)]:
+        status, reply = adb.http_body("/mcp", token, data)
+        assert status == 400 and reply["error"]["code"] == code
+
+
 def test_mcp_initialize(token):
-    s, b = adb.mcp(token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+    s, b = adb.mcp(token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
     assert "result" in b
     assert b["result"]["serverInfo"]["name"] == "mimic"
 
@@ -1408,7 +1467,7 @@ def test_mcp_screenshot_image_block(token):
     import base64
     _settings_main()
     time.sleep(1.2)  # screenshot is rate-limited to ~1/sec
-    s, b = adb.mcp(token, "tools/call", {"name": "mimic_screenshot", "arguments": {"scale": "0.5"}})
+    s, b = adb.mcp(token, "tools/call", {"name": "mimic_screenshot", "arguments": {"scale": 0.5}})
     block = b["result"]["content"][0]
     assert block["type"] == "image" and block["mimeType"] == "image/png"
     assert base64.b64decode(block["data"])[:8] == b"\x89PNG\r\n\x1a\n"
@@ -1480,8 +1539,8 @@ def test_mcp_wait(token):
 
 
 def test_mcp_unknown_tool_is_error(token):
-    r = _mcp_call(token, "mimic_nope", {})
-    assert r["isError"] is True and "unknown tool" in r["content"][0]["text"]
+    s, b = adb.mcp(token, "tools/call", {"name": "mimic_nope"})
+    assert s == 200 and b["error"]["code"] == -32602 and "result" not in b
 
 
 # ---- intents surface (over adb shell am, shell uid returns results) ----
@@ -2901,7 +2960,7 @@ def test_audit_log_has_what_was_decided_and_nothing_secret(audit, approval_on, t
     adb.http("POST", "/v1/nosuch%20thing", client_token, {})
     adb.hook("set_mode", id=client_id, mode="allow_all")
     assert _mcp_call(client_token, "mimic_packages")["isError"] is not True
-    assert _mcp_call(client_token, "mimic_nosuch")["isError"] is True
+    assert adb.mcp(client_token, "tools/call", {"name": "mimic_nosuch"})[1]["error"]["code"] == -32602
     assert adb.broadcast("PACKAGES", token=client_token)["ok"]
     adb.hook("block", package="com.example.audited")
     adb.hook("unblock", package="com.example.audited")
@@ -2942,6 +3001,21 @@ def test_audit_log_has_the_users_answers(audit, approval_on, token):
     rule = [e for e in entries if e["k"] == "rule_added"]
     assert [(e["client"], e["class"], e["answer"]) for e in rule] == [(client_id, "packages", "allow")], entries
     adb.hook("revoke", id=client_id)
+
+
+def test_mcp_approval_denial(approval_on, token):
+    client_token, client_id = _ask_client("mcpdenial")
+    try:
+        call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "mimic_packages"}}
+        conn = adb.connect(adb.post_bytes("/mcp", client_token, call))
+        adb.wait_prompt()
+        adb.tap_node(adb.node_with(adb.ui(), "Phone MCP deny action"))
+        reply = json.loads(adb.drain(conn).split(b"\r\n\r\n", 1)[1])
+        assert reply["id"] == 7 and "error" not in reply
+        assert reply["result"]["isError"] is True
+        assert "permission_denied" in reply["result"]["content"][0]["text"]
+    finally:
+        adb.hook("revoke", id=client_id)
 
 
 def test_audit_log_has_the_users_denial(audit, approval_on, token):

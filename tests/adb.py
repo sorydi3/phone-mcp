@@ -530,6 +530,8 @@ def http(method, path, token, body=None, timeout=5):
 def http_body(path, token, body):
     """POST a body exactly as given (bytes), returning (status, json)."""
     req = urllib.request.Request(BASE + path, data=body, method="POST")
+    if path == "/mcp":
+        req.add_header("content-type", "application/json")
     req.add_header("x-mimic-token", token)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -567,6 +569,7 @@ def post_bytes(path, token, body):
     """a whole POST request, to send by hand."""
     data = json.dumps(body).encode()
     return (f"POST {path} HTTP/1.1\r\nx-mimic-token: {token}\r\n"
+            "Content-Type: application/json\r\n"
             f"Content-Length: {len(data)}\r\n\r\n").encode() + data
 
 

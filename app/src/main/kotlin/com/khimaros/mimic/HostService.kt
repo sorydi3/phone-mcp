@@ -394,10 +394,10 @@ class HostService : Service() {
 
     private fun command(req: Request, client: Socket, record: TokenStore.Record, arrival: Access.Arrival) {
         when {
-            req.path == "/mcp" && req.method == "POST" -> {
+            req.path == "/mcp" -> {
                 val permit = arrival.permit(this, Surface.MCP)?.forClient(this, record)
                     ?: return respond(client, "403 Forbidden", error("mcp surface disabled"))
-                val (status, body) = Mcp.handle(this, req.body, record, permit)
+                val (status, body) = Mcp.handle(this, req.method, req.headers, req.body, record, permit)
                 respond(client, status, body, permit)
             }
             req.path.startsWith("/v1/") -> {
@@ -507,7 +507,11 @@ class HostService : Service() {
             if (h.isEmpty()) break
             if (++lines > Host.MAX_HEADERS) return null
             val i = h.indexOf(':')
-            if (i > 0) headers[h.substring(0, i).trim().lowercase()] = h.substring(i + 1).trim()
+            if (i <= 0) return null
+            val key = h.substring(0, i).trim().lowercase()
+            val value = h.substring(i + 1).trim()
+            if (key in headers && key in SINGLE_HEADERS) return null
+            headers[key] = if (key == "accept" && key in headers) headers[key] + "," + value else value
         }
         val length = headers["content-length"]?.let { it.toIntOrNull() ?: return null } ?: 0
         // before there is any room made for it.
@@ -554,7 +558,11 @@ class HostService : Service() {
             if (n < 0) return null
             off += n
         }
-        return String(buf, Charsets.UTF_8)
+        return try {
+            buf.decodeToString(throwOnInvalidSequence = true)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            "!" // malformed JSON, rejected after authentication
+        }
     }
 
     // whatever a request was permitted to do is answered on its permit. without one,
@@ -647,8 +655,9 @@ class HostService : Service() {
             client: Socket, status: String, bytes: ByteArray, contentType: String, permit: Access.Permit?,
         ) {
             val later = if (status.startsWith("429") || status.startsWith("503")) "Retry-After: 1\r\n" else ""
+            val allow = if (status.startsWith("405")) "Allow: POST\r\n" else ""
             val head = ("HTTP/1.1 $status\r\nContent-Type: $contentType\r\n" +
-                "Content-Length: ${bytes.size}\r\n${later}Connection: close\r\n\r\n").toByteArray(Charsets.UTF_8)
+                "Content-Length: ${bytes.size}\r\n${later}${allow}Connection: close\r\n\r\n").toByteArray(Charsets.UTF_8)
             val close = { try { client.close() } catch (_: IOException) {} }
             val send = {
                 val late = watchdog.schedule(Runnable { close() }, Host.WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -666,6 +675,9 @@ class HostService : Service() {
         }
     }
 }
+
+private val SINGLE_HEADERS = setOf(Host.TOKEN_HEADER, "authorization", "content-length", "content-type",
+    "origin", "mcp-protocol-version", "mcp-session-id")
 
 private val PAIR_FIELDS = setOf(Extras.CODE, Extras.LABEL)
 

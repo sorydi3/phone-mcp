@@ -54,7 +54,7 @@ def main():
     check("auth rejects bad token", s == 401, str(s))
 
     print("\n== mcp ==")
-    s, b = adb.mcp(token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+    s, b = adb.mcp(token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
     check("initialize", b.get("result", {}).get("serverInfo", {}).get("name") == "mimic", "")
     s, b = adb.mcp(token, "tools/list")
     tools = [t["name"] for t in b.get("result", {}).get("tools", [])]

@@ -477,7 +477,7 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertEqual([r.get(android + "name") for r in receivers], [".TestHooks"])
         self.assertEqual(receivers[0].get(android + "permission"), "android.permission.DUMP")
 
-    def test_request_bodies_are_parsed_in_one_guarded_place(self):
+    def test_request_bodies_use_guarded_parsers(self):
         host = (KOTLIN / "HostService.kt").read_text(encoding="utf-8")
         mcp = (KOTLIN / "Mcp.kt").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"JSONObject\((?:req\.)?body\)", host + mcp), ["JSONObject(body)"])
@@ -487,7 +487,11 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertIn("if (path == Host.PAIR_PATH) Host.MAX_PAIR_BYTES else Host.MAX_BODY_BYTES\n"
                       "        if (length !in 0..most) return null", host)
         # what anyone may send without a token does not even get there.
-        self.assertEqual(len(re.findall(r"(?<!fun )\bparseJsonObject\(", host + mcp)), 2)
+        self.assertEqual(len(re.findall(r"(?<!fun )\bparseJsonObject\(", host + mcp)), 1)
+        self.assertEqual(mcp.count("mcpJson(body)"), 1)
+        parser = (KOTLIN / "McpJson.kt").read_text(encoding="utf-8")
+        self.assertIn("require(depth <= 64)", parser)
+        self.assertIn("require(reader.peek() == JsonToken.END_DOCUMENT)", parser)
         self.assertIn("val args = parsePairing(req.body)\n", host)
 
     def test_status_and_address_report_the_effective_bind(self):

@@ -16,6 +16,12 @@ import org.json.JSONObject
 // string-keyed getter. it returns a structured Result; each surface formats and
 // transports it. authentication is handled by the transports, not here.
 object Commands {
+    // Invalid MCP arguments must be recorded without ever authorizing the action.
+    fun invalidCall(ctx: Context, record: TokenStore.Record, permit: Access.Permit, action: String) {
+        permit.check()
+        AuditLog.Command(ctx, record, permit.via(), action, Defaults.NO_DEADLINE).log(AuditLog.INVALID)
+    }
+
 
     // late: nothing was done, only because there was too little time left for it. clients are told
     // that by error alone; runGuarded goes by it.

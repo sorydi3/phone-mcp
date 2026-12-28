@@ -36,7 +36,7 @@ cp cli/mimic ./mimic && chmod +x mimic
 ./mimic --pretty dump --filter interactive,visible --format compact
 ```
 
-for MCP clients, tap **reveal legacy token** and point your client at `http://127.0.0.1:8473/mcp` with header `x-mimic-token: <token>`.
+for MCP clients, pair a separate read-only client per integration. see the [MCP wire contract and dry Codex configuration](docs/fork/MCP-CONFORMANCE.md).
 
 ## usage
 

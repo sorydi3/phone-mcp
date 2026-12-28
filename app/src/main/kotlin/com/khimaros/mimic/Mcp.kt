@@ -12,39 +12,112 @@ import org.json.JSONObject
 // 202 with no body. enough for request/response tool use by an mcp client.
 object Mcp {
 
-    // returns (http status line, response body). the verified token's record
-    // authorizes tool calls; permit is as in Commands.runGuarded.
-    fun handle(ctx: Context, body: String, record: TokenStore.Record, permit: Access.Permit): Pair<String, String> {
-        val req = parseJsonObject(body)
-            ?: return "200 OK" to rpcError(JSONObject.NULL, -32700, "parse error")
-        val id = if (req.has("id") && !req.isNull("id")) req.get("id") else null
-        return when (val method = req.optString("method")) {
-            "initialize" -> "200 OK" to rpcResult(id, initializeResult(req.optJSONObject("params")))
-            "ping" -> "200 OK" to rpcResult(id, JSONObject())
-            "tools/list" -> "200 OK" to rpcResult(id, JSONObject().put("tools", TOOLS))
-            "tools/call" -> "200 OK" to rpcResult(id, callTool(ctx, req.optJSONObject("params"), record, permit))
-            "" -> "400 Bad Request" to rpcError(id ?: JSONObject.NULL, -32600, "invalid request")
-            else ->
-                // notifications (no id) need no response; other unknowns are errors.
-                if (id == null) "202 Accepted" to ""
-                else "200 OK" to rpcError(id, -32601, "method not found: $method")
+    // Auth, rate and concurrency limits, and the surface permit precede this boundary.
+    fun handle(ctx: Context, verb: String, headers: Map<String, String>, body: String,
+               record: TokenStore.Record, permit: Access.Permit): Pair<String, String> {
+        fun reject(status: String, reason: String) = status to JSONObject().put("error", reason).toString()
+        if ("origin" in headers) return reject("403 Forbidden", "browser origins disabled")
+        val version = headers["mcp-protocol-version"]
+        if (version != null && version != Host.MCP_PROTOCOL)
+            return reject("400 Bad Request", "unsupported protocol version")
+        if (verb != "POST") return reject("405 Method Not Allowed", "POST only")
+        if (!headers["content-type"]?.substringBefore(';').orEmpty().trim().equals("application/json", true))
+            return reject("415 Unsupported Media Type", "expected application/json")
+        if (!acceptsJson(headers["accept"]))
+            return reject("406 Not Acceptable", "application/json required")
+
+        val req = mcpJson(body) ?: return "400 Bad Request" to rpcError(null, -32700, "parse error")
+        fun invalid() = "400 Bad Request" to rpcError(null, -32600, "invalid request")
+        if (req !is JSONObject || req.opt("jsonrpc") != "2.0" || req.has("result") || req.has("error"))
+            return invalid()
+        val method = req.opt("method") as? String ?: return invalid()
+        val params = req.optJSONObject("params")
+        val malformed = (req.has("params") && params == null) ||
+            (params?.has("_meta") == true && params.optJSONObject("_meta") == null)
+        // No notification, including a misaddressed tools/call, may dispatch.
+        if (!req.has("id")) return if (malformed) "400 Bad Request" to "" else "202 Accepted" to ""
+        val id = req.opt("id")
+        if (id !is String && id !is Long && id !is Int) return invalid()
+        fun badParams() = "200 OK" to rpcError(id, -32602, "invalid params")
+        if (malformed && method != "tools/call") return badParams()
+        val result = when (method) {
+            "initialize" -> {
+                val info = params?.optJSONObject("clientInfo")
+                if (params == null || (params.opt("protocolVersion") as? String).isNullOrBlank() ||
+                    params.optJSONObject("capabilities") == null || info?.opt("name") !is String ||
+                    info?.opt("version") !is String) return badParams()
+                initializeResult()
+            }
+            "ping" -> JSONObject()
+            "tools/list" -> {
+                if (params?.has("cursor") == true) return badParams() // no cursors issued
+                JSONObject().put("tools", TOOLS)
+            }
+            "tools/call" -> {
+                val name = params?.opt("name") as? String
+                val action = name?.let { TOOL_ACTION[it] } ?: NO_ACTION
+                val args = params?.optJSONObject("arguments") ?: JSONObject()
+                if (malformed || name == null || action == NO_ACTION ||
+                    (params?.has("arguments") == true && params.optJSONObject("arguments") == null) ||
+                    !validArguments(name, args)) {
+                    Commands.invalidCall(ctx, record, permit, action)
+                    if (!malformed && name != null && action == NO_ACTION)
+                        return "200 OK" to rpcError(id, -32602, "unknown tool")
+                    return badParams()
+                }
+                try {
+                    callTool(ctx, action, args, record, permit)
+                } catch (_: RuntimeException) {
+                    // Revocation (IOException) and interruption still abort delivery.
+                    return "200 OK" to rpcError(id, -32603, "internal error")
+                }
+            }
+            else -> return "200 OK" to rpcError(id, -32601, "method not found")
+        }
+        return "200 OK" to rpcResult(id, result)
+    }
+
+    private fun acceptsJson(header: String?): Boolean {
+        if (header == null) return true
+        val ranges = header.lowercase().split(',').map { item -> item.split(';').map { it.trim() } }
+        for (type in listOf("application/json", "application/*", "*/*")) {
+            val matches = ranges.filter { it.first() == type }
+            if (matches.isNotEmpty()) return matches.any { parts ->
+                val q = parts.drop(1).firstOrNull { it.substringBefore('=').trim() == "q" }
+                q == null || (q.substringAfter('=').trim().toDoubleOrNull() ?: 0.0).let { it > 0 && it <= 1 }
+            }
+        }
+        return false
+    }
+
+    private fun validArguments(name: String, args: JSONObject): Boolean {
+        val schema = SCHEMAS.getValue(name)
+        val required = schema.optJSONArray("required")
+        if (required != null && (0 until required.length()).any { !args.has(required.getString(it)) }) return false
+        val props = schema.getJSONObject("properties")
+        return args.keys().asSequence().all { key ->
+            val spec = props.optJSONObject(key) ?: return@all false
+            val v = args.get(key)
+            val choices = spec.optJSONArray("enum")
+            when (spec.getString("type")) {
+                "integer" -> v is Long || v is Int
+                "number" -> v is Number
+                "boolean" -> v is Boolean
+                "string" -> v is String && (choices == null || (0 until choices.length()).any { choices.get(it) == v })
+                else -> false
+            }
         }
     }
 
-    private fun initializeResult(params: JSONObject?): JSONObject {
-        val version = params?.optString("protocolVersion").takeIf { !it.isNullOrEmpty() } ?: Host.MCP_PROTOCOL
+    private fun initializeResult(): JSONObject {
         return JSONObject()
-            .put("protocolVersion", version)
+            .put("protocolVersion", Host.MCP_PROTOCOL)
             .put("capabilities", JSONObject().put("tools", JSONObject()))
             .put("serverInfo", JSONObject().put("name", Host.SERVER_NAME).put("version", Host.VERSION))
     }
 
-    private fun callTool(ctx: Context, params: JSONObject?, record: TokenStore.Record, permit: Access.Permit): JSONObject {
-        val name = params?.optString("name") ?: ""
-        // a tool that does not exist takes the same way as the others. it is refused there, since
-        // that is no command, and so it is in the audit log.
-        val action = TOOL_ACTION[name] ?: NO_ACTION
-        val args = params?.optJSONObject("arguments") ?: JSONObject()
+    private fun callTool(ctx: Context, action: String, args: JSONObject,
+                         record: TokenStore.Record, permit: Access.Permit): JSONObject {
         val get = { k: String -> if (args.has(k) && !args.isNull(k)) args.get(k).toString() else null }
         val promptBy = SystemClock.uptimeMillis() + Defaults.PROMPT_TIMEOUT_HTTP_MS
         val result = Commands.runGuarded(ctx, action, get, record, promptBy, permit)
@@ -56,7 +129,6 @@ object Mcp {
         // misread that as failure, so map success to a plain affirmative. isError
         // already distinguishes failure (where the text is the error message).
         val text = when {
-            action == NO_ACTION -> "unknown tool: $name"
             !result.ok -> result.error ?: "error"
             data is String -> data
             data is JSONObject && data.optBoolean("launched") -> "launched the app"
@@ -122,7 +194,7 @@ object Mcp {
     private fun schema(required: List<String>, props: Map<String, JSONObject>): JSONObject {
         val p = JSONObject()
         props.forEach { (k, v) -> p.put(k, v) }
-        return JSONObject().put("type", "object").put("properties", p).also {
+        return JSONObject().put("type", "object").put("additionalProperties", false).put("properties", p).also {
             if (required.isNotEmpty()) it.put("required", JSONArray(required))
         }
     }
@@ -194,4 +266,9 @@ object Mcp {
                 "quality" to prop("integer", "jpeg quality 1-100"),
                 "scale" to prop("number", "downscale factor 0-1")))),
     ))
+
+    private val SCHEMAS = (0 until TOOLS.length()).associate { index ->
+        val tool = TOOLS.getJSONObject(index)
+        tool.getString("name") to tool.getJSONObject("inputSchema")
+    }
 }
