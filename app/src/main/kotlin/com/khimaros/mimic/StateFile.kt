@@ -11,21 +11,23 @@ import java.io.FileOutputStream
 // a power loss (sync). rename() replaces a file at once or not at all, so whoever reads it
 // gets one whole content or the other. each step throws if it fails. only Storage calls
 // them, off the main thread, and without Access's lock: they wait for the disk. land is the
-// exception, and is called with it: it only renames what is already written.
-open class StateFile(private val dir: File) {
+// exception, and is called with it: it only renames what is already written. Anchor and WallClock
+// each keep a small file of their own in the same way.
+open class StateFile(private val dir: File, name: String = NAME) {
     // a context may bring its own: the debug build has one where steps fail.
     interface Source {
         val stateFile: StateFile
+        val anchor: Anchor
 
         // the user is being told that a change might not survive a power loss.
         fun toldUnsynced() {}
     }
 
-    private val file = File(dir, NAME)
-    private val next = File(dir, "$NAME.new")
+    private val file = File(dir, name)
+    private val next = File(dir, "$name.new")
 
     // null only if there is no such file. anything else that prevents reading it throws.
-    fun read(): ByteArray? = if (absent(file)) null else file.readBytes()
+    open fun read(): ByteArray? = if (absent(file)) null else file.readBytes()
 
     // the file itself is not touched. what is left of an earlier try is overwritten.
     open fun prepare(content: ByteArray) {
@@ -46,6 +48,12 @@ open class StateFile(private val dir: File) {
         } finally {
             Os.close(fd)
         }
+    }
+
+    // drop what prepare has left, if anything. nobody ever reads it, so it does not matter if this
+    // fails. the file itself is not touched.
+    fun discard() {
+        next.delete()
     }
 
     companion object {

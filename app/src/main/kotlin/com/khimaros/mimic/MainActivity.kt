@@ -4,8 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -115,19 +113,22 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.start_pairing).setOnClickListener {
             presenting++
             val code = TokenStore.startPairing(applicationContext, System.currentTimeMillis())
-            copy(code)
+                ?: return@setOnClickListener tellClock()
+            Clipboard.copySecret(this, code, Defaults.PAIRING_WINDOW_MS)
             startCountdown(code)
         }
         findViewById<Button>(R.id.legacy_token).setOnClickListener {
+            if (WallClock.behind(System.currentTimeMillis())) return@setOnClickListener tellClock()
             val mine = ++presenting
             stopCountdown()
+            creds.text = ""
             change({ TokenStore.beginMintLegacy(applicationContext, Defaults.KIND_LEGACY) }) { rec ->
                 // saving can take a while, so there may be a newer code or token by now. or
                 // "revoke all" may have cancelled this one, or revoked it just now, and a
                 // token that does not work is neither shown nor copied.
                 if (mine == presenting && rec != null && TokenStore.current(applicationContext, rec) != null) {
-                    creds.text = getString(R.string.legacy_fmt, rec.token)
-                    copy(rec.token)
+                    creds.text = getString(R.string.legacy_fmt, Defaults.TOKEN_COPY_MS / 1000, time(rec.expires), rec.token)
+                    Clipboard.copySecret(this, rec.token, Defaults.TOKEN_COPY_MS)
                 }
             }
         }
@@ -180,10 +181,11 @@ class MainActivity : Activity() {
         tabs.forEachIndexed { i, b ->
             b.setTextColor(if (i == index) palette.accent else palette.muted)
         }
-        // keeps the log out of screenshots, screen recordings, and the picture of this app in
-        // recents. a client that dumps the screen gets it masked (see NodeTree.secret).
+        // keeps the log, and a token or code on the clients tab, out of screenshots, screen
+        // recordings, and the picture of this app in recents. a client that dumps the screen gets
+        // them masked (see NodeTree.secret).
         auditShown = pages[index].id == R.id.page_audit
-        if (auditShown) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (auditShown || pages[index].id == R.id.page_clients) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         refreshAudit()
     }
@@ -246,6 +248,12 @@ class MainActivity : Activity() {
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, R.string.audit_not_exported, Toast.LENGTH_LONG).show()
         }
+    }
+
+    // android lets an app see the clipboard only from then on, and not in onResume yet.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) Clipboard.inFront(this)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -317,7 +325,7 @@ class MainActivity : Activity() {
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
-        findViewById<Button>(R.id.copy_address).setOnClickListener { copy(addressValue()) }
+        findViewById<Button>(R.id.copy_address).setOnClickListener { addressValue()?.let { Clipboard.copy(this, it) } }
         updateAddress()
     }
 
@@ -340,13 +348,6 @@ class MainActivity : Activity() {
         bindWarning.text =
             if (Net.isLoopback(effective)) getString(R.string.bind_unavailable, currentBind)
             else getString(R.string.bind_warning)
-    }
-
-    private fun copy(value: String?) {
-        if (value.isNullOrEmpty()) return
-        getSystemService(ClipboardManager::class.java)
-            .setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), value))
-        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
     }
 
     override fun onResume() {
@@ -441,12 +442,54 @@ class MainActivity : Activity() {
             return
         }
         showNotSaved(Storage.problem(), Storage.failures())
+        showClock()
         val records = TokenStore.list(this)
         if (records.isEmpty()) {
             clients.addView(mutedText(getString(R.string.no_clients)))
             return
         }
         for (r in records) clients.addView(clientRow(r))
+    }
+
+    // above the list too: that the clock was set back, and the only way to say that it is right.
+    private fun showClock() {
+        val now = System.currentTimeMillis()
+        if (!WallClock.behind(now)) return
+        if (WallClock.eraIfBehind(now) == null) {
+            clients.addView(mutedText(getString(R.string.clock_unavailable)))
+            return
+        }
+        clients.addView(mutedText(getString(R.string.clock_behind)))
+        clients.addView(Button(this).apply {
+            text = getString(R.string.trust_clock)
+            contentDescription = getString(R.string.trust_clock)
+            palette.styleButton(this, compact = true)
+            // not while the saved clients cannot be read: see TokenStore.beginTrustClock.
+            isEnabled = Storage.problem() !in listOf(Storage.Problem.UNREADABLE, Storage.Problem.OLD_FORMAT)
+            setOnClickListener { confirmTrustClock() }
+        })
+    }
+
+    // it ends every token, so the user is asked just that, with what the clock says.
+    private fun confirmTrustClock() {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.trust_clock_title, time(System.currentTimeMillis())))
+            .setMessage(R.string.trust_clock_warning)
+            .setNegativeButton(R.string.trust_clock_no, null)
+            .setPositiveButton(R.string.trust_clock) { _, _ ->
+                change({ TokenStore.beginTrustClock(applicationContext) }) { trusted ->
+                    if (!trusted) Toast.makeText(this, R.string.clock_not_trusted, Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
+    }
+
+    // clients are neither added nor renewed while the clock is behind.
+    private fun tellClock() {
+        val message = if (WallClock.eraIfBehind(System.currentTimeMillis()) == null)
+            R.string.clock_unavailable else R.string.clock_refused
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        refresh()
     }
 
     private fun setupBlocked() {
@@ -509,7 +552,7 @@ class MainActivity : Activity() {
     // it is solved. for data in the old format there is nothing to try again, only to start
     // over.
     private fun showNotSaved(problem: Storage.Problem?, failures: List<Storage.Offer>) {
-        if (problem == null && failures.isEmpty()) return
+        if (problem == null && failures.isEmpty() && !WallClock.needsCheckpoint()) return
         when (problem) {
             Storage.Problem.UNREADABLE -> R.string.unreadable
             Storage.Problem.OLD_FORMAT -> R.string.old_format
@@ -517,9 +560,12 @@ class MainActivity : Activity() {
             null -> null
         }?.let { clients.addView(mutedText(getString(it))) }
         for (f in failures) clients.addView(mutedText(f.text(this)))
-        val retry = { Storage.retry(applicationContext) }
+        val retry = {
+            WallClock.ensureCoverage(applicationContext)
+            Storage.retry(applicationContext)
+        }
         val again = problem != null && problem != Storage.Problem.OLD_FORMAT
-        if (again || failures.any { it.again }) clients.addView(Button(this).apply {
+        if (again || failures.any { it.again } || WallClock.needsCheckpoint()) clients.addView(Button(this).apply {
             text = getString(R.string.retry_save)
             contentDescription = getString(R.string.retry_save)
             palette.styleButton(this, compact = true)
@@ -588,9 +634,48 @@ class MainActivity : Activity() {
             }
         })
         block.addView(header)
+        block.addView(expiryRow(r))
         for (g in Permissions.rules(this, r.id)) block.addView(grantRow(r.id, g))
         return block
     }
+
+    // when the client's token stops working, or that it has, when it was last used, and the only way
+    // to renew it.
+    private fun expiryRow(r: TokenStore.Record): View {
+        val now = System.currentTimeMillis()
+        val valid = r.valid(now)
+        val until = when {
+            valid -> getString(R.string.expires_fmt, time(r.expires))
+            r.expired(now) -> getString(R.string.expired_fmt, time(r.expires))
+            WallClock.behind(now) && WallClock.eraIfBehind(now) == null -> getString(R.string.clock_unavailable)
+            else -> getString(R.string.expiry_clock_fmt, time(r.expires))
+        }
+        val used = TokenStore.lastUsed(r.id)?.let { getString(R.string.used_fmt, time(it)) } ?: getString(R.string.not_used)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        row.addView(TextView(this).apply {
+            text = getString(R.string.expiry_row_fmt, until, used)
+            setTextColor(if (valid) palette.muted else palette.fg)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(Button(this).apply {
+            text = getString(R.string.renew)
+            contentDescription = getString(R.string.renew_desc, r.id)
+            palette.styleButton(this, compact = true)
+            setOnClickListener {
+                isEnabled = false
+                change({ TokenStore.beginRenew(applicationContext, r.id) }) { renewed ->
+                    if (!renewed && WallClock.behind(System.currentTimeMillis())) tellClock()
+                }
+            }
+        })
+        return row
+    }
+
+    private fun time(ms: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(ms))
 
     private fun grantRow(tokenId: String, g: Permissions.Rule): View {
         val row = LinearLayout(this).apply {

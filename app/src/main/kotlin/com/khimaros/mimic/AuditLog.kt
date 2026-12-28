@@ -53,7 +53,7 @@ object AuditLog {
     const val BLOCKED = "blocked"          // a blocked app is the target, or on screen
     const val REFUSED = "refused"          // for another reason, such as mimic's own screen
     const val INVALID = "invalid"          // no such command, or the arguments make no sense
-    const val REVOKED = "revoked"          // the client or the surface was turned off meanwhile
+    const val REVOKED = "revoked"          // the client or the surface was turned off, or its token expired, meanwhile
     const val EXPIRED = "expired"          // let through, but too late, so nothing was done
 
     // those that let a command through.
@@ -70,6 +70,7 @@ object AuditLog {
 
     private const val DIR = "audit"
     private const val COMMAND = "command"
+    private const val TOKEN_EXPIRED = "token_expired"
     private const val LABEL_MAX = 64
     private const val TARGET_MAX = 255
     private const val ID_BYTES = 8
@@ -86,6 +87,10 @@ object AuditLog {
     // counted. how many different ones are kept track of; any more are written each time.
     private const val TALLY_MS = 60_000L
     private const val TALLIES_MAX = 512
+
+    // the same time for an expired token. longer: whoever has one may do nothing, and so may not
+    // take up much of the log either.
+    private const val TOKEN_TALLY_MS = 60 * 60_000L
 
     // targets that are not a package name: see Commands and Permissions.
     private val OTHER_TARGETS = setOf(Permissions.TARGET_ANY, "android", "(screen)", "(intent)")
@@ -190,26 +195,43 @@ object AuditLog {
         )
     }
 
+    // a token was refused because of its end, or because the clock is wrong. the client can go on
+    // trying, and over intents at any rate, so repeats are always counted, even if there are
+    // TALLIES_MAX already: another client could see to that. there are few of these, since nothing
+    // in the key is up to a client: its id, the surface, and why. does not wait: it is a refusal.
+    fun tokenRefused(ctx: Context, client: TokenStore.Record, surface: Surface) {
+        val via = surface.name.lowercase()
+        val why = if (client.expired(System.currentTimeMillis())) "expired" else "clock"
+        val made = entry(
+            TOKEN_EXPIRED, "client" to client.id, "label" to label(client.label), "via" to via, "why" to why,
+            "expires" to client.expires,
+        )
+        writer.execute { tally(ctx, "${client.id} $via $TOKEN_EXPIRED $why", made, TOKEN_TALLY_MS, always = true) }
+    }
+
     // how often the same thing was turned down, or was status, since it was last written.
     private class Tally(val first: AuditChain.Entry) {
         var more = 0L
         var last = 0L
     }
 
-    // write what lets nothing through, but the same only once per TALLY_MS. what
+    // write what lets nothing through, but the same only once in forMs. what
     // comes meanwhile is counted, and written as one entry when that time is over. a client that
     // keeps asking could otherwise push the rest out of the log within an hour. what is counted
-    // and not yet written is gone if the app ends. runs on the writer.
-    private fun tally(ctx: Context, key: String, entry: AuditChain.Entry): Boolean {
+    // and not yet written is gone if the app ends. always: also beyond TALLIES_MAX, so only for
+    // keys that a client cannot make up. runs on the writer.
+    private fun tally(
+        ctx: Context, key: String, entry: AuditChain.Entry, forMs: Long = TALLY_MS, always: Boolean = false,
+    ): Boolean {
         val known = tallies[key]
         if (known != null) {
             known.more++
             known.last = entry.at
             return true
         }
-        if (tallies.size < TALLIES_MAX) {
+        if (always || tallies.size < TALLIES_MAX) {
             tallies[key] = Tally(entry)
-            writer.schedule(Runnable { endTally(ctx, key) }, TALLY_MS, TimeUnit.MILLISECONDS)
+            writer.schedule(Runnable { endTally(ctx, key) }, forMs, TimeUnit.MILLISECONDS)
         }
         return write(ctx, entry)
     }
@@ -218,7 +240,7 @@ object AuditLog {
         val tally = tallies.remove(key) ?: return
         if (tally.more == 0L) return
         write(ctx, AuditChain.Entry(
-            "command_repeated", System.currentTimeMillis(),
+            "${tally.first.kind}_repeated", System.currentTimeMillis(),
             tally.first.fields + listOf<Pair<String, Any>>("more" to tally.more, "since" to tally.first.at, "last" to tally.last),
         ))
     }
@@ -279,8 +301,13 @@ object AuditLog {
         for ((id, c) in new) {
             val was = old[id]
             val who = listOf<Pair<String, Any>>("client" to id, "label" to label(c.label))
-            if (was == null) add("client_added", who + listOf("made_by" to c.kind, "mode" to c.mode))
+            if (was == null) add("client_added", who + listOf("made_by" to c.kind, "mode" to c.mode, "expires" to c.expires))
             else if (was.mode != c.mode) add("mode_changed", who + listOf("mode" to c.mode))
+            // it ends early only if the clock was set back (see TokenStore.beginTrustClock). one that had
+            // expired by then keeps its time, but is over for good now, which is a change too.
+            if (was != null && (was.expires != c.expires || was.ended != c.ended))
+                add(if (c.expired(System.currentTimeMillis())) "token_ended" else "token_renewed",
+                    who + listOf("expires" to c.expires, "before" to was.expires))
             val rules = after.rules[id].orEmpty()
             val oldRules = before.rules[id].orEmpty()
             for (r in oldRules - rules.toSet()) add("rule_removed", who + about(r))
@@ -294,6 +321,12 @@ object AuditLog {
         for (pkg in now - was) add("app_blocked", listOf("target" to app(pkg)))
         for (pkg in was - now) add("app_unblocked", listOf("target" to app(pkg)))
         return out
+    }
+
+    // clients from a version of the app that knew no end were given one (see TokenStore.decode).
+    fun dated(clients: List<TokenStore.Record>): List<Change> = clients.map { c ->
+        Change(randomId(), "token_dated", System.currentTimeMillis(),
+            listOf("client" to c.id, "label" to label(c.label), "expires" to c.expires))
     }
 
     private fun about(r: Permissions.Rule): List<Pair<String, Any>> =

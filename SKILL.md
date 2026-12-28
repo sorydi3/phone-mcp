@@ -231,7 +231,15 @@ app's **http** surface and the cli will use it.
 ## troubleshooting
 
 - `no token`: run `mimic pair` or `mimic set-token`.
-- `unauthorized`: the token is stale; re-reveal it in the app and re-pair.
+- `clock checkpoint unavailable; retry shortly` (HTTP 503) means the phone could
+  not save its clock record in time. Retry the same request. The pairing attempt
+  was not spent. If it persists, check free space and tap **save again** on the
+  clients tab.
+- `unauthorized: token expired`: tokens work for 30 days. ask the user to tap **renew** for this client on
+  the app's clients tab (the same token then works again), or to pair again. `status` has `token_expires`
+  (milliseconds since 1970), so you can tell them in time. if the device's clock was set back by a day or
+  more, every client gets this, and pairing fails too: ask the user to look at the clients tab.
+- `unauthorized`: the token is not known, or was revoked; pair again.
 - `no response`: the selected surface is off, or on-device `am` cannot return a
   result -- enable the http surface in the app.
 - `accessibility service not enabled`: enable it in accessibility settings.

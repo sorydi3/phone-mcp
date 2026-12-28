@@ -137,8 +137,9 @@ is about to act:
   once a token is matched, `Permit.forClient` narrows it to that client, and it ends
   when the client is revoked.
 - `Permit.commit` checks and acts under the lock. redeeming a pairing code (the
-  attempt count, the code, the new token), and remembering an approval together with
-  admitting its command, each happen in one commit: all of it, or none. a command
+  attempt count, the code, the new token offer), and proposing an approval together with
+  admitting its command, each happen in one commit. A remembered grant commits later,
+  at the locked rename in Storage.write. a command
   that needs no prompt is admitted in the commit that decides so, from the client's
   mode and grants at that moment.
 - `Permit.await` is for the approval prompt: it waits without the lock, and
@@ -157,16 +158,15 @@ is replaced only under the same lock; otherwise a pairing could put back the lis
 before a revocation, and the revoked client with it. requests go only by that value.
 
 the disk has a copy, all of it in one app-private file, `access.json`: a line with the
-sha-256 of the rest, then json with the clients, their modes, their grants, and the user's
-changes to the blocklist (see blocked apps, below). the pairing
+sha-256 of the rest, then json that has, encrypted (see tokens at rest, below), the clients, their
+modes, their grants, and the user's changes to the blocklist (see blocked apps, below). the pairing
 window is not in it: a restart closes it. the file is only ever replaced as a whole
 (`StateFile`): the new content is written beside it and synced, renamed over it, and the
 directory is synced. **a save either lands whole or not at all**: a restart finds one state
 that was saved, never a client without its denials, and a save that fails has nothing to put
 back. the rename is the point where it lands. if only the directory sync after it fails, a
 restart of the app finds the new state but a power loss might not, so the change counts as
-made, and is reported as not safely saved. that includes a file system that cannot sync a
-directory at all (`EINVAL`): there, every change is reported so. for a change that gives
+made, and is reported as not safely saved. for a change that gives
 access, `Storage.give` itself shows that toast, so it comes wherever the change was made: in
 the ui, by a remembered approval over another app, or by a client that pairs.
 
@@ -214,9 +214,10 @@ in, and so does one that is ambiguous (two clients with the same id, two grants 
 id, or two grants of one client for the same action and app): no client is in force, a toast
 and the clients tab say so, and the file is left alone.
 "save again" reads it once more; "revoke all" or a new client starts over and replaces it.
-only a file that does not exist counts as empty.
+only a file that does not exist, and is not expected to, counts as empty.
 
-**there is no migration.** `access.json` is the only state file. upstream mimic, and this
+**there is no migration from preference files.** (there is one from an `access.json` that is not
+encrypted: see tokens at rest.) `access.json` is the only file with state in it. upstream mimic, and this
 fork before it, had two preference files, `auth` (clients) and `perms` (grants). they are
 never read: every client has to be paired again. if there is no `access.json` but either of
 them (or the backup android keeps of it while writing) exists, whatever is in it, that is
@@ -226,6 +227,79 @@ in an old format was found and is not imported. there is nothing to "save again"
 directory are synced the old files are deleted. that is tried once. if it fails, or the app
 dies before it, they are leftovers: once `access.json` exists, readable or not, they are
 ignored, so they cannot bring back a client, or get in the way of a start or a save.
+
+**only the file that was saved last counts.** an older copy of `access.json` is as well encrypted as
+the last one, so by itself it would be taken for it, and bring back a revoked client. so a second
+file, `access.anchor` (`Anchor`), in the app's data directory and not in `files/`, has the sha-256 of
+what `access.json` may be ("none" if it is not there). a file that is not in it is treated like a
+damaged one: nobody is let in, and the user has to start over. so is an encrypted file without an anchor,
+and a missing file whose anchor does not say so. there is no counter: every save is encrypted with a
+new iv, so no two have the same hash.
+
+two files cannot be replaced in one step, so a save goes like this, and each step is synced before the
+next one begins:
+
+1. `prepare`: the new content is written beside `access.json`.
+2. `expect`: the anchor has the old hash and the new one.
+3. `land`: the new content is renamed over `access.json`, with the lock held.
+4. `sync`: the directory of `access.json` is synced.
+5. `pin`: the anchor has only the new hash. only now is the change reported as saved, and only now may
+   the audit log forget the journal of the older file.
+
+| the app dies, or power is lost | `access.json` | the anchor has | the next start |
+|---|---|---|---|
+| before 2 is done | old | old, or both | goes on with the old state |
+| after 2, before 3 | old | both | the same, and pins it |
+| after 3, before 4 is done | new, or old after a power loss | both | goes on with what is there, and pins it |
+| after 4, before 5 is done | new | both, or new | goes on with the new state, and pins it |
+| after 5 | new | new | goes on with the new state; the old file is refused |
+
+so there is always a file that counts, and a revocation that was reported as saved cannot be undone by
+the old file. one that was not reported may be undone by a crash, as before. the journal is inside
+`access.json`, so it always goes with its state: the start that finds the new file puts what is missing
+into the audit log, and a file that is refused has no say in the log either.
+
+if step 2 or 3 fails, or the change is overruled before 3, the new content is **given up**: it may give
+access that the user was told is not given. the anchor is put back to what it had before, and
+`access.json.new` is deleted. from the beginning of step 2 the file counts as not synced, however that
+step ends, since a rename may have worked although its sync failed. it counts as synced again only once
+the anchor is back, or a new file is pinned. so if the anchor cannot be put back, the next save does not
+take an equal state for "nothing to do": it writes a new file and pins that. if the rename was never tried,
+the new content cannot be in place, and is taken out without looking. only if the rename was tried and
+reported an error is the file read to see which one is there; if that fails too, nobody can tell, and both
+stay in the anchor until the next save that works. **every save that is
+reported as done leaves an anchor with one hash, on disk for good, and that is of the file in place.**
+
+if 4 or 5 fails, the new state is there, but the change counts as not safely saved, since the old file
+would still be accepted; "save again", any later save, or the next start mends that. until then the anchor
+keeps every hash that a power loss could bring back. it does not grow by failing: a content that never got
+its place is out at once, and all older ones are as soon as the directory of `access.json` is synced. only
+renames that work while each sync after them fails add to it, and there is no other limit on that: dropping
+one of those could lock everybody out after a power loss. a file that was refused is never put into the
+anchor, so starting over does not make it count if the app dies halfway. if that fails, the anchor may be
+empty, and then nothing counts. a file system that cannot sync a directory fails at step 2, so there
+nothing can be saved at all any more: android's own (ext4, f2fs) can.
+
+**a start does not trust the anchor it finds.** it may say that only the file in place counts, and still
+have been renamed without being synced, by a run that died right after. a power loss would then bring back
+the one before it, and an older file with it. so a start syncs the anchor's directory first, also when
+there is no `access.json`. if that fails it makes the anchor again, and if that fails too the clients are
+in force, but the ui says that they are not safely saved.
+
+a first start with nothing saved also deletes an `access.json.new`: an earlier version may have died in its
+first save, and left a token there in plain text. it never counted.
+
+what this does not protect from:
+
+- **whoever can replace both files** can go back to an older state, or, by deleting both or bringing a plain
+  file and no anchor, to none or one of their own. that takes write access to the app's private data
+  (root, or the app itself taken over), which can use the key and the tokens in memory too. the
+  anchor is not encrypted: that would not help, since an old one could be put back all the same.
+- a restore of the whole data directory, by such means, is the same thing. (`allowBackup` is off.)
+- between steps 2 and 5, and after a crash there until the next start, both files count. a new file that
+  was given up does only if the anchor could not be put back, and then until the next save or start. its
+  content has been deleted by then, if that worked.
+- if the anchor alone is lost or damaged, every client is locked out until the user starts over.
 
 `Storage` uses the disk without the lock, and refuses to on the main thread or with the
 lock held. the one exception is the rename: the main thread may have to wait for it, but
@@ -392,10 +466,166 @@ opens a short in-memory window (`PAIRING_WINDOW_MS`) and shows a one-time,
 attempt-limited 6-digit code; redeeming the code -- over any surface, including
 the unauthenticated `POST /pair` so it works from proot/termux where `am` cannot
 return a result -- mints a fresh token and closes the window. **legacy token**:
-the ui mints a long-lived token to paste into clients that cannot pair (mcp
+the ui mints a token (30 days, like any other) to paste into clients that cannot pair (mcp
 config). minting outside pairing and revocation are gui-only, so a remote client
 can neither create extra tokens nor revoke peers. the ui lists active clients and
 revokes one by `id` (others keep working) or all at once.
+
+### the end of a token
+
+every token, legacy ones included, works for 30 days (`TOKEN_LIFETIME_MS`) from when it was made.
+there is no setting for that, and none that lasts forever. the clients tab shows for each client
+until when its token works, and when it was last used (since the app started: that is only in memory,
+as saving it would take a write per request). a client finds its own end in the answer to pairing
+(`expires`) and in `status` (`token_expires`), in milliseconds since 1970.
+
+- an expired token is refused like an unknown one: a 401, or a failed result over intents, on every
+  surface and also for `status`. only its holder is told that it has expired. it counts towards the
+  rate of its address, as bad tokens do.
+- `TokenStore.current` looks at the end too, and so does every commit of a request. one that is under
+  way when its token expires starts nothing more, leaves no grant, and gets no answer; the log says
+  `revoked`. unlike a revocation, nothing interrupts it: a prompt stays up, and the answer to it has
+  no effect. it goes by the end that the token had when the request came in: renewing the token
+  meanwhile neither brings the request back nor gives it more time. the client has to send it again.
+  (that is by the clock: a request also goes on if that is set back a little before it next acts.)
+- **an approval does not outlive the token of its request.** a command that was admitted runs, and the log
+  says so, but the approval to remember is saved only after it. if the token has run out by then, or the
+  request was revoked, the approval is withdrawn. it could still run out while that is being saved, or
+  before the user taps "save again" days later. so the offer itself says whether it stands
+  (`Storage.Offer.stands`), and is asked with the lock held, right up to the rename. one that does not is
+  dropped for good, so renewing the client later does not bring a grant into force.
+  `Permit.approvalStanding` retains the arrival's surface epochs, listener generation and
+  policy snapshot as well as the original client and clock era. The last check and rename
+  hold the same Access lock as revocation. A switch or retirement before rename wins, even
+  after command completion or on retry. A later switch leaves an already committed rule intact.
+- **pending decisions** use `Access.trustChanged`. Every published client or policy edit,
+  storage recovery, approval setting change, bind change and clock acceptance replaces the
+  snapshot. This conservatively drops pending approvals even on unrelated client edits.
+- **pairing** has a separate epoch under the Access lock. Revoking one or all clients,
+  switching any surface on or off, using the kill switch, retiring a listener, changing
+  the bind address or approval setting, editing a mode, grant, denial or blocklist,
+  renewing a token, creating a legacy token, detecting or recovering from rollback,
+  recovering storage and starting over all close the code and advance this epoch.
+  User edits do this when they begin, including remembered answers. A pending paired
+  client must still have its epoch at rename. Switching MCP alone leaves HTTP approvals
+  alone. Redemption consumes the code without advancing the epoch. Finishing an older
+  save leaves a newer code intact. Replacement, expiry, exhausted attempts and process
+  restart also end a code. A wrong guess with attempts left, a malformed or rate-limited
+  request, another token expiring and a coverage lapse alone leave the window open.
+- **renewing** is a button in the client's row, and nothing else: the same token works for 30 days
+  from then, with the same mode and grants, also if it had expired. it gives access, so it is an
+  offer (see revocation, above): in force only once it is saved, and overruled if the client is
+  revoked. if the token may have leaked, revoke the client and pair again instead: only that makes a
+  new token.
+- the end goes by the device's clock, and setting that back would make tokens last. see below.
+
+**a clock that was set back.** `WallClock` keeps the latest time it has seen. while the clock is behind
+that by more than 23 hours (`CLOCK_BACK_MS`), **no token works**: `Record.valid` asks, so that is so for
+finding a token, for every commit of a request under way, and for its answer. the refusal is on record with
+`why` = `clock`. once the clock is right again, all is as before. besides, an end more than 31 days away
+is never taken for one (`CLOCK_SLACK_MS`), which needs no memory.
+
+- **while the app runs**, the time seen goes on with `elapsedRealtime`, which counts from boot, also
+  during sleep, and cannot be set. so it makes no difference whether any request comes in.
+- **over a process restart**, `clock.seen` version 2 stores the wall high-water mark,
+  Android boot count and elapsed time together. On the same boot, load adds the full
+  elapsed delta, including time asleep and between processes. It takes the later of
+  that result and the device clock. Repeated short runs cannot reset the elapsed baseline.
+- **durable coverage** lasts one hour from a synced sample. Load writes a sample on the
+  storage worker before publishing clients. The clock writer refreshes it every 30 minutes
+  of progress, also while blocked. If sleep, a forward jump or a failed write outruns
+  coverage, the request worker asks for a checkpoint before authentication or pairing.
+  Workers share an outstanding write and wait up to 1.5 seconds without locks. Failure
+  returns a retryable error (HTTP 503) before rate accounting, expiry logging or code
+  use. A failed write is retried after 30 seconds, on demand or via **save again**.
+  Coverage alone never enables clock recovery.
+- **over a reboot**, version 2 adds one hour for the previous boot and all elapsed
+  time since this boot, including sleep before the first load. Version 1 migration
+  adds one hour because it lacks a boot identifier. Each sampled quick reboot can
+  overestimate time by up to an hour. These charges accumulate and can exceed the
+  23-hour tolerance even with a correct device clock. Check the time before confirming
+  recovery, which ends every token. A decreasing boot count or same-boot elapsed
+  regression fails closed.
+- **if it is damaged or cannot be read**, the clock counts as behind. if it is missing, this is the first
+  start, and the clock is taken for right.
+- **the clock may have been wrong before**, and far ahead. setting it right then looks the same, and only
+  the user can tell. the clients tab asks just that ("the clock is right", with a confirmation that says what
+  it does: `TokenStore.beginTrustClock`). nobody knows how much time the tokens have left by that clock, so
+  **all of them end** in one save (`token_ended`), and have to be renewed one by one; they did not work at
+  that moment anyway. only after that save is safe on disk, and before any other, does the time seen go
+  back. if the app dies in between, the clock is still behind, and the user has to say it again: no crash
+  gives a token more time.
+- **nothing else decides that.** while the clock is behind, renewing a client, revealing a token, and starting
+  to pair are refused, and detecting rollback closes the pairing window (`why` = `clock`). so a client
+  that pairs can neither end the other tokens nor have the clock count again. it cannot be decided while
+  the saved clients cannot be read: "revoke all" comes first then.
+- **a token that has ended says so** (`ended` in `access.json`), besides the time. the time alone would not
+  do: it is the moment of the decision, and setting the clock back by a minute would bring the token back.
+  only renewing takes it away. a client without that field is damage, like one without `expires`.
+- **each such decision begins a new era** (`WallClock.era`, in memory). a renewal or a new client that was
+  begun in an earlier one, or while the clock was right and is saved when it is not, is dropped: its end was
+  worked out by a clock that does not count any more. so are requests from an earlier era, and approvals
+  given for them, even if their client has been renewed since. what waits for "save again" does not outlast
+  the app, so the era need not be saved.
+
+A pairing window carries its opening era. After the token-ending save is durable,
+the recovery callback closes the window and advances the era under the same Access lock
+as opening and redeeming. An old code cannot mint even when the clock is accepted before
+the first redemption attempt.
+
+The 23-hour tolerance still applies. Time spent powered off is unknown. A forward jump
+within the unsaved hour can be lost on process death. Someone who can rewrite private
+app data can replace the clock record.
+
+### tokens at rest
+
+`Vault` encrypts all that is in `access.json` with aes-256-gcm. the key is made by the android
+keystore, never leaves it, and works without the user, since the server has to start after a reboot.
+the tokens are in the app's memory while it runs.
+
+- it protects the file: a copy of it, from a backup, a flash dump, or a bug that gives the file away,
+  is of no use without this device. it does **not** protect from root or from the app itself
+  being taken over: either can have the keystore decrypt it.
+- **if the key is lost**, or the file was changed, it cannot be read, and that is treated like any other
+  damage (see revocation): nobody is let in, the ui says so, and the file is left alone. reading never
+  makes a key. starting over does, if the old one is gone or does not work. as long as a file can
+  be read, a key that fails is never replaced: the save fails, and is reported.
+- if it cannot be encrypted it is not saved. nothing is ever written in plain text instead.
+- the keystore is used only by who saves or reads the file: never on the main thread, or with the
+  access lock.
+
+**the version before** (up to slice 3) wrote the file as plain json, and its tokens had no end. such a
+file is still read, once. what decides that is the anchor (see revocation), and nothing in the file: a
+plain file is taken only if there is no anchor yet, or if the anchor has that very file, because
+replacing it was interrupted. the first start makes an anchor, also if there is nothing to take over,
+and from then on a plain file is refused like a damaged one. if replacing it fails before there is an
+anchor (a full disk), the next start takes over whatever plain file is there then.
+
+- each client keeps its token, mode, and grants, and gets an end: 30 days from when its token was
+  **made**, not from the update. so a token that is older than that has expired by then, and one without
+  a date too. the user can renew it.
+- the file is replaced by an encrypted one right away. if that fails, the change counts as not saved:
+  a toast and the clients tab say so, and every later save or start tries again. until then the clients
+  work, with their ends, and the tokens are still in the file in plain text.
+- a toast says that tokens expire now, and the audit log has a `token_dated` entry for each client.
+- an older version of the app cannot read the new file, and lets nobody in.
+- android does not erase the old file's place in the flash, so whoever can read the raw flash may still
+  find tokens there. to be sure, revoke the clients and pair again.
+
+### the clipboard
+
+the ui copies a pairing code or a token when it shows it (`Clipboard`). both are marked as sensitive, so
+android 13 and later masks them in its clipboard preview. a token is taken off the clipboard after 60
+seconds, and a code after the two minutes that it can be used, **if that can be told to be still there**:
+each copy is marked with a random id, and nothing else is ever cleared. any app that reads the clipboard
+can put that id on something of its own, so the text has to have the same sha-256 too, which is kept in
+memory. the text is read only if the id is right. this is best effort. android 10
+and later says what is on the clipboard only to the app in front. pasting a token elsewhere means
+leaving mimic, so then **the token stays on the clipboard** until the user comes back to mimic, which clears
+it, or copies something else. if the app is killed before, nothing is cleared. something that is copied
+in the instant between the look and the clearing is lost: android cannot do both in one step. what another app has
+read meanwhile, or a clipboard history has kept, cannot be taken back. the clients tab is `FLAG_SECURE`,
+like the audit tab. text that the user selects and copies by hand is not marked or cleared.
 
 ## authorization
 
@@ -629,11 +859,15 @@ keeps the files, in the app-private directory `files/audit/`.
 |---|---|---|
 | `command` | a request with a valid token asks for a command | `request`, `client`, `label`, `via` (surface), `cmd`, `class`, `target` (package), `outcome`, `scope` |
 | `command_repeated` | the same refusal, or status, came again within a minute | as the first, and `more`, `since`, `last` |
-| `client_added`, `client_revoked`, `mode_changed` | a token starts or stops to count, or its mode changes | `change`, `client`, `label`, `made_by`, `mode`, `rules_removed` (how many went with a revoked client) |
+| `client_added`, `client_revoked`, `mode_changed` | a token starts or stops to count, or its mode changes | `change`, `client`, `label`, `made_by`, `mode`, `expires`, `rules_removed` (how many went with a revoked client) |
+| `token_renewed` | the user renews a token | `change`, `client`, `label`, `expires`, `before` |
+| `token_ended` | a token ends for good, since the user has said that the clock is right although it was set back | as `token_renewed` |
+| `token_dated` | a token from a version without an end gets one | `change`, `client`, `label`, `expires` |
+| `token_expired`, `token_expired_repeated` | a request comes in with an expired token | `client`, `label`, `via`, `expires`, `why` (`expired`, or `clock` if that was set back, or the end is too far away), and `more`, `since`, `last` |
 | `rule_added`, `rule_removed` | an answer is remembered, or a grant dropped | `change`, `client`, `label`, `class`, `target`, `answer` |
 | `app_blocked`, `app_unblocked` | the blocklist is edited | `change`, `target` |
 | `pairing_opened`, `pairing_refused` | the user starts pairing; a wrong code comes in meanwhile | `attempts_left` |
-| `pairing_closed` | the code can no longer be used | `why`: `code_used`, `expired`, `attempts_used_up`, `replaced`, `cancelled` |
+| `pairing_closed` | the code can no longer be used | `why`: `code_used`, `expired`, `attempts_used_up`, `replaced`, `cancelled`, `clock` (it was set back) |
 | `surface`, `kill_switch`, `require_approval`, `bind_address` | the switch or address changes | `change`, `surface`, `on`, `surfaces_on`, `address` |
 | `journal_unreadable` | the journal of the switches made no sense at the start | `change`, `journal` |
 | `app_started` | the app starts | `clients` (how many), and all of the switches as they are |
@@ -653,7 +887,11 @@ off the screen. entries are put together only in `AuditLog`, from a fixed set of
 them can come from a client: its label, cut to 64 letters, digits, and ` ._-@`, and the target,
 which is `(invalid)` unless it looks like a package name. an unknown command is `unknown`.
 requests with a wrong token and those over a limit are not logged: anyone could push everything
-else out of the log with them.
+else out of the log with them. an expired token is: only who was a client has one, and repeats are
+counted as below, but for an hour, and however many others are being counted. so an expired client adds
+about two entries per hour, surface, and `why`, however often it tries. `TokenStore.refusal` puts it on
+record; the surfaces only pass on its text, and have nothing to do with the log. the entry comes when the token is used, not when it expires. if a file without ends
+cannot be replaced, each start logs `token_dated` again.
 
 those two are also the limit of that promise. a client picks its own label, and may name any package
 as a target, so it can put up to 64 or 255 characters of its choice into the log. mimic puts no
@@ -662,8 +900,8 @@ secret there, but cannot tell whether a client did.
 **repeats.** a client may ask ten times per second. status and refusals (`exempt`, `denied`, `blocked`,
 `refused`, `invalid`, `not_asked`) are written at once the first time, and the same again (client, surface,
 command, target, outcome) is only counted for a minute, and then written as one `command_repeated`.
-what is counted and not yet written is lost if the app ends: up to a minute of repeats, never the
-first. a decision that follows another entry of its request, such as `not_asked` after `allowed`, is
+what is counted and not yet written is lost if the app ends: up to a minute of repeats (an hour
+for an expired token), never the first. a decision that follows another entry of its request, such as `not_asked` after `allowed`, is
 always written: the entry before it would mislead without it. what is allowed or approved is always written one by one, since it may not run otherwise. so
 a client that **is** allowed a command, or one that varies the target, can still turn the whole log
 over: at ten entries per second, in about an hour. that is on record (`oldest`, and "dropped" in the

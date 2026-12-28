@@ -365,19 +365,22 @@ class HostService : Service() {
     // even while the other one keeps the listener up. past the token check it is also
     // for one client: revoking that client revokes the request.
     private fun route(req: Request, client: Socket, arrival: Access.Arrival) {
+        val health = req.method == "GET" && req.path == "/healthz"
+        if (!health && !WallClock.ensureCoverage(this))
+            return respond(client, "503 Service Unavailable", error(WallClock.RETRY_ERROR))
         val record = TokenStore.find(this, req.token())
         // counted once: for the client, or for the address if it is none.
         val allowed = if (record != null) Limits.allowClient(record.id)
         else Limits.allowAddress(client.inetAddress?.hostAddress)
         if (!allowed) return respond(client, "429 Too Many Requests", error(Limits.RATE_ERROR))
         // unauthenticated liveness; it does not say what is listening.
-        if (req.method == "GET" && req.path == "/healthz")
+        if (health)
             return respond(client, "200 OK", JSONObject().put("ok", true).toString())
         // pairing is unauthenticated by design: it is how a client without a token
         // obtains one, and it only succeeds while a gui-opened window is active.
         if (req.method == "POST" && req.path == Host.PAIR_PATH) return pair(req, client, arrival)
         // everything past here needs a valid token, unknown routes included.
-        if (record == null) return respond(client, "401 Unauthorized", error("unauthorized: bad or missing token"))
+        if (record == null) return respond(client, "401 Unauthorized", error(refusal(req)))
         if (!Limits.enter(record.id)) return respond(client, "429 Too Many Requests", error(Limits.IN_PROGRESS_ERROR))
         try {
             command(req, client, record, arrival)
@@ -385,6 +388,9 @@ class HostService : Service() {
             Limits.leave(record.id)
         }
     }
+
+    private fun refusal(req: Request): String =
+        TokenStore.refusal(this, req.token(), if (req.path == "/mcp") Surface.MCP else Surface.HTTP)
 
     private fun command(req: Request, client: Socket, record: TokenStore.Record, arrival: Access.Arrival) {
         when {
@@ -441,7 +447,7 @@ class HostService : Service() {
         if (label.length > Defaults.LABEL_MAX) return respond(client, "400 Bad Request", error(Limits.LABEL_ERROR))
         val rec = TokenStore.redeem(permit, this, code, System.currentTimeMillis(), label)
             ?: return respond(client, "401 Unauthorized", error("invalid or expired pairing code"))
-        val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label)
+        val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label).put("expires", rec.expires)
         val answer = Commands.Result(true, data, null).toJson().toString()
         respond(client, "200 OK", answer, permit.forClient(this, rec))
     }

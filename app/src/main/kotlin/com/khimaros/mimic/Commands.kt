@@ -111,7 +111,8 @@ object Commands {
                     return fail("unknown command: $action")
                 }
                 entry.log(AuditLog.EXEMPT)
-                return inTime { run(ctx, action, get) }
+                // with when the client's own token expires, so that it can tell its user in time.
+                return inTime { run(ctx, action, get).also { (it.data as? JSONObject)?.put("token_expires", record.expires) } }
             }
             // both ask android, so before the commit.
             val launch = try {
@@ -180,6 +181,7 @@ object Commands {
             entry.log(AuditLog.NOT_ASKED)
             return fail("permission_required: enable the Phone MCP accessibility service to approve")
         }
+        val stands = permit.approvalStanding()
         var approval: Permissions.Answer? = null
         // kept until the approved command has ended, or the next request's prompt would come
         // up over the app that it is for.
@@ -206,7 +208,7 @@ object Commands {
                     null
                 } else {
                     val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
-                    Permissions.remember(ctx, record.id, cls, t, outcome.allowed)
+                    Permissions.remember(ctx, record.id, cls, t, outcome.allowed, stands)
                 }
             }
             // a denial is in force, and saved, before anything waits for the log: that may take
@@ -243,11 +245,25 @@ object Commands {
                 approval = null
                 entry.expired()
             }
+            // the token may have run out, or the request been revoked, while the command ran. it was
+            // admitted, and the log says so, but no approval may be left behind: renewing the token
+            // would bring that into force. nor does an answer go out (see Access.Permit.deliver).
+            if (approval != null) try {
+                permit.check()
+            } catch (_: Access.Revoked) {
+                approval?.let { Permissions.withdraw(it) }
+                approval = null
+            }
             return result
+        } catch (e: Access.Revoked) {
+            approval?.let { Permissions.withdraw(it) }
+            approval = null
+            throw e
         } finally {
             service.endPromptTurn()
             // saved after the command, so that the disk does not come between admitting it
-            // and starting it, but before the client hears anything.
+            // and starting it, but before the client hears anything. the token may still run out
+            // until the approval is in place: the approval itself sees to that (see remember).
             approval?.let { Permissions.saveAnswer(ctx, it) }
         }
     }

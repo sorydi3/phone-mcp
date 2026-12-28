@@ -85,6 +85,7 @@ class CommandReceiver : BroadcastReceiver() {
                 else -> v
             }
         }
+        if (!WallClock.ensureCoverage(ctx)) return failure(GENERIC_ERROR, WallClock.RETRY_ERROR)
         val action = Actions.shortName(intent.action)
 
         // pairing is intent-specific and unauthenticated (it is how a client
@@ -94,13 +95,13 @@ class CommandReceiver : BroadcastReceiver() {
             if (label.length > Defaults.LABEL_MAX) return failure(GENERIC_ERROR, Limits.LABEL_ERROR)
             val rec = TokenStore.redeem(permit, ctx, get(Extras.CODE) ?: "", System.currentTimeMillis(), label)
                 ?: return failure(AUTH_FAILED, "invalid or expired pairing code")
-            val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label)
+            val data = JSONObject().put("token", rec.token).put("id", rec.id).put("label", rec.label).put("expires", rec.expires)
             // on the new client's own permit, as in HostService.pair.
             return Reply(OK, envelope(Commands.Result(true, data, null)), permit.forClient(ctx, rec))
         }
 
         val record = TokenStore.find(ctx, get(Extras.TOKEN))
-            ?: return failure(AUTH_FAILED, "unauthorized: bad or missing token")
+            ?: return failure(AUTH_FAILED, TokenStore.refusal(ctx, get(Extras.TOKEN), Surface.INTENTS))
         // the same count as over http. how many are in progress needs no limit here: it is one
         // at a time.
         if (!Limits.allowClient(record.id)) return failure(GENERIC_ERROR, Limits.RATE_ERROR)

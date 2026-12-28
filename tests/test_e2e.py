@@ -189,8 +189,8 @@ def test_pairing_dies_with_its_listener(vpn, token):
     finally:
         held.kill()
     after = adb.broadcast("STATUS", token=token)["data"]
-    assert after["tokens"] == before and after["pairing"] is True, after
-    assert adb.http_pair(code)[0] == 200  # the code was not used up
+    assert after["tokens"] == before and after["pairing"] is False, after
+    assert adb.http_pair(code)[0] == 401
 
 
 # ---- malformed input is refused and does not crash the app ----
@@ -766,6 +766,619 @@ def test_gui_revoke_invalidates_one_token(token):
     assert adb.http("POST", "/v1/status", t2)[0] == 200  # untouched
 
 
+# ---- the end of a token ----
+
+HOUR_MS = 60 * 60 * 1000
+DAY_MS = 24 * HOUR_MS
+LIFETIME_MS = 30 * DAY_MS  # Defaults.TOKEN_LIFETIME_MS
+EXPIRED = "unauthorized: token expired. renew this client on the device, or pair again"
+
+
+def _device_ms():
+    return int(adb.shell("date", "+%s")) * 1000
+
+
+def _lives_for(expires, ms):
+    assert abs(expires - _device_ms() - ms) < 5 * 60 * 1000, expires
+
+
+def test_new_token_says_when_it_expires(token):
+    s, b = adb.http_pair(adb.start_pairing(), "datedclient")
+    assert s == 200, b
+    expires, client_id = b["data"]["expires"], b["data"]["id"]
+    _lives_for(expires, LIFETIME_MS)
+    s, b = adb.http("POST", "/v1/status", b["data"]["token"])
+    assert s == 200 and b["data"]["token_expires"] == expires, b
+    adb.recreate()
+    adb.select_tab("clients")
+    assert adb.find_scrolling(f"renew {client_id}") is not None
+    assert adb.find_scrolling("token works until") is not None, "the ui does not say so"
+    adb.hook("revoke", id=client_id)
+
+
+# "clock": the end is so far away that the clock must be wrong.
+@pytest.mark.parametrize("ms, why", [(-1000, "expired"), (LIFETIME_MS + 2 * DAY_MS, "clock")])
+def test_expired_token_is_refused_on_record_and_works_again_once_renewed(audit, token, ms, why):
+    client_token, client_id = _ask_client("endingclient")
+    adb.hook("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="false")
+    adb.hook("expire", id=client_id, ms=ms)
+    for _ in range(2):  # the second time after a restart
+        for _ in range(3):
+            assert adb.http("POST", "/v1/status", client_token) == (401, {"ok": False, "error": EXPIRED})
+        assert adb.http("POST", "/mcp", client_token, {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0] == 401
+        assert adb.broadcast("STATUS", token=client_token)["error"] == EXPIRED
+        assert adb.http("POST", "/v1/status", token)[0] == 200  # the control
+        entries, view = _audit()
+        refused = [e for e in entries if e["k"] == "token_expired"]
+        # what comes again is only counted.
+        assert sorted(e["via"] for e in refused[-3:]) == ["http", "intents", "mcp"], refused
+        assert all(e["client"] == client_id and e["why"] == why for e in refused), refused
+        assert not any(client_token in line for line in view["lines"])
+        adb.hook_then_die("unsaved")
+    # not made if it cannot be saved.
+    _hook_fails_to_save("renew", id=client_id, fails="PREPARE")
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    adb.hook_then_die("renew", id=client_id)
+    s, b = adb.http("POST", "/v1/status", client_token)
+    assert s == 200, b
+    _lives_for(b["data"]["token_expires"], LIFETIME_MS)
+    assert adb.rules(client_id) == [f"false launch {SETTINGS}"]  # its grants are as they were
+    renewed = [e for e in _audit()[0] if e["k"] == "token_renewed" and e["expires"] == b["data"]["token_expires"]]
+    assert len(renewed) == 1 and renewed[0]["client"] == client_id, renewed
+    adb.hook("revoke", id=client_id)
+
+
+def test_renewing_in_the_ui(token):
+    client_token, client_id = _ask_client("renewclient")
+    adb.hook("expire", id=client_id, ms=-1000)
+    adb.recreate()
+    adb.select_tab("clients")
+    assert adb.find_scrolling("token expired on") is not None, "the ui does not say so"
+    adb.tap_node(adb.find_scrolling(f"renew {client_id}"))
+    time.sleep(1)
+    assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    adb.hook("revoke", id=client_id)
+
+
+def test_revoked_client_does_not_come_back_by_renewing(token):
+    client_token, client_id = _ask_client("goneclient")
+    adb.hook("revoke", id=client_id)
+    assert adb.hook("renew", id=client_id) == {"found": False}
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+
+
+def test_request_that_waits_when_its_token_expires_does_nothing(approval_on, token):
+    client_token, client_id = _ask_client("latetoken")
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    allow = adb.wait_prompt()
+    adb.hook("expire", id=client_id, ms=-1000)
+    adb.tap_node(allow)  # "remember for this app" is preselected
+    assert adb.drain(conn) == b""
+    assert adb.rules(client_id) == []
+    adb.hook("revoke", id=client_id)
+
+
+def test_renewing_does_not_bring_back_a_request_that_ran_out(approval_on, token):
+    # the token runs out while the prompt is up, and is renewed before the user approves. the end
+    # is set before the request comes in, since a request goes by the one it came with.
+    client_token, client_id = _ask_client("renewedlate")
+    adb.hook("expire", id=client_id, ms=15_000)
+    ends = time.monotonic() + 15
+    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
+    allow = adb.wait_prompt()
+    assert time.monotonic() < ends, "the prompt came too late for this to show anything"
+    time.sleep(max(0, ends - time.monotonic()) + 1)
+    assert adb.hook("renew", id=client_id) == {"found": True}
+    adb.tap_node(allow)  # "remember for this app" is preselected
+    assert adb.drain(conn) == b""
+    assert adb.rules(client_id) == []
+    # the control: a new request is fine.
+    assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    adb.hook("revoke", id=client_id)
+
+
+def test_answer_does_not_go_out_after_the_token_ran_out_and_was_renewed(token):
+    # the same, right at the permit: for what a request does, and for its answer.
+    _, client_id = _ask_client("lateanswer")
+    assert adb.hook("late_renewal", id=client_id) == {
+        "before": True, "committed": False, "sent": False, "new": True}
+    adb.hook("revoke", id=client_id)
+
+
+# ---- tokens at rest ----
+
+def test_saved_file_has_no_token_in_it(token):
+    client_token, client_id = _ask_client("sealedclient")
+    text = adb.hook("file")["text"]
+    for part in (client_token, token, client_id, "sealedclient", "clients"):
+        assert part not in text, part
+    adb.hook("revoke", id=client_id)
+
+
+# a file of the version before this one: not encrypted, and without an end for any token.
+@pytest.mark.parametrize("days, works", [(0, True), (29, True), (31, False)])
+def test_plain_file_is_encrypted_and_its_tokens_get_an_end(audit, token, days, works):
+    client_token, client_id = _ask_client("plainclient")
+    adb.hook("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="false")
+    adb.hook_then_die("leave_plain", days=days)
+    try:
+        for _ in range(2):  # the second time after a restart, which finds an encrypted file
+            assert adb.hook("storage") == _storage()
+            assert client_token not in adb.hook("file")["text"]
+            assert adb.http("POST", "/v1/status", client_token)[0] == (200 if works else 401)
+            # from when it was made, and not from the update.
+            _lives_for(adb.hook("expires", id=client_id)["expires"], LIFETIME_MS - days * DAY_MS)
+            assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
+            dated = [e for e in _audit()[0] if e["k"] == "token_dated" and e["client"] == client_id]
+            assert len(dated) == 1, dated
+            adb.hook_then_die("unsaved")
+    finally:
+        adb.hook_then_die("repair")
+    adb.hook("revoke", id=client_id)
+
+
+def _refused(*tokens):
+    """nobody is let in, and it stays like that."""
+    for _ in range(2):  # the second time after a restart
+        assert adb.hook("storage")["problem"] == "UNREADABLE"
+        for t in tokens:
+            assert adb.http("POST", "/v1/status", t)[0] == 401
+        _hook_fails_to_save("retry")
+        adb.hook_then_die("unsaved")
+
+
+def test_plain_file_is_not_taken_over_a_second_time(token):
+    # the file is encrypted by now. one in plain text that is put there later has a client that
+    # somebody made up, or that was revoked: here all of them are good, and still refused.
+    client_token, client_id = _ask_client("plainagain")
+    adb.hook_then_die("leave_plain", days=0)  # the control: the first time
+    try:
+        assert adb.hook("storage") == _storage()
+        assert adb.http("POST", "/v1/status", client_token)[0] == 200
+        adb.hook_then_die("leave_plain", days=0, again="true")
+        _refused(token, client_token)
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("before", ["LAND", "PIN"])
+def test_interrupted_encryption_is_done_at_the_next_start(token, before):
+    # as if the app had died while it replaced the plain file, when both that and the new one count.
+    client_token, client_id = _ask_client("interrupted")
+    adb.hook_then_die("interrupted", before=before)
+    try:
+        assert adb.hook("storage") == _storage()
+        assert client_token not in adb.hook("file")["text"]
+        assert len(adb.hook("anchor")["prints"]) == 1
+        assert adb.http("POST", "/v1/status", client_token)[0] == 200
+        # and that was the last time.
+        adb.hook_then_die("leave_plain", days=0, again="true")
+        _refused(token, client_token)
+    finally:
+        adb.hook_then_die("repair")
+    adb.hook("revoke", id=client_id)
+
+
+def test_older_file_does_not_bring_back_a_revoked_client(token):
+    # an encrypted file that the app itself has written, from before a revocation.
+    client_token, client_id = _ask_client("rolledback")
+    adb.hook("keep_file")
+    adb.hook("revoke", id=client_id)
+    adb.hook_then_die("put_file_back")
+    try:
+        _refused(token, client_token)
+        adb.select_tab("clients")
+        assert adb.find_scrolling("could not be read") is not None, "the ui does not say so"
+        # starting over does not make it count either, if the app dies before that is saved.
+        adb.hook_then_die("die_in_save", change="revoke", id=client_id, before="LAND")
+        _refused(token, client_token)
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+
+
+@pytest.mark.parametrize("lose", ["lose_anchor", "lose_file"])
+def test_neither_the_file_nor_its_anchor_can_just_be_missing(token, lose):
+    adb.hook_then_die(lose)
+    try:
+        _refused(token)
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+@pytest.mark.parametrize("before", ["PREPARE", "EXPECT", "LAND", "SYNC", "PIN"])
+@pytest.mark.parametrize("change", ["revoke", "renew"])
+def test_crash_while_saving_leaves_a_file_that_counts(token, change, before):
+    # the app dies right before a step. nothing was reported as saved by then, so either state may
+    # be found, whole, but one of them has to be, and from then on only that one counts.
+    client_token, client_id = _ask_client("crashing")
+    adb.hook("expire", id=client_id, ms=-1000 if change == "renew" else LIFETIME_MS)
+    adb.hook("keep_file")
+    adb.hook_then_die("die_in_save", change=change, id=client_id, before=before)
+    landed = before in ("SYNC", "PIN")
+    works = landed if change == "renew" else not landed
+    assert adb.hook("storage") == _storage()
+    assert len(adb.hook("anchor")["prints"]) == 1
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    assert adb.http("POST", "/v1/status", client_token)[0] == (200 if works else 401)
+    # the journal of the file that counts goes into the log.
+    if landed:
+        kind = {"revoke": "client_revoked", "renew": "token_renewed"}[change]
+        assert len([e for e in _audit()[0] if e["k"] == kind and e["client"] == client_id]) == 1
+        # what was there before the crash does not count any more.
+        adb.hook_then_die("put_file_back")
+        try:
+            _refused(token, client_token)
+        finally:
+            adb.hook_then_die("repair")
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("fails", ["EXPECT", "PIN"])
+def test_revocation_is_not_reported_if_its_anchor_is_not_saved(token, fails):
+    client_token, client_id = _ask_client("unpinned")
+    adb.hook("unsaved_revocation", change="revoke", id=client_id, fails=fails)  # checks the report
+    assert adb.hook("storage") == _storage("NOT_SAVED")
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    adb.hook("retry")
+    assert adb.hook("unsaved") == SAVED
+    adb.hook_then_die("unsaved")
+    assert adb.hook("storage") == _storage()
+    assert adb.http("POST", "/v1/status", client_token)[0] == 401
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+# "given": how the approval ended. "before": what the anchor has right after that, which is more than
+# the file in place only if it could not be put back, or if nobody can tell whether the rename has
+# worked after all: then the file cannot be read either. if there was no rename, that does not matter.
+@pytest.mark.parametrize("how, given, before", [
+    ("overruled", "OVERRULED", 1), ("unnamed", "FAILED", 1), ("unrestored", "FAILED", 2), ("unsynced", "FAILED", 1),
+    ("overruled_unread", "OVERRULED", 1), ("unnamed_unread", "FAILED", 2)])
+def test_abandoned_approval_does_not_count_after_the_next_save(token, how, given, before):
+    # its file was written, but never put in place. the next save has nothing new to save, and still
+    # has to see to it that only the file in place counts.
+    _, client_id = _ask_client("abandoned")
+    assert adb.hook("abandoned", id=client_id, target=SETTINGS, how=how) == {
+        "given": given, "before": before, "after": 1, "counts": False}
+    assert adb.hook("unsaved") == SAVED
+    assert adb.rules(client_id) == []
+    adb.hook_then_die("put_file_back")  # the abandoned one
+    try:
+        _refused(token)
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.hook("storage") == _storage()
+    assert adb.rules(client_id) == []
+    adb.hook("revoke", id=client_id)
+
+
+@pytest.mark.parametrize("empty", ["false", "true"], ids=["clients", "nothing_saved"])
+def test_start_does_not_trust_an_anchor_that_was_not_synced(token, empty):
+    # it was renamed before the app died, and syncing its directory had failed. a power loss could
+    # still bring back the one before it. "rest": tokens in plain text that nobody would replace.
+    assert adb.hook("start_unsynced", empty=empty) == {
+        "control": True, "always": False, "once": True, "rest": False}
+    assert adb.hook("storage") == _storage()
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def _renew_all():
+    """whatever a test has left: the clock counts, and all tokens work."""
+    if adb.hook("clock_behind")["behind"]:
+        assert adb.hook("trust_clock") == {"trusted": True}
+        time.sleep(1)  # the time seen is saved right after that
+    for i in adb.hook("clients")["ids"]:
+        assert adb.hook("renew", id=i) == {"found": True}
+
+
+# as if the clock had been that far ahead when the app last ran. without a number the file that says
+# so is damaged.
+@pytest.mark.parametrize("ahead", [2 * DAY_MS, 25 * DAY_MS, "damaged"])
+def test_clock_that_was_set_back_lets_nobody_in_until_the_user_decides(audit, token, ahead):
+    client_token, client_id = _ask_client("clockclient")
+    other_token, other_id = _ask_client("otherclock")
+    adb.hook_then_die("clock_seen", ahead=ahead)
+    try:
+        for _ in range(2):  # the second time after a restart
+            for t in (token, client_token, other_token):
+                assert adb.http("POST", "/v1/status", t) == (401, {"ok": False, "error": EXPIRED})
+            assert adb.broadcast("STATUS", token=client_token)["error"] == EXPIRED
+            adb.hook_then_die("unsaved")
+        refused = [e for e in _audit()[0] if e["k"] == "token_expired" and e["client"] == client_id]
+        assert refused and all(e["why"] == "clock" for e in refused), refused
+        # renewing a client does not decide it, and changes nothing.
+        assert adb.hook("renew", id=client_id) == {"found": False}
+        assert adb.hook("clock_behind") == {"behind": True}
+        # nor does the user's word if it cannot be saved: the tokens would get more time.
+        _hook_fails_to_save("trust_clock", fails="PREPARE")
+        assert adb.hook("clock_behind") == {"behind": True}
+        assert not [e for e in _audit()[0] if e["k"] in ("token_ended", "token_renewed")]
+        assert adb.hook("trust_clock") == {"trusted": True}
+        assert adb.hook("trust_clock") == {"trusted": False}  # there is nothing to decide any more
+        time.sleep(1)  # the time seen is saved right after that
+        for _ in range(2):
+            assert adb.hook("clock_behind") == {"behind": False}
+            for i, t in ((client_id, client_token), (other_id, other_token)):
+                assert adb.http("POST", "/v1/status", t)[0] == 401
+                # also if the clock is set back a little now, to before the time at which it ended.
+                assert adb.hook("valid_earlier", id=i, ms=HOUR_MS) == {"valid": False, "by_time": True}
+            assert adb.http("POST", "/v1/status", token)[0] == 401
+            adb.hook_then_die("unsaved")
+        ended = [e for e in _audit()[0] if e["k"] == "token_ended" and e["client"] == other_id]
+        assert len(ended) == 1, ended
+        # each is renewed by itself, and then works, also at that earlier time.
+        assert adb.hook("renew", id=client_id) == {"found": True}
+        assert adb.http("POST", "/v1/status", client_token)[0] == 200
+        assert adb.hook("valid_earlier", id=client_id, ms=HOUR_MS) == {"valid": True, "by_time": True}
+        assert adb.http("POST", "/v1/status", other_token)[0] == 401
+        assert adb.hook("renew", id=other_id) == {"found": True}
+        adb.hook_then_die("unsaved")
+        for t in (client_token, other_token):
+            assert adb.http("POST", "/v1/status", t)[0] == 200
+    finally:
+        _renew_all()
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    for i in (client_id, other_id):
+        adb.hook("revoke", id=i)
+
+
+@pytest.mark.parametrize("before", ["LAND", "SYNC", "PIN"])
+def test_crash_while_the_clock_is_being_trusted_gives_no_token_time(token, before):
+    # the tokens may have ended by then, or not, but the clock does not count again before all have.
+    client_token, client_id = _ask_client("trustcrash")
+    adb.hook_then_die("clock_seen", ahead=2 * DAY_MS)
+    try:
+        adb.hook_then_die("die_in_save", change="trust_clock", before=before)
+        assert adb.hook("storage") == _storage()
+        assert adb.hook("clock_behind") == {"behind": True}
+        assert adb.http("POST", "/v1/status", client_token)[0] == 401
+        assert adb.hook("trust_clock") == {"trusted": True}
+        assert adb.http("POST", "/v1/status", client_token)[0] == 401
+        assert adb.hook("valid_earlier", id=client_id, ms=HOUR_MS)["valid"] is False
+    finally:
+        _renew_all()
+    adb.hook("revoke", id=client_id)
+
+
+def test_trusting_the_clock_in_the_ui(token):
+    client_token, client_id = _ask_client("trustclient")
+    adb.hook_then_die("clock_seen", ahead=2 * DAY_MS)
+    try:
+        adb.select_tab("clients")
+        adb.tap_button("the clock is right")
+        assert adb.node_with(adb.ui(), "all of them end now") is not None, "the user is not told what it does"
+        adb.tap_button("cancel")
+        assert adb.hook("clock_behind") == {"behind": True}
+        adb.tap_button("the clock is right")
+        adb.tap_button("the clock is right")  # that of the dialog, which covers the other
+        time.sleep(1)
+        assert adb.hook("clock_behind") == {"behind": False}
+        assert adb.http("POST", "/v1/status", client_token)[0] == 401
+        adb.tap_node(adb.find_scrolling(f"renew {client_id}"))
+        time.sleep(1)
+        assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    finally:
+        _renew_all()
+    adb.hook("revoke", id=client_id)
+
+
+def test_first_request_refreshes_lapsed_coverage(token):
+    adb.hook("coverage", fail="false")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_checkpoint_failure_preserves_pairing_and_recovers(token):
+    code = adb.start_pairing()
+    try:
+        adb.hook("coverage", fail="true")
+        assert adb.http("POST", "/v1/status", token)[0] == 503
+        assert adb.http_pair(code)[0] == 503
+        assert adb.broadcast("STATUS", token=token)["error"] == "clock checkpoint unavailable; retry shortly"
+    finally:
+        adb.hook("coverage", fail="false")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    assert adb.http_pair(code)[0] == 200
+
+
+@pytest.mark.parametrize("action", ["revoke", "renew", "set_mode", "mint", "grant", "deny",
+                                    "remove_grant", "remove_denial", "block", "unblock", "off", "on"])
+def test_pairing_closes_at_trust_change(token, action):
+    _, client = _ask_client("transition")
+    package = "org.example.pairing"
+    extra = None
+    try:
+        if action in ("remove_grant", "remove_denial"):
+            adb.hook("grant", id=client, **{"class": "launch"}, target=SETTINGS,
+                     allow="true" if action == "remove_grant" else "false")
+        if action == "unblock":
+            adb.hook("block", package=package)
+        if action == "on":
+            adb.set_surface("mcp", False)
+        code = adb.start_pairing()
+        if action in ("grant", "deny"):
+            adb.hook("grant", id=client, **{"class": "launch"}, target=SETTINGS,
+                     allow="true" if action == "grant" else "false")
+        elif action.startswith("remove_"):
+            adb.hook("revoke_grants", id=client)
+        elif action in ("block", "unblock"):
+            adb.hook(action, package=package)
+        elif action in ("off", "on"):
+            adb.set_surface("mcp", action == "on")
+        elif action == "mint":
+            extra = adb.hook("mint")["id"]
+        elif action == "set_mode":
+            adb.hook(action, id=client, mode="allow_all")
+        else:
+            adb.hook(action, id=client)
+        _assert_code_closed(token, code, _status(token)["tokens"])
+    finally:
+        if action in ("off", "on"):
+            adb.set_surface("mcp", True)
+        if action == "block":
+            adb.hook("unblock", package=package)
+        if extra:
+            adb.hook("revoke", id=extra)
+        adb.hook("revoke", id=client)
+
+
+def test_short_restarts_cannot_reset_elapsed_time(token):
+    assert adb.hook("short_restarts") == {
+        "advanced": 25 * HOUR_MS, "legacy": HOUR_MS, "reboot": HOUR_MS, "late_boot": 13 * HOUR_MS, "regression": True,
+    }
+
+
+def test_restart_closes_pairing(token):
+    before = _status(token)["tokens"]
+    code = adb.start_pairing()
+    adb.hook_then_die("unsaved")
+    _assert_code_closed(token, code, before)
+
+
+def test_unchanged_surface_preserves_pairing(token):
+    code = adb.start_pairing()
+    adb.set_surface("http", True)
+    assert adb.http_pair(code)[0] == 200
+
+
+def test_pairing_code_cannot_cross_policy_change(approval_on, token):
+    code = adb.start_pairing()
+    try:
+        adb.set_approval(False)
+    finally:
+        adb.set_approval(True)
+    assert _status(token)["pairing"] is False
+    assert adb.http_pair(code)[0] == 401
+
+
+def test_pairing_code_cannot_cross_clock_recovery(token):
+    before = _status(token)["tokens"]
+    try:
+        assert adb.hook("pair_recovery") == {"window": False, "paired": False}
+    finally:
+        _renew_all()
+    assert _status(token)["tokens"] == before
+
+
+def test_clients_cannot_be_added_while_the_clock_is_behind(token):
+    # least of all by a client that pairs: that must neither work nor end the other tokens.
+    assert adb.hook("pair_while_behind") == {
+        "paired": False, "window": False, "opened": False, "minted": False, "renewed": False,
+        "behind": True, "ended": 0, "unchanged": True}
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+# "behind": the user has not decided yet, so the token has not ended either.
+@pytest.mark.parametrize("how, valid", [("begun", False), ("failed", False), ("behind", True)])
+def test_renewal_from_before_the_clock_was_set_back_is_dropped(token, how, valid):
+    client_token, client_id = _ask_client("stalerenewal")
+    try:
+        assert adb.hook("stale_renewal", id=client_id, how=how) == {"renewed": False, "valid": valid, "failures": 0}
+        assert adb.http("POST", "/v1/status", client_token)[0] == (200 if valid else 401)
+        # the control: one that is begun now is fine.
+        assert adb.hook("renew", id=client_id) == {"found": True}
+        assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    finally:
+        _renew_all()
+    adb.hook("revoke", id=client_id)
+
+
+def test_restart_while_blocked_does_not_forget_how_far_the_clock_is_behind(token):
+    # it was set back by 48 h, and has caught up with 26 of them while the app ran. what was seen
+    # before that is only 22 h ahead by now, which is let pass: the app has to have saved more.
+    adb.hook("blocked_for", hours=1, back=0)  # the control: not set back at all
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+    try:
+        assert adb.hook("blocked_for", hours=26, back=48 * HOUR_MS) == {"caught_up": True, "behind": True}
+        assert adb.http("POST", "/v1/status", token)[0] == 401
+        for _ in range(2):
+            adb.hook_then_die("unsaved")
+            assert adb.hook("clock_behind") == {"behind": True}
+            assert adb.http("POST", "/v1/status", token)[0] == 401
+    finally:
+        adb.hook_then_die("clock_seen", ahead=0)
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+@pytest.mark.parametrize("how", [
+    "expired", "renewed", "unsaved", "control", "surface", "listener", "policy", "retry_surface", "early_renew",
+])
+def test_approval_does_not_outlive_the_token_of_its_request(audit, approval_on, token, how):
+    # the token runs out after the approved command was admitted, and before it does anything. in
+    # the end the client is renewed, and must not find a grant that it did not have.
+    client_token, client_id = _ask_client("outlived")
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(adb.hook, "expired_approval", id=client_id, how=how)
+        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+        result = asked.result()
+    failed = int(how in ("unsaved", "retry_surface", "early_renew"))
+    assert result == {"in_time": True, "ok": True, "failed": failed, "failures": 0}, result
+    granted = ["true packages *"] if how == "control" else []
+    for _ in range(2):  # the second time after a restart
+        assert adb.hook("renew", id=client_id) == {"found": True}
+        assert adb.rules(client_id) == granted
+        adb.hook_then_die("retry")
+    entries = [e for e in _since(0) if e.get("client") == client_id]
+    # it did run, so that is the last word on it.
+    assert [e["outcome"] for e in entries if e["k"] == "command"] == ["approved"], entries
+    assert len([e for e in entries if e["k"] == "rule_added"]) == len(granted), entries
+    assert adb.http("POST", "/v1/status", client_token)[0] == 200
+    adb.hook("revoke", id=client_id)
+
+
+def test_clock_may_be_set_back_a_little(token):
+    adb.hook_then_die("clock_seen", ahead=22 * DAY_MS // 24)
+    try:
+        assert adb.http("POST", "/v1/status", token)[0] == 200
+    finally:
+        adb.hook_then_die("clock_seen", ahead=0)
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_lost_key_can_be_started_over(token):
+    adb.hook_then_die("damage", how="lost_key")
+    try:
+        assert adb.hook("storage")["problem"] == "UNREADABLE"
+        new_token, _ = _ask_client("firstclient")  # with a new key
+        adb.hook_then_die("unsaved")
+        assert adb.http("POST", "/v1/status", new_token)[0] == 200
+        assert adb.http("POST", "/v1/status", token)[0] == 401
+    finally:
+        adb.hook_then_die("repair")
+    assert adb.http("POST", "/v1/status", token)[0] == 200
+
+
+def test_copied_secret_is_marked_and_taken_back(token):
+    adb.launch()  # in front, which reading the clipboard needs
+    assert adb.hook("copy_secret", ms=5000) == {"sensitive": True}
+    assert adb.hook("clipboard") == {"text": "test-secret"}
+    time.sleep(6)
+    assert adb.hook("clipboard") == {"text": ""}
+    # what was copied after it stays.
+    adb.hook("copy_secret", ms=2000, then="something-else")
+    time.sleep(3)
+    assert adb.hook("clipboard") == {"text": "something-else"}
+    # also if another app has marked it as that very copy: the mark can be read by anyone.
+    adb.hook("copy_secret", ms=2000, foreign="replayed-mark", replayed="true")
+    time.sleep(3)
+    assert adb.hook("clipboard") == {"text": "replayed-mark"}
+
+
+@pytest.mark.parametrize("foreign", ["", "from-another-app"])
+def test_clipboard_is_not_cleared_blindly_from_the_background(token, foreign):
+    # android does not tell the app what is on the clipboard while it is not in front. so what
+    # another app has copied must stay, and the secret goes when the user comes back.
+    adb.launch()
+    adb.hook("copy_secret", ms=3000, foreign=foreign)
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
+    time.sleep(5)
+    adb.launch()
+    assert adb.hook("clipboard") == {"text": foreign}
+
+
 # ---- mcp surface ----
 
 def test_mcp_initialize(token):
@@ -948,14 +1561,10 @@ def _ask_client(label):
     return b["data"]["token"], b["data"]["id"]
 
 
-def _assert_code_untouched(token, code, tokens_before):
-    now = _status(token)
-    assert now["tokens"] == tokens_before and now["pairing"] is True, now
-    # the good code comes on the last attempt, so it fails if any was used before.
-    for _ in range(CODE_ATTEMPTS - 1):
-        assert adb.http_pair(_wrong_code(code))[0] == 401
-    assert adb.http_pair(code)[0] == 200
-    assert _status(token)["tokens"] == tokens_before + 1
+def _assert_code_closed(token, code, tokens_before):
+    assert _status(token)["pairing"] is False
+    assert adb.http_pair(code)[0] == 401
+    assert _status(token)["tokens"] == tokens_before
 
 
 @pytest.mark.parametrize("revoke", ["listener", "surface"])
@@ -964,7 +1573,7 @@ def test_pairing_revoked_after_its_first_check(token, revoke):
     code = adb.start_pairing()
     for attempt in (_wrong_code(code), code):
         assert adb.hook("late_pair", revoke=revoke, code=attempt) == {"revoked": True, "minted": False}
-    _assert_code_untouched(token, code, before)
+    _assert_code_closed(token, code, before)
 
 
 def test_pairing_not_revoked_mints(token):
@@ -978,11 +1587,11 @@ def test_pairing_not_revoked_mints(token):
 def test_pairing_request_does_not_survive_surface_restart(token):
     # over the wire: accepted before every surface it could serve went off and on.
     before = _status(token)["tokens"]
-    code = adb.start_pairing()
-    request = adb.post_bytes("/pair", "", {"code": code})
     try:
         adb.set_surface("mcp", False)
         time.sleep(1)
+        code = adb.start_pairing()
+        request = adb.post_bytes("/pair", "", {"code": code})
         conn = adb.connect(request[:10])
         time.sleep(1)  # let the server accept it
         adb.hook("hold")
@@ -993,7 +1602,7 @@ def test_pairing_request_does_not_survive_surface_restart(token):
     finally:
         adb.set_surface("mcp", True)
     adb.wait_http()
-    _assert_code_untouched(token, code, before)
+    _assert_code_closed(token, code, before)
 
 
 @pytest.mark.parametrize("revoke", ["surface", "client", "none"])
@@ -1054,11 +1663,13 @@ def test_command_needs_a_live_client(approval_on, token, revoked):
     assert adb.http("POST", "/v1/status", client_token)[0] == (401 if revoked else 200)
 
 
-def test_revoked_client_stays_revoked_while_another_pairs(token):
-    # both edit the one token list. "lost" is the control: the new client is there.
+@pytest.mark.parametrize("during", ["client", "surface", "new"])
+def test_revoked_client_stays_revoked_while_another_pairs(token, during):
     before = _status(token)["tokens"]
-    result = adb.hook("race_pair")
-    assert result["races"] > 0 and result["back"] == 0 and result["lost"] == 0, result
+    assert adb.hook("race_pair", during=during) == {
+        "paired": during == "new", "newer": during == "new",
+        "victim": during != "client", "failures": 0,
+    }
     assert _status(token)["tokens"] == before
 
 
@@ -1184,11 +1795,11 @@ def test_change_that_cannot_be_saved_is_not_reported_as_done(token):
     client_token, client_id = _ask_client("unsavedclient")
     other_token, other_id = _ask_client("otherclient")
     before = _status(token)["tokens"]
-    code = adb.start_pairing()
     try:
         adb.hook("break_storage", value="true")
         # what gives access is taken back.
         _hook_fails_to_save("mint")
+        code = adb.start_pairing()
         assert adb.http_pair(code)[0] == 500
         assert _status(token)["tokens"] == before
         _hook_fails_to_save("set_mode", id=other_id, mode="allow_all")
@@ -1492,10 +2103,12 @@ def test_old_format_can_be_started_over(token, by):
     adb.hook_then_die("old_format", how="whole")
     try:
         if by == "revoke_all":
+            code = adb.start_pairing()
             adb.select_tab("clients")
             adb.tap_button("revoke all")
             time.sleep(1)
             assert adb.hook("storage") == _storage()
+            assert adb.http_pair(code)[0] == 401
         new_token, _ = _ask_client("firstclient")
         for _ in range(2):  # the second time after a restart
             assert adb.hook("storage") == _storage()  # the old files are gone
@@ -1557,11 +2170,13 @@ def test_old_files_beside_the_one_file_are_ignored(token, how):
     adb.hook("revoke", id=gone_id)  # the repair brought it back
 
 
-@pytest.mark.parametrize("how", ["empty", "cut", "changed", "same_id", "same_subject", "same_client"])
+@pytest.mark.parametrize("how", ["empty", "cut", "changed", "resealed", "lost_key", "no_expiry", "no_ended",
+                                 "same_id", "same_subject", "same_client"])
 def test_damaged_storage_lets_nobody_in_and_says_so(token, how):
-    # "changed" is still valid json. the last three are as the app would write them, hash and
-    # all, but an approval and a denial have the same id, or are about the same thing, or two
-    # clients have the same id. good files in the old format are there too, and must not be
+    # "changed" is still valid json. "resealed" has a hash that is right, but not what the key has
+    # encrypted; with "lost_key" the file is fine, and the key is gone. the last five are as the app
+    # would write them, hash and all, but a client has no end, or does not say if it has ended, an approval and a denial have the
+    # same id, or are about the same thing, or two clients have the same id. good files in the old format are there too, and must not be
     # used instead.
     client_token, client_id = _denied_client("damagedclient")
     adb.hook_then_die("damage", how=how)
@@ -1581,6 +2196,29 @@ def test_damaged_storage_lets_nobody_in_and_says_so(token, how):
     assert adb.http("POST", "/v1/status", token)[0] == 200
     assert adb.rules(client_id) == [f"false launch {SETTINGS}"]
     adb.hook("revoke", id=client_id)
+
+
+def test_storage_recovery_closes_pairing(token):
+    before = _status(token)["tokens"]
+    adb.hook_then_die("damage", how="cut")
+    try:
+        assert adb.hook("storage")["problem"] == "UNREADABLE"
+        code = adb.start_pairing()
+    finally:
+        adb.hook("repair")
+        adb.hook("retry")
+    _assert_code_closed(token, code, before)
+
+
+def test_other_token_expiring_preserves_pairing(token):
+    other, client = _ask_client("expiring")
+    try:
+        adb.hook("expire", id=client, ms=-1)
+        code = adb.start_pairing()
+        assert adb.http("POST", "/v1/status", other)[0] == 401
+        assert adb.http_pair(code)[0] == 200
+    finally:
+        adb.hook("revoke", id=client)
 
 
 def test_damaged_storage_can_be_started_over(token):
@@ -3291,6 +3929,7 @@ def test_global_kill_switch(token):
     s, b = adb.http("POST", "/v1/status", token)
     assert s == 200 and b["ok"] and b["data"]["http"] and b["data"]["mcp"] and b["data"]["intents"], b
     assert adb.host_notifications() > 0, "host notification absent while serving"
+    code = adb.start_pairing()
     # kill everything.
     adb.set_master(False)
     time.sleep(1.5)
@@ -3301,5 +3940,6 @@ def test_global_kill_switch(token):
     adb.set_master(True)
     time.sleep(1.5)
     assert adb.broadcast("STATUS") is not None, "intents should be restored"
+    _assert_code_closed(token, code, b["data"]["tokens"])
     s, b = adb.http("POST", "/v1/status", token)
     assert s == 200 and b["ok"] and b["data"]["http"] and b["data"]["mcp"], b

@@ -271,6 +271,19 @@ object Defaults {
     const val TOKEN_BYTES = 24         // per-client secret
     const val TOKEN_ID_BYTES = 16      // non-secret handle, 32 hex chars; opaque to clients
 
+    // how long a token works after it was made, or renewed by the user.
+    const val TOKEN_LIFETIME_MS = 30L * 24 * 60 * 60_000
+    // an end that is further away than TOKEN_LIFETIME_MS and this means that the device's clock is
+    // wrong now, or was then. nobody knows how old the token is, so it does not work.
+    const val CLOCK_SLACK_MS = 24L * 60 * 60_000
+    // how often the latest time that was seen is saved (see WallClock), and how far behind it the
+    // clock may be. keep the original 23-hour limit even with durable restart coverage.
+    const val CLOCK_SAVE_MS = 30 * 60_000L
+    const val CLOCK_BACK_MS = CLOCK_SLACK_MS - 2 * CLOCK_SAVE_MS
+    // how long a token that the ui has copied stays on the clipboard. a pairing code stays for as
+    // long as it can be used.
+    const val TOKEN_COPY_MS = 60_000L
+
     // a token's kind, recorded for display and provenance.
     const val KIND_PAIRED = "paired"   // minted by redeeming a one-time code
     const val KIND_LEGACY = "legacy"   // minted in the gui for manual config

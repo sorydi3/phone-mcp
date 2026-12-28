@@ -47,10 +47,11 @@ class DurableChangesTest(unittest.TestCase):
         self.assertEqual(file.count("FileOutputStream("), 1)
         storage = source("Storage.kt")
         # the lock is held for the last check and the rename together, and for nothing slow.
-        self.assertOrder(body(storage, "write"), "file.prepare(encode(state, open))",
-                         "val landed = Access.exclusive { wanted().also { if (it) file.land() } }\n",
-                         "if (!landed) return Written.DROPPED", "return Written.FAILED", "onDisk = state",
-                         "synced = sync(file)", "return Written.LANDED")
+        self.assertOrder(body(storage, "write"), "encode(state, open).also { file.prepare(it) }", "return Written.FAILED",
+                         "val landed = try {",
+                         "Access.exclusive { wanted().also { if (it) { renaming = true; file.land() } } }\n",
+                         "if (landed != true) {", "return if (landed == null) Written.FAILED else Written.DROPPED",
+                         "onDisk = state", "synced = sync(file)", "return Written.LANDED")
         self.assertEqual(body(storage, "write").count("Access."), 1)
         self.assertIn("== Written.LANDED && synced", body(storage, "flush"))
         # nothing goes to disk any other way.
@@ -93,9 +94,12 @@ class DurableChangesTest(unittest.TestCase):
 
     def test_damaged_storage_lets_nobody_in(self):
         storage = source("Storage.kt")
-        decode = body(storage, "decode")
-        self.assertOrder(decode, "== digest(json)", "JSONObject(", 'all.getInt("version") == VERSION', "return State(")
-        self.assertNotIn("catch", decode)
+        contents = body(storage, "contents")
+        self.assertOrder(contents, "== digest(json)", "JSONObject(", 'val version = outer.getInt("version")',
+                         "check(version == VERSION)", "Vault.open(")
+        self.assertOrder(body(storage, "find"), "contents(content)", "decode(found)", "return state")
+        self.assertIn("return State(", body(storage, "decode"))
+        self.assertNotIn("catch", contents + body(storage, "decode"))
         for name in ("TokenStore.kt", "Permissions.kt"):
             self.assertNotIn("catch", body(source(name), "decode"), name)
         read = body(storage, "read")
@@ -154,7 +158,7 @@ class DurableChangesTest(unittest.TestCase):
 
     def test_changes_are_saved_before_they_succeed(self):
         for file, names in (
-            ("TokenStore.kt", ("redeem", "mintLegacy", "revoke", "clear", "setMode")),
+            ("TokenStore.kt", ("redeem", "mintLegacy", "revoke", "clear", "setMode", "renew", "trustClock")),
             ("Permissions.kt", ("revoke",)),
         ):
             text = source(file)
@@ -173,7 +177,8 @@ class DurableChangesTest(unittest.TestCase):
                     exits = re.findall(r"\breturn (.*)", body(text, begin))
                     self.assertTrue(exits)
                     for way in exits:
-                        if way != "{ false }":
+                        # (mintLegacy has no token to give while the clock is behind.)
+                        if way != ("{ null }" if name == "mintLegacy" else "{ false }"):
                             self.assertRegex(way, r"^\{ (Storage\.(save|give)|saved)\(ctx\b.*\}$")
         self.assertIn("Storage.give(ctx, minted.offer)", body(source("TokenStore.kt"), "saved"))
 
@@ -182,8 +187,8 @@ class DurableChangesTest(unittest.TestCase):
         # the offer is written on top of all that is in force. if that changes before the
         # file is replaced, it is not; if it changes after, the offer goes on top of that.
         self.assertOrder(body(storage, "tryGive"), "while (true) {",
-                         "Access.exclusive { if (offer in waiting) Pair(state(ctx), unlogged()) else null }",
-                         "val next = offer.change(base)", "write(ctx, next, open + changes) { offer in waiting && state(ctx) == base }",
+                         "Access.exclusive { if (wanted(offer)) Pair(state(ctx), unlogged()) else null }",
+                         "val next = offer.change(base)", "write(ctx, next, open + changes) { wanted(offer) && state(ctx) == base }",
                          "if (written == Written.DROPPED) continue",
                          "if (written == Written.FAILED) return if (fail(offer)) null else Given.OVERRULED",
                          "val wanted = waiting.remove(offer)", "if (wanted) inForce = offer.change(state(ctx))",
@@ -240,14 +245,17 @@ class DurableChangesTest(unittest.TestCase):
         # clients may be recovered after a new one got its id, but before it is saved. so that
         # is checked again on what the save starts from, and nothing is written if it is taken.
         self.assertIn("val fits = { s: Storage.State -> s.clients.none { it.id == id } }\n", body(tokens, "mint"))
-        self.assertIn("Storage.Offer(id, SUBJECT_CLIENT, again = false, text, fits) {", body(tokens, "mint"))
-        self.assertOrder(body(storage, "tryGive"), "if (offer in waiting) Pair(state(ctx), unlogged()) else null",
+        self.assertIn("Storage.Offer(id, SUBJECT_CLIENT, again = false, text, fits, stands) {", body(tokens, "mint"))
+        self.assertOrder(body(storage, "tryGive"), "if (wanted(offer)) Pair(state(ctx), unlogged()) else null",
                          "if (!offer.fits(base)) return if (fail(offer)) null else Given.OVERRULED\n",
                          "val next = offer.change(base)", "write(ctx, next, open + changes)")
         # and no clients are recovered while it is being saved: both have `saving`.
         self.assertIn("synchronized(saving) { tryGive(ctx, offer)", body(storage, "give"))
         self.assertIn("synchronized(saving) { ((!unreadable || read(ctx))", body(storage, "retry"))
-        self.assertRegex(body(storage, "load"), r"synchronized\(saving\) \{\n.*\bread\(ctx\)")
+        # all of what the first load does with it held, and nothing else.
+        self.assertRegex(body(storage, "load"),
+                         r"val first = synchronized\(saving\) \{\n\s+if \(loaded\(\)\) false else "
+                         r"\{ WallClock\.load\(ctx\); AppState\.recover\(ctx\); read\(ctx\); note\(\); true \}\n\s+\}\n")
         self.assertEqual(len(re.findall(r"(?<!fun )\bread\(ctx\)", storage)), 2)
         # saved clients that are ambiguous count as damaged.
         self.assertOrder(body(storage, "decode"), "TokenStore.decode(", "TokenStore.requireDistinct(clients)",
@@ -260,9 +268,9 @@ class DurableChangesTest(unittest.TestCase):
         pairing, rest = ui.split("R.id.start_pairing)", 1)[1].split("R.id.legacy_token)", 1)
         legacy, rest = rest.split("R.id.clear_paired)", 1)
         clear = rest.split("R.id.sw_master)", 1)[0]
-        self.assertOrder(pairing, "presenting++", "TokenStore.startPairing(", "copy(code)")
+        self.assertOrder(pairing, "presenting++", "TokenStore.startPairing(", "Clipboard.copySecret(this, code, ")
         self.assertOrder(legacy, "val mine = ++presenting", "TokenStore.beginMintLegacy(",
-                         "if (mine == presenting && rec != null", "creds.text = ", "copy(rec.token)")
+                         "if (mine == presenting && rec != null", "creds.text = getString", "Clipboard.copySecret(this, rec.token, ")
         self.assertOrder(clear, "val mine = ++presenting", "TokenStore.beginClear(",
                          "if (mine == presenting) creds.text = ")
         self.assertRegex(body(ui, "onPause"), r"\{\n\s+presenting\+\+\n")
@@ -275,10 +283,11 @@ class DurableChangesTest(unittest.TestCase):
         self.assertOrder(body(storage, "give"), "tryGive(ctx, offer)", "if (given == null) throw NotSaved()",
                          "if (given == Given.UNSYNCED) tellUnsynced(ctx)", "return given")
         tell = body(storage, "tellUnsynced")
-        self.assertRegex(tell, r"Handler\(Looper\.getMainLooper\(\)\)\.post \{ Toast\.makeText\(app, "
-                               r"R\.string\.not_synced_toast, .*\.show\(\) \}")
+        self.assertIn("tell(ctx, R.string.not_synced_toast)", tell)
+        toast = body(storage, "tell")
+        self.assertRegex(toast, r"Handler\(Looper\.getMainLooper\(\)\)\.post \{ Toast\.makeText\(app, text, .*\.show\(\) \}")
         # it does not depend on the ui or the accessibility service.
-        self.assertNotIn("MimicService", tell)
+        self.assertNotIn("MimicService", tell + toast)
 
     def test_cancelled_token_is_not_published(self):
         self.assertIn("if (Storage.give(ctx, minted.offer) == Storage.Given.OVERRULED) return null",
@@ -286,7 +295,8 @@ class DurableChangesTest(unittest.TestCase):
         ui = source("MainActivity.kt")
         self.assertRegex(ui, r"TokenStore\.beginMintLegacy\(.*\{ rec ->\n"
                              r"(\s*\n)*\s+if \(mine == presenting && rec != null && TokenStore\.current\(applicationContext, rec\) != null\) \{\n"
-                             r"\s+creds\.text = .*rec\.token\)\n\s+copy\(rec\.token\)\n\s+\}\n\s+\}\n")
+                             r"\s+creds\.text = .*rec\.token\)\n"
+                             r"\s+Clipboard\.copySecret\(this, rec\.token, Defaults\.TOKEN_COPY_MS\)\n\s+\}\n\s+\}\n")
         self.assertEqual(ui.count("rec.token"), 2)
         # null is a result there, and not a failure.
         self.assertOrder(body(ui, "change"), "try { Saved(save()) } catch (_: Storage.NotSaved) { null }",
@@ -304,14 +314,14 @@ class DurableChangesTest(unittest.TestCase):
         # it moves between the two in one step under the lock, and nowhere else: a retry
         # could otherwise take one from `failed` that the failed save then drops.
         storage = source("Storage.kt")
-        self.assertIn("= Access.exclusive { waiting.remove(offer) && failed.add(offer) }", body(storage, "fail"))
+        self.assertIn("= Access.exclusive { wanted(offer) && waiting.remove(offer) && failed.add(offer) }", body(storage, "fail"))
         self.assertIn("Access.exclusive { offer.again && failed.remove(offer) && waiting.add(offer) }",
                       body(storage, "retry"))
         # each step, and the only functions that take it. tryGive removes what is now in force, and
-        # withdraw what never will be: neither puts it in `failed`, the only place that retry
-        # takes offers from, so neither can be made later.
+        # withdraw and wanted what never will be: none puts it in `failed`, the only place that retry
+        # takes offers from, so none can be made later.
         for step, places in (("failed.add(", ["fail"]), ("failed.remove(", ["retry"]),
-                             ("waiting.remove(", ["withdraw", "tryGive", "fail"]), ("waiting.add(", ["offer", "retry"])):
+                             ("waiting.remove(", ["withdraw", "tryGive", "wanted", "fail"]), ("waiting.add(", ["enqueue", "retry"])):
             self.assertEqual(storage.count(step), len(places), step)
             for name in places:
                 self.assertEqual(body(storage, name).count(step), 1, (step, name))
@@ -320,6 +330,56 @@ class DurableChangesTest(unittest.TestCase):
         self.assertIn("for (offer in if (done) failures() else emptyList())", body(storage, "retry"))
         self.assertIn("= Access.exclusive { failed.toList() }", storage)
         self.assertNotIn("finally", body(storage, "give"))
+
+    def test_offer_that_does_not_stand_any_more_is_dropped_for_good(self):
+        storage, rules, commands = source("Storage.kt"), source("Permissions.kt"), source("Commands.kt")
+        # asked before anything is written, and again with the lock that the rename has too.
+        self.assertRegex(body(storage, "wanted"),
+                         r"\{\n\s+if \(offer in waiting && !offer\.stands\(\)\) waiting\.remove\(offer\)\n"
+                         r"\s+return offer in waiting\n")
+        self.assertEqual(storage.count("wanted(offer)"), 3)
+        self.assertEqual(storage.count(".stands()"), 1)
+        # an approval hangs on the token of its request, also when it is saved again later.
+        self.assertRegex(rules, r"allow: Boolean, stands: \(\) -> Boolean,\n")  # no default to forget
+        self.assertIn("offer(tokenId, rule, R.string.not_saved_allow, stands, change)", body(rules, "remember"))
+        self.assertIn("Permissions.remember(ctx, record.id, cls, t, outcome.allowed, stands)",
+                      body(commands, "ask"))
+        access = source("Access.kt")
+        self.assertOrder(body(commands, "ask"), "val stands = permit.approvalStanding()", "service.promptPermission(",
+                         "Permissions.remember(")
+        self.assertOrder(access, "val snapshot = exclusive { Pair(epochs.clone(), trust) }", "snapshot.second === trust",
+                         "fun approvalStanding()", "arrival.samePolicy() && valid()")
+        self.assertOrder(body(access, "trustChanged"), "check(held())", "trust = Any()")
+        self.assertIn("!arrival.retired() && surfaces.any { arrival.unchanged(it) } && client()", access)
+        self.assertIn("epochs[surface.ordinal] == seen[surface.ordinal]", access)
+        self.assertOrder(body(access, "retire"), "if (!retired) TokenStore.cancelPairing()", "retired = true")
+        self.assertOrder(body(access, "switch"), "if (block())", "TokenStore.cancelPairing()")
+        self.assertNotIn("cancelPairing", body(access, "trustChanged"))
+        for method in ("take", "tryGive", "read"):
+            self.assertOrder(body(storage, method), "inForce = ", "Access.trustChanged()")
+        self.assertIn('if (kind == "require_approval" || kind == "bind_address") Access.trustChanged()',
+                      body(source("AppState.kt"), "record"))
+        self.assertNotIn("cancelPairing", body(storage, "tryGive"))
+        for method in ("take", "offer", "read"):
+            self.assertIn("TokenStore.cancelPairing()", body(storage, method))
+        self.assertNotIn("cancelPairing", body(storage, "enqueue"))
+        self.assertIn('if (kind != "surface") TokenStore.cancelPairing()', body(source("AppState.kt"), "record"))
+        self.assertOrder(body(source("TokenStore.kt"), "mint"), "val epoch = pairingEpoch", "epoch === pairingEpoch",
+                         "fits, stands", "if (kind == Defaults.KIND_PAIRED) Storage.enqueue(offer)")
+        # it is withdrawn if the request was revoked, or ran out, while its command ran, whichever way
+        # that is found out, before what is left of it is saved.
+        ask = body(commands, "ask")
+        after = ask.split("val result = command()", 1)[1]
+        self.assertOrder(after, "if (approval != null) try {", "permit.check()", "} catch (_: Access.Revoked) {",
+                         "return result", "} catch (e: Access.Revoked) {", "throw e", "} finally {",
+                         "Permissions.saveAnswer(ctx, it)")
+        for caught in ("} catch (_: Access.Revoked) {", "} catch (e: Access.Revoked) {"):
+            self.assertRegex(after.split(caught, 1)[1],
+                             r"\A\n\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n")
+        # by the token's end as it was when the request came in, and only until the clock counts anew.
+        self.assertRegex(body(source("TokenStore.kt"), "standing"),
+                         r"val era = WallClock\.era\(\)\n"
+                         r"\s+return \{ WallClock\.isCurrent\(era\) && current\(ctx, record\) != null \}\n")
 
     def test_remembered_answer_is_saved_and_its_failure_is_told(self):
         self.assertIn("Permissions.saveAnswer(", body(source("Commands.kt"), "ask"))
@@ -332,16 +392,16 @@ class DurableChangesTest(unittest.TestCase):
         self.assertIn("R.string.not_saved_toast", body(ui, "change"))
         # the failures count by themselves, whether or not the file is out of date.
         self.assertIn("showNotSaved(Storage.problem(), Storage.failures())", body(ui, "refresh"))
-        self.assertIn("if (problem == null && failures.isEmpty()) return", body(ui, "showNotSaved"))
+        self.assertIn("if (problem == null && failures.isEmpty() && !WallClock.needsCheckpoint()) return", body(ui, "showNotSaved"))
         self.assertIn("Storage.retry(applicationContext)", body(ui, "showNotSaved"))
         self.assertIn("Storage.onChanged = storageListener", ui)
 
     def test_ui_takes_access_away_at_once_and_saves_off_the_main_thread(self):
         ui = source("MainActivity.kt")
-        change = "mintLegacy|revoke|clear|setMode"
+        change = "mintLegacy|revoke|clear|setMode|renew|trustClock"
         self.assertNotRegex(ui, rf"\b(TokenStore|Permissions)\.({change})\(")
         calls = re.findall(r"(.*)\b(?:TokenStore|Permissions)\.begin[A-Z]\w*\(", ui)
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(calls), 7)
         for before in calls:
             self.assertTrue(before.endswith("change({ "), before)
         self.assertOrder(body(ui, "change"), "val save = begin()", "SAVER.execute {", "save()")
@@ -358,7 +418,8 @@ class DurableChangesTest(unittest.TestCase):
         # the first step may not wait for the disk.
         tokens, rules = source("TokenStore.kt"), source("Permissions.kt")
         for text, name in ((tokens, "beginRevoke"), (tokens, "beginClear"), (tokens, "beginMintLegacy"),
-                           (tokens, "beginSetMode"), (rules, "beginRevoke")):
+                           (tokens, "beginSetMode"), (tokens, "beginRenew"), (tokens, "beginTrustClock"),
+                           (rules, "beginRevoke")):
             for line in body(text, name).splitlines():
                 if re.search(r"\b(Storage\.(save|give)|saved)\(", line):
                     self.assertRegex(line, r"^\s+return \{ ", name)
@@ -762,7 +823,7 @@ class AuditTest(unittest.TestCase):
                                   r"\s+start\(\)\.also \{ if \(it\.late\) entry\.expired\(\) \}\n\s+\} else \{\n\s+entry\.expired\(\)\n\s+fail\(LATE_ERROR\)\n")
         self.assertIn("val command = { if (launch != null) start(", guarded)
         self.assertIn("val admitted = { inTime(command) }\n", guarded)
-        self.assertIn("return inTime { run(ctx, action, get) }", guarded)
+        self.assertIn("return inTime { run(ctx, action, get).also {", guarded)
         # what is no command does not run, and is on record.
         self.assertRegex(guarded, r"if \(action != Cmd\.STATUS\) \{\n\s+entry\.log\(AuditLog\.INVALID\)\n\s+return fail\(")
         mcp = source("Mcp.kt")
@@ -783,9 +844,25 @@ class AuditTest(unittest.TestCase):
                               r"\s+if \(!inTime\) \{\n\s+entry\.expired\(\)\n\s+return fail\(LATE_ERROR\)\n\s+\}\n"
                               r"\s+val result = command\(\)\n\s+if \(result\.late\) \{\n"
                               r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n"
-                              r"\s+entry\.expired\(\)\n\s+\}\n\s+return result\n\s+\} finally \{\n")
+                              r"\s+entry\.expired\(\)\n\s+\}\n"
+                              # matched whole to the end of ask: what is left is only looked at again for
+                              # a revoked request, and nothing but the last line saves it.
+                              r"\s+if \(approval != null\) try \{\n\s+permit\.check\(\)\n"
+                              r"\s+\} catch \(_: Access\.Revoked\) \{\n"
+                              r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n\s+\}\n"
+                              r"\s+return result\n"
+                              r"\s+\} catch \(e: Access\.Revoked\) \{\n"
+                              r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n\s+throw e\n"
+                              r"\s+\} finally \{\n\s+service\.endPromptTurn\(\)\n"
+                              r"\s+approval\?\.let \{ Permissions\.saveAnswer\(ctx, it\) \}\n\s+\}\n\Z")
         self.assertEqual(ask.count("SystemClock."), 1)
-        self.assertEqual(len(re.findall(r"\bapproval = ", ask)), 2)
+        # it is set once, in the commit, and every other assignment drops it, after withdrawing it.
+        self.assertIn("var approval: Permissions.Answer? = null\n", ask)
+        self.assertEqual(len(re.findall(r"\bapproval = ", ask)), 4)
+        self.assertEqual(ask.count("approval = remember()"), 1)
+        self.assertEqual(len(re.findall(r"approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n", ask)), 3)
+        # the denial's save, and the one above.
+        self.assertEqual(ask.count("Permissions.saveAnswer("), 2)
         # what is withdrawn is neither saved later nor listed as failed.
         self.assertIn("answer.approval?.let { Storage.withdraw(it) }", body(source("Permissions.kt"), "withdraw"))
         withdraw = body(source("Storage.kt"), "withdraw")
@@ -985,9 +1062,21 @@ class AuditTest(unittest.TestCase):
 
     def test_access_is_saved_together_with_its_entry(self):
         storage, log = source("Storage.kt"), source("AuditLog.kt")
-        self.assertOrder(body(storage, "write"), "file.prepare(encode(state, open))", "file.land()", "filed = open")
+        # the bytes that the anchor lets count are those that have the journal, and the log is told to
+        # forget an older one only once they are safe and nothing else counts.
+        write = body(storage, "write")
+        self.assertOrder(write, "val content = try {\n", "encode(state, open).also { file.prepare(it) }\n",
+                         "val print = printOf(content)\n", "anchor(ctx).expect(possible)\n", "file.land()", "filed = open\n",
+                         "synced = sync(file) && pin(ctx, print)\n", "if (synced) tellGone(open)\n")
+        for step in ("encode(", "printOf(", ".prepare(", ".land()", "filed = ", "synced = sync(", "tellGone("):
+            self.assertEqual(write.count(step), 1, step)
+        self.assertNotRegex(write, r"AuditLog\.(?!Change\b)")
+        # that, and rewrite, which finds the file safe already, are the only ones to say so.
+        self.assertEqual(len(re.findall(r"(?<!fun )\btellGone\(", storage)), 2)
+        self.assertEqual(storage.count("AuditLog.forgotten("), 1)
+        self.assertIn("AuditLog.forgotten(AuditLog.Journal.CLIENTS, gone)", body(storage, "tellGone"))
         self.assertIn(".put(KEY_JOURNAL, AuditLog.encode(open))", body(storage, "encode"))
-        self.assertOrder(body(storage, "find"), "decode(content)", "filed = decodeJournal(content)")
+        self.assertOrder(body(storage, "find"), "decode(found)", "filed = decodeJournal(found)")
         self.assertIn("if (found != null || oldFormat) AuditLog.recover(ctx, AuditLog.Journal.CLIENTS, filed)",
                       body(storage, "read"))
         # what takes access away is in it too, and the state and its journal are read together.
@@ -1029,8 +1118,19 @@ class AuditTest(unittest.TestCase):
         storage, log = source("Storage.kt"), source("AuditLog.kt")
         for name in ("save", "give", "tryGive", "take", "flush", "rewrite", "write", "retry", "load", "read"):
             self.assertNotRegex(body(storage, name), r"AuditLog\.(await\w*|view|export|clear|settle)\b", name)
-        self.assertNotIn("settle", storage)
+        # nor does anything else there, whatever it is called, but for the one below.
+        self.assertNotRegex(storage.replace(body(storage, "forgetSoon"), ""),
+                            r"AuditLog\.(await\w*|view|export|clear|settle)\b")
+        # the log's settle is its own. the one in Storage is about the anchor, and has no part in the log.
+        self.assertIn("private fun settle(ctx: Context): Boolean {", log)
+        self.assertEqual(re.findall(r"\S*\bsettle\b.*", storage),
+                         ["settle(ctx: Context, anchored: List<String>?, print: String): Boolean {"]
+                         + ["settle(ctx, anchored, print)"] * 2)
+        self.assertNotIn("AuditLog", body(storage, "settle"))
         self.assertNotRegex(body(log, "settle"), r"onWriter|\bawait\(|\.get\(")
+        # what an offer does once it is saved comes before the next save, so it only hands over the time.
+        for name in ("accept", "saveSoon"):
+            self.assertNotRegex(body(source("WallClock.kt"), name), r"AuditLog|\bawait\w*\(|\.(submit|get)\(", name)
         # the one place that does wait has a thread of its own.
         self.assertEqual(storage.count("AuditLog.awaitIdle()"), 1)
         self.assertRegex(body(storage, "forgetSoon"), r"(?s)Runnable \{.*AuditLog\.awaitIdle\(\).*Thread\(forget, ")
@@ -1153,9 +1253,10 @@ class AuditTest(unittest.TestCase):
         # there is no way to end a pairing window without saying why.
         self.assertEqual(len(re.findall(r"\bpending = null", tokens)), 1)
         self.assertOrder(body(tokens, "close"), "pending = null", '"pairing_closed", "why" to why')
-        for why in ("replaced", "expired", "attempts_used_up", "code_used", "cancelled"):
+        for why in ("replaced", "expired", "attempts_used_up", "code_used"):
             self.assertIn(f'close(ctx, "{why}")', tokens)
-        self.assertIn('close(ctx, "cancelled")', body(tokens, "beginClear"))
+        self.assertOrder(body(tokens, "cancelPairing"), "check(Access.held())", "pairingEpoch = Any()", "close(it.context, why)")
+        self.assertIn('if (rolledBack) TokenStore.cancelPairing("clock")', body(source("WallClock.kt"), "behind"))
         # whoever has the access lock may post, so that must not wait, and the writer must not
         # want that lock.
         log = source("AuditLog.kt")
@@ -1207,6 +1308,348 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(ui.count("AuditLog.clear("), 1)
         self.assertOrder(body(ui, "confirmClearAudit"), "AlertDialog.Builder(this)", "R.string.audit_clear_warning",
                          "setPositiveButton(", "AuditLog.clear(", ".show()")
+
+
+class TokenLifecycleTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_every_token_has_an_end(self):
+        tokens, protocol = source("TokenStore.kt"), source("Protocol.kt")
+        self.assertIn("TOKEN_LIFETIME_MS = 30L * 24 * 60 * 60_000\n", protocol)
+        self.assertIn("expires = now + Defaults.TOKEN_LIFETIME_MS,", body(tokens, "mint"))
+        self.assertOrder(body(tokens, "beginRenew"), "val now = System.currentTimeMillis()\n",
+                         "val expires = now + Defaults.TOKEN_LIFETIME_MS\n")
+        # one that is saved without an end is damaged, unless the file is from before there were
+        # any. then it counts from when the token was made, and never from now.
+        decode = body(tokens, "decode")
+        self.assertIn('expires = if (dated) o.getLong("expires") else created + Defaults.TOKEN_LIFETIME_MS,', decode)
+        self.assertNotIn("currentTimeMillis", decode)
+        self.assertIn("dated = !contents.plain)", body(source("Storage.kt"), "decode"))
+        # one that is too far away does not count, so the clock cannot be used to get around it.
+        self.assertIn("fun expired(nowMs: Long): Boolean = ended || nowMs >= expires\n", tokens)
+        self.assertIn("!expired(nowMs) && expires - nowMs <= Defaults.TOKEN_LIFETIME_MS + Defaults.CLOCK_SLACK_MS\n", tokens)
+
+    def test_no_token_counts_while_the_clock_is_behind(self):
+        tokens, clock, protocol = source("TokenStore.kt"), source("WallClock.kt"), source("Protocol.kt")
+        storage = source("Storage.kt")
+        # valid is what every check of a token asks, commits of a request included. the part without
+        # the clock is private, so nothing can go by that alone.
+        self.assertIn("fun valid(nowMs: Long): Boolean = !WallClock.behind(nowMs) && inTime(nowMs)\n", tokens)
+        self.assertIn("private fun inTime(nowMs: Long): Boolean =\n", tokens)
+        self.assertEqual(tokens.count("inTime("), 2)
+        self.assertEqual(len(re.findall(r"record\.valid\(now\)|it\.valid\(now\)", body(tokens, "current"))), 2)
+        # Preserve the original rollback threshold.
+        self.assertIn("CLOCK_SLACK_MS = 24L * 60 * 60_000\n", protocol)
+        self.assertIn("CLOCK_SAVE_MS = 30 * 60_000L\n", protocol)
+        self.assertIn("CLOCK_BACK_MS = CLOCK_SLACK_MS - 2 * CLOCK_SAVE_MS\n", protocol)
+        # it goes on by a clock that nobody can set, and never back but for accept.
+        behind = body(clock, "observe")
+        # what it has got to is saved whether the clock is behind or not, before that is even told: a
+        # restart would otherwise know only the time from before the clock was set back.
+        self.assertRegex(behind, r"\{\n\s+val elapsed = SystemClock\.elapsedRealtime\(\)\n"
+                                 r"\s+val seen = mark\?\.let \{ goneOn\(it, elapsed\) \}\n"
+                                 r"\s+if \(seen == null\) \{\n\s+true\n\s+\} else \{\n"
+                                 r"\s+if \(now > seen\) mark = Mark\(now, elapsed\)\n"
+                                 r"\s+val latest = maxOf\(now, seen\)\n"
+                                 r"\s+if \(latest >= due && latest < UNKNOWN\) saveSoon\(latest\)\n"
+                                 r"\s+rolledBack = now < seen - Defaults\.CLOCK_BACK_MS\n\s+rolledBack \|\| latest > coveredUntil\n")
+        # never more than what can be read again.
+        self.assertIn("minOf(UNKNOWN, from.wall + (elapsed - from.elapsed))", clock)
+        self.assertIn("check(it in 0..UNKNOWN)", body(clock, "decode"))
+        self.assertEqual(len(re.findall(r"\bmark = ", clock)), 3)  # load, behind, and accept
+        # it is asked with the access lock held, so it does not wait: only load and the writer use the
+        # disk. and it is not written each time, also if writing fails.
+        for name in ("behind", "accept", "era", "eraIfRight", "eraIfBehind", "isCurrent", "saveSoon"):
+            self.assertNotRegex(body(clock, name),r"\.(read|prepare|land|sync|get)\(|Storage\.|Access\.revoking", name)
+        self.assertOrder(body(clock, "saveSoon"), "due = latest + Defaults.CLOCK_SAVE_MS\n", "requestSave()")
+        self.assertEqual(len(re.findall(r"(?<!fun )\bsave\(\)", clock)), 2)
+        self.assertOrder(body(clock, "save"), "own.prepare(", "own.land()", "own.sync()")
+        # one that is damaged is not taken for none, and no client is in force before it is read.
+        self.assertOrder(body(clock, "load"), "Settings.Global.BOOT_COUNT", "own.read()?.let { decode(it, boot, elapsed) }",
+                         "Mark(maxOf(now, found), elapsed)", "catch (_: Exception) { Mark(UNKNOWN, elapsed) }", "save()")
+        self.assertOrder(body(clock, "decode"), 'lines[0] == "clock seen 1"', "wall + COVERAGE",
+                         "check(it in 0..currentBoot)", "previousBoot != currentBoot) return minOf(UNKNOWN, wall + COVERAGE + elapsed)",
+                         "check(elapsed >= saved)", "goneOn(Mark(wall, saved), elapsed)")
+        self.assertOrder(body(clock, "save"), "own.prepare(encode(sample.wall, sample.elapsed))", "own.land()",
+                         "own.sync()", "if (era == version) {", "coveredUntil = sample.wall + COVERAGE")
+        self.assertIn("COVERAGE = 2 * Defaults.CLOCK_SAVE_MS", clock)
+        self.assertOrder(body(storage, "load"), "WallClock.load(ctx)", "read(ctx)")
+        self.assertIn("StateFile(ctx.applicationContext.dataDir, NAME)", clock)
+
+    def test_checkpoint_wait_and_retry_are_off_the_access_lock(self):
+        clock = source("WallClock.kt")
+        self.assertOrder(body(clock, "ensureCoverage"), "Storage.requireWorker()", "Storage.load(ctx)",
+                         "if (!needsCheckpoint()) return true", "val task = synchronized(lock)",
+                         "requestSave()\n        }", "task.get(1500, TimeUnit.MILLISECONDS)", "return !needsCheckpoint()")
+        self.assertIn("check(!Access.held())", body(source("Storage.kt"), "requireWorker"))
+        self.assertOrder(body(clock, "save"), "catch (_: Exception)", "retry != null",
+                         "retry = writer.schedule(", "requestSave()", "30, TimeUnit.SECONDS")
+        self.assertOrder(body(source("MainActivity.kt"), "showNotSaved"),
+                         "WallClock.ensureCoverage(applicationContext)", "Storage.retry(applicationContext)")
+
+    def test_only_the_users_word_has_the_clock_count_again(self):
+        tokens, storage, ui = source("TokenStore.kt"), source("Storage.kt"), source("MainActivity.kt")
+        trust = body(tokens, "beginTrustClock")
+        self.assertOrder(trust, "Storage.Problem.UNREADABLE, Storage.Problem.OLD_FORMAT)) return { false }",
+                         "WallClock.eraIfBehind(now) ?: return { false }",
+                         "val stands = { WallClock.eraIfBehind(System.currentTimeMillis()) == era }",
+                         "val saved = {", "Access.exclusive {", 'cancelPairing("clock")', "Access.trustChanged()", "WallClock.accept(era, now)", "again = false, text, stands = stands, saved = saved",
+                         "return { Storage.give(ctx, offer) == Storage.Given.SAVED }")
+        # every token ends for good: by a mark, since the clock can be set to before any time.
+        self.assertIn("s.clients.map { if (it.ended) it else it.copy(expires = minOf(it.expires, now), ended = true) }", trust)
+        # only renewing takes that back: the others are here, a new token, and one that is read.
+        self.assertEqual(re.findall(r"\bended = (\w+)", tokens), ["false", "true", "false", "dated"])
+        self.assertIn("it.copy(expires = expires, ended = false)", body(tokens, "beginRenew"))
+        self.assertIn('ended = dated && o.getBoolean("ended"),', body(tokens, "decode"))  # not one that is missing
+        self.assertIn('.put("ended", r.ended)', body(tokens, "encode"))
+        # nothing else does that: not renewing, not adding a client, and so no client that pairs.
+        for path in SRC.glob("*.kt"):
+            code = source(path.name)
+            self.assertEqual(code.count("WallClock.accept("), 1 if path.name == "TokenStore.kt" else 0, path.name)
+            self.assertEqual(len(re.findall(r"\b(?:beginTrustClock|trustClock)\(", code)),
+                             {"TokenStore.kt": 3, "MainActivity.kt": 1}.get(path.name, 0), path.name)
+        for name in ("beginRenew", "mint"):
+            code = body(tokens, name)
+            self.assertIn("val era = WallClock.eraIfRight(now) ?: return ", code)
+            self.assertIn("inEra(era)", code)  # and not in a later era, if it is saved only then
+            self.assertNotIn("ended = true", code)
+        self.assertIn("{ WallClock.eraIfRight(System.currentTimeMillis()) == era }", body(tokens, "inEra"))
+        self.assertOrder(body(tokens, "startPairing"), "val era = WallClock.eraIfRight(nowMs) ?: return@exclusive null", "Pairing(era, code", "pending = opened")
+        self.assertOrder(body(tokens, "redeemNow"), 'if (WallClock.eraIfRight(nowMs) != p.era) return null',
+                         "constantEquals(", "mint(")
+        # the user is asked, with what it does.
+        self.assertOrder(body(ui, "confirmTrustClock"), "AlertDialog.Builder(this)", "R.string.trust_clock_warning",
+                         "setPositiveButton(", "TokenStore.beginTrustClock(", ".show()")
+        # before anything else is saved, and not if a power loss could undo it.
+        self.assertIn("synchronized(saving) { tryGive(ctx, offer).also { if (it == Given.SAVED) offer.saved() }",
+                      body(storage, "give"))
+        self.assertEqual(storage.count("offer.saved()"), 1)
+
+    def test_expired_token_is_refused_wherever_one_counts(self):
+        tokens = source("TokenStore.kt")
+        self.assertIn("match(ctx, candidate)?.takeIf { it.valid(now) }", body(tokens, "find"))
+        # each commit of a request asks this again.
+        self.assertRegex(body(tokens, "current"), r"\?\.takeIf \{ it\.valid\(now\) \}\n")
+        self.assertIn("Permit(arrival, surfaces, TokenStore.standing(ctx, record))", source("Access.kt"))
+        # what finds an expired one serves only to refuse it.
+        self.assertEqual(len(re.findall(r"\bmatch\(ctx, ", tokens)), 2)
+        refusal = body(tokens, "refusal")
+        self.assertIn("fun refusal(ctx: Context, candidate: String?, surface: Surface): String {", refusal)
+        self.assertOrder(refusal, "match(ctx, candidate)?.takeIf { !it.valid(", "?: return BAD_TOKEN_ERROR",
+                         "AuditLog.tokenRefused(ctx, expired, surface)", "return EXPIRED_ERROR")
+        # the surfaces get only the text of it. putting it on record is not up to them.
+        for path in SRC.glob("*.kt"):
+            code = source(path.name)
+            self.assertEqual(code.count("TokenStore.refusal("),
+                             1 if path.name in ("HostService.kt", "CommandReceiver.kt") else 0, path.name)
+            self.assertEqual(code.count("AuditLog.tokenRefused("), 1 if path.name == "TokenStore.kt" else 0, path.name)
+        self.assertIn('if (record == null) return respond(client, "401 Unauthorized", error(refusal(req)))',
+                      body(source("HostService.kt"), "route"))
+        self.assertIn("?: return failure(AUTH_FAILED, TokenStore.refusal(ctx, get(Extras.TOKEN), Surface.INTENTS))",
+                      source("CommandReceiver.kt"))
+
+    def test_renewing_does_not_bring_back_a_request_that_ran_out(self):
+        # by the end that the token had when the request came in, before what is in force now.
+        self.assertRegex(body(source("TokenStore.kt"), "current"),
+                         r"\{\n\s+val now = System\.currentTimeMillis\(\)\n\s+if \(!record\.valid\(now\)\) return null\n"
+                         r"\s+return list\(ctx\)")
+        # each surface finds the record once per request, and makes the permit from that one.
+        host, receiver = source("HostService.kt"), source("CommandReceiver.kt")
+        for code in (host, receiver):
+            self.assertEqual(code.count("TokenStore.find("), 1)
+            self.assertNotRegex(code, r"TokenStore\.(current|list)\(")
+        self.assertIn("command(req, client, record, arrival)", body(host, "route"))
+        self.assertEqual(body(host, "command").count("?.forClient(this, record)"), 2)
+        self.assertIn("val client = permit.forClient(ctx, record)", receiver)
+        # nor does anything on the way make another one, or go by another record.
+        for name in ("Commands.kt", "Mcp.kt"):
+            self.assertNotRegex(source(name), r"forClient\(|TokenStore\.find\(", name)
+        self.assertEqual(source("Commands.kt").count("TokenStore.current(ctx, record)"), 1)
+        # both what an approval does and the answer go through commits of that permit.
+        access = source("Access.kt")
+        self.assertIn("if (!valid()) throw Revoked()", access)
+        self.assertIn("commit { delivering.add(delivery) }", access)
+
+    def test_only_the_user_renews_and_only_once_it_is_saved(self):
+        renew = body(source("TokenStore.kt"), "beginRenew")
+        # one that was dropped is not reported as done.
+        self.assertOrder(renew, "Storage.offer(", "it.copy(expires = expires, ended = false)",
+                         "return { Storage.give(ctx, offer) != Storage.Given.OVERRULED }")
+        self.assertNotIn("Storage.take(", renew)
+        for path in SRC.glob("*.kt"):
+            if path.name != "TokenStore.kt":
+                self.assertEqual(len(re.findall(r"\b(?:beginRenew|renew)\(", source(path.name))),
+                                 1 if path.name == "MainActivity.kt" else 0, path.name)
+
+    def test_expiry_and_renewal_are_on_record_without_the_token(self):
+        log = source("AuditLog.kt")
+        self.assertRegex(body(log, "changes"), r'if \(was != null && \(was\.expires != c\.expires \|\| was\.ended != c\.ended\)\)\n'
+                                               r'\s+add\(if \(c\.expired\(System\.currentTimeMillis\(\)\)\) '
+                                               r'"token_ended" else "token_renewed",')
+        self.assertIn('"token_dated"', body(log, "dated"))
+        refused = body(log, "tokenRefused")
+        # a client can go on trying, so repeats are counted. a refusal does not wait.
+        self.assertOrder(refused, "TOKEN_EXPIRED,", "writer.execute { tally(")
+        # always, however many tallies there are, so nothing in the key may be up to a client.
+        self.assertOrder(refused, "client: TokenStore.Record, surface: Surface) {", "val via = surface.name.lowercase()\n",
+                         '"expired" else "clock"\n',
+                         'tally(ctx, "${client.id} $via $TOKEN_EXPIRED $why", made, TOKEN_TALLY_MS, always = true)')
+        self.assertNotIn("write(", refused)
+        self.assertEqual(log.count("always = true"), 1)
+        self.assertIn("TOKEN_TALLY_MS = 60 * 60_000L\n", log)
+        self.assertOrder(body(log, "tally"), "if (known != null) {", "return true",
+                         "if (always || tallies.size < TALLIES_MAX) {", "tallies[key] = Tally(entry)",
+                         "endTally(ctx, key) }, forMs,", "return write(ctx, entry)")
+        for name in ("changes", "dated", "tokenRefused"):
+            self.assertNotRegex(body(log, name), r"\.token\b|onWriter|\bawait\(", name)
+
+    def test_file_is_encrypted_and_nothing_falls_back_to_plain_text(self):
+        storage, vault = source("Storage.kt"), source("Vault.kt")
+        # the only way to make what is written, and the only place that writes.
+        self.assertIn("return pack(", body(storage, "encode"))
+        pack = body(storage, "pack")
+        self.assertOrder(pack, "Vault.seal(", 'put("version", VERSION).put(KEY_SEALED, sealed)', "digest(json)")
+        self.assertEqual(storage.count("PLAIN_VERSION"), 2)  # its definition, and contents
+        self.assertIn("if (version == PLAIN_VERSION)", body(storage, "contents"))
+        self.assertIn('STORE = "AndroidKeyStore"', vault)
+        self.assertIn('CIPHER = "AES/GCM/NoPadding"', vault)
+        # a key that is lost is an error when reading, and never made again there.
+        opened = body(vault, "open")
+        self.assertIn('checkNotNull(existing()) { "the key is gone" }', opened)
+        self.assertNotRegex(opened, r"generate|catch")
+        # one that does not work is replaced only if nothing that can be read depends on it.
+        self.assertOrder(body(vault, "seal"), "encrypt(existing() ?: generate(), plain)", "if (!replace) throw e",
+                         "encrypt(generate(), plain)")
+        self.assertIn("replace = onDisk == null)", pack)
+        # the keystore may be slow, so never with the access lock, or on the main thread.
+        self.assertOrder(body(storage, "write"), "encode(state, open)", "Access.exclusive")
+        for path in SRC.glob("*.kt"):
+            if path.name not in ("Storage.kt", "Vault.kt"):
+                self.assertNotIn("Vault.", source(path.name), path.name)
+
+    def test_plain_file_is_replaced_at_once_and_on_record(self):
+        storage = source("Storage.kt")
+        # until then it counts as not saved, so any save replaces it.
+        self.assertIn("onDisk = if (plain) null else state", body(storage, "find"))
+        self.assertOrder(body(storage, "load"), "read(ctx)", "if (synchronized(saving) { plain }) encryptPlain(ctx)",
+                         "AuditLog.started(")
+        self.assertOrder(body(storage, "encryptPlain"), "R.string.dated_toast", "save(ctx)")
+        self.assertOrder(body(storage, "read"), "AuditLog.recover(", "inForce = found ?: EMPTY", "if (found != null && plain) {",
+                         "AuditLog.dated(found.clients)", "journal = unlogged() + dated", "owed.addAll(dated)",
+                         "AuditLog.changed(ctx, dated)")
+        self.assertOrder(body(storage, "write"), "file.land()", "plain = false")
+
+    def test_only_the_file_that_was_saved_last_counts(self):
+        storage, anchor = source("Storage.kt"), source("Anchor.kt")
+        # both count from before the rename until the new one is safe, and it is reported as saved
+        # only once nothing else counts. each step returns only when it is on disk.
+        write = body(storage, "write")
+        # and nothing counts as synced from before the anchor may have more, however expect ends.
+        self.assertOrder(write, "file.prepare(it)", "val before = possible\n", "val safe = synced\n", "synced = false\n",
+                         "possible = before + print\n", "anchor(ctx).expect(possible)", "file.land()",
+                         "giveUp(ctx, file, print, before, safe, renaming)", "synced = sync(file) && pin(ctx, print)",
+                         "if (synced) tellGone(open)")
+        self.assertEqual(re.findall(r"\bpossible = (.*)", write), ["before + print"])
+        self.assertEqual(re.findall(r"\bsynced = (.*)", write), ["false", "sync(file) && pin(ctx, print)"])
+        self.assertOrder(body(anchor, "write"), "file.prepare(", "file.land()", "sync()")
+        self.assertIn("open fun sync() = file.sync()\n", anchor)
+        self.assertNotIn("catch", anchor)
+        # a content that did not get its place is taken out again, unless it may be there after all: only
+        # if the rename was tried. otherwise the file is not looked at, so failing to read it changes
+        # nothing. that is synced only if it was before, and the anchor is as it was.
+        self.assertEqual(re.findall(r"\brenaming = .*", write),
+                         ["renaming = false", "renaming = true; file.land() } } }"])
+        self.assertRegex(body(storage, "giveUp"),
+                         r"if \(renaming\) \{\n"
+                         r"\s+val there = try \{ printOf\(file\.read\(\)\) \} catch \(_: Exception\) \{ return \}\n"
+                         r"\s+if \(there == print\) return\n\s+\}\n\s+possible = before\n\s+file\.discard\(\)\n"
+                         r"\s+synced = try \{ anchor\(ctx\)\.expect\(before\); safe \} catch \(_: Exception\) \{ false \}\n")
+        self.assertEqual(len(re.findall(r"(?<!fun )\bgiveUp\(", storage)), 1)
+        # an equal state is not enough for a save to have nothing to do.
+        self.assertIn("if (now == onDisk && synced) return true\n", body(storage, "flush"))
+        # pin is called only once the file is safe, and says so only once the anchor is.
+        self.assertOrder(body(storage, "pin"), "possible = listOf(print)\n",
+                         "try { anchor(ctx).pin(print); true } catch (_: Exception) { false }")
+        self.assertEqual((storage.count(".expect("), storage.count(".pin(")), (2, 1))
+        # an anchor that a start finds may not be synced, whatever it says.
+        self.assertOrder(body(storage, "settle"), "val only = anchored == listOf(print)\n",
+                         "return only && syncAnchor(ctx) || pin(ctx, print)\n")
+        self.assertIn("try { anchor(ctx).sync(); true } catch (_: Exception) { false }", body(storage, "syncAnchor"))
+        self.assertEqual(len(re.findall(r"anchored == listOf\(", storage)), 1)
+        # it is looked at before anything in the file is, and a failure to read it is not caught.
+        find = body(storage, "find")
+        self.assertOrder(find, "val anchored = anchor(ctx).read()", "file.read()",
+                         'check(anchored == null || print in anchored) { "not what was saved last" }',
+                         "if (content != null) {", "contents(content)", "decode(found)",
+                         "synced = !plain && sync(file) && settle(ctx, anchored, print)", "return state",
+                         "synced = settle(ctx, anchored, print)", "return EMPTY")
+        self.assertEqual(find.count("synced = "), 2)
+        # starting over does not make a file count that was refused.
+        self.assertEqual(re.findall(r"possible = (.*\S)", find.split("if (content != null) {")[0]),
+                         ["emptyList()", "anchored ?: emptyList()"])
+        self.assertOrder(find, "decode(found)", "possible = anchored ?: listOf(print)")
+        # all of the file counts, and that there is none is something else than not knowing.
+        self.assertIn("if (content == null) Anchor.NONE else digest(content)", storage)
+        self.assertIn("file.read() ?: return null", body(anchor, "read"))
+        # in another directory than the file, and one that is there from the start.
+        self.assertIn("?: Anchor(ctx.applicationContext.dataDir)", storage)
+        self.assertIn("?: StateFile(ctx.applicationContext.filesDir)", storage)
+        for path in SRC.glob("*.kt"):
+            if path.name not in ("Storage.kt", "Anchor.kt", "StateFile.kt"):
+                self.assertNotRegex(source(path.name), r"\bAnchor\b", path.name)
+
+    def test_plain_text_is_taken_over_only_once(self):
+        find = body(source("Storage.kt"), "find")
+        # without an anchor only a plain file is taken, and with one only what it has: so once the
+        # encrypted file is pinned no plain one is. nothing in the file itself has a say in that.
+        self.assertOrder(find, "print in anchored", 'check(anchored != null || found.plain) { "the anchor is gone" }',
+                         "decode(found)")
+        # a first start with nothing there makes one too.
+        # and leaves no tokens in plain text beside the file, which nothing would replace.
+        self.assertOrder(find, "check(!oldFormat)", "file.discard()", "synced = settle(ctx, anchored, print)", "return EMPTY")
+        # nothing takes an anchor, or the file, away: only what was not put in place.
+        anchor, file = source("Anchor.kt"), source("StateFile.kt")
+        self.assertNotRegex(anchor, r"delete|discard|unlink|Os\.remove")
+        self.assertNotRegex(file, r"unlink|Os\.remove")
+        self.assertEqual(re.findall(r"\S*delete\S*", file), ["next.delete()"])
+        self.assertIn("next.delete()", body(file, "discard"))
+
+    def test_secrets_are_copied_as_such_and_taken_back(self):
+        clipboard, ui = source("Clipboard.kt"), source("MainActivity.kt")
+        for path in SRC.glob("*.kt"):
+            if path.name != "Clipboard.kt":
+                self.assertNotRegex(source(path.name), r"ClipboardManager|ClipData|setPrimaryClip", path.name)
+        # all but the address is a secret.
+        self.assertEqual(re.findall(r"Clipboard\.copy\(.*?\)", ui), ["Clipboard.copy(this, it)"])
+        self.assertIn("addressValue()?.let { Clipboard.copy(this, it) }", ui)
+        self.assertEqual(ui.count("Clipboard.copySecret("), 2)
+        self.assertIn('EXTRA_SENSITIVE = "android.content.extra.IS_SENSITIVE"', clipboard)
+        # marked before it gets there.
+        self.assertOrder(body(clipboard, "copySecret"), "putBoolean(EXTRA_SENSITIVE, true)", "put(app, clip)",
+                         "main.postDelayed(it, keepMs)")
+        # only what is known to be this very copy is cleared, whatever keeps android from telling.
+        self.assertOrder(body(clipboard, "put"), "main.removeCallbacks(it)", "overdue = null", "setPrimaryClip(clip)")
+        # the mark alone proves nothing, since anyone can copy it: the text has to be the same too.
+        self.assertOrder(body(clipboard, "clear"), "overdue = null\n", "clipboard.primaryClipDescription\n",
+                         "if (about != null && about.extras?.getString(EXTRA_COPY) != secret.copy) return\n",
+                         "val now = if (about == null) null else clipboard.primaryClip\n",
+                         "if (now == null) {\n", "overdue = secret\n", "if (!secret.isIn(now)) return\n",
+                         "clearPrimaryClip()", 'setPrimaryClip(ClipData.newPlainText("", ""))')
+        known = clipboard.split("fun isIn(", 1)[1].split("\n        }\n", 1)[0]
+        self.assertOrder(known, "clip.itemCount != 1 || ", "getString(EXTRA_COPY) != copy) return false\n",
+                         "clip.getItemAt(0).text ?: return false\n",
+                         "return MessageDigest.isEqual(digest(text.toString()), known)")
+        self.assertIn('MessageDigest.getInstance("SHA-256")', body(clipboard, "digest"))
+        self.assertEqual(clipboard.count("clearPrimaryClip()"), 1)
+        self.assertEqual(clipboard.count("setPrimaryClip("), 2)  # to copy, and to clear on an old android
+        # if it could not be told, it is tried again when it can be.
+        self.assertIn("overdue?.let { clear(ctx.applicationContext, it) }", body(clipboard, "inFront"))
+        self.assertIn("if (hasFocus) Clipboard.inFront(this)", body(ui, "onWindowFocusChanged"))
+        # what is there is read only for that, after its mark, and the secret is not kept.
+        self.assertEqual(len(re.findall(r"\.primaryClip\b|getPrimaryClip\(", clipboard)), 1)
+        self.assertIn("private class Secret(val copy: String, private val known: ByteArray) {", clipboard)
+        self.assertIn("Secret(UUID.randomUUID().toString(), digest(value))", body(clipboard, "copySecret"))
+        self.assertIn("pages[index].id == R.id.page_clients) window.addFlags(", body(ui, "showTab"))
 
 
 class LimitsTest(unittest.TestCase):
@@ -1310,12 +1753,13 @@ class LimitsTest(unittest.TestCase):
         self.assertRegex(source("Protocol.kt"), r"const val LABEL_MAX = 64\b")
 
     def test_every_surface_counts_requests(self):
-        self.assertOrder(body(self.host, "route"), "TokenStore.find(this, req.token())",
+        self.assertOrder(body(self.host, "route"), '"/healthz"', "WallClock.ensureCoverage(this)",
+                         '"503 Service Unavailable"', "TokenStore.find(this, req.token())",
                          "if (record != null) Limits.allowClient(record.id)", "else Limits.allowAddress(",
-                         "if (!allowed) return", '"/healthz"', "return pair(", '"401 Unauthorized"',
+                         "if (!allowed) return", "if (health)", "return pair(", '"401 Unauthorized"',
                          "if (!Limits.enter(record.id)) return", "try {",
                          "command(req, client, record, arrival)", "} finally {", "Limits.leave(record.id)")
-        self.assertOrder(source("CommandReceiver.kt"), "TokenStore.find(", "if (!Limits.allowClient(record.id)) return",
+        self.assertOrder(source("CommandReceiver.kt"), "WallClock.ensureCoverage(ctx)", "TokenStore.find(", "if (!Limits.allowClient(record.id)) return",
                          "Commands.runGuarded(")
 
     def test_addresses_cannot_use_up_the_place_of_a_client(self):

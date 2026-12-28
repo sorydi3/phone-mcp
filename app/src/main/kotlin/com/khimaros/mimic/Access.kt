@@ -54,9 +54,21 @@ object Access {
         return result
     }
 
+    // Pending grants belong to one policy snapshot. Identity prevents an ABA
+    // change (including a renewal to the same expiry) from reviving an answer.
+    private var trust = Any()
+
+    internal fun trustChanged() {
+        check(held())
+        trust = Any()
+    }
+
     // run a surface's state change; block says whether anything changed.
     fun switch(surface: Surface, block: () -> Boolean) = revoking {
-        if (block()) epochs[surface.ordinal]++
+        if (block()) {
+            epochs[surface.ordinal]++
+            TokenStore.cancelPairing()
+        }
     }
 
     // the lifetime of one listener. once retired, for good.
@@ -66,14 +78,20 @@ object Access {
         fun isRetired(): Boolean = exclusive { retired }
 
         // do not call with the lock held: see revoking.
-        fun retire() = revoking { retired = true }
+        fun retire() = revoking {
+            if (!retired) TokenStore.cancelPairing()
+            retired = true
+        }
     }
 
     // a request's arrival, before it is known which surface it is for. created as soon
     // as the request (or its connection) comes in, so time spent queued counts.
     // reachable is asked outside the lock: is the address it came in on still allowed.
     class Arrival(private val generation: Generation = Generation(), private val reachable: () -> Boolean = { true }) {
-        private val seen = exclusive { epochs.clone() }
+        private val snapshot = exclusive { Pair(epochs.clone(), trust) }
+        private val seen = snapshot.first
+
+        internal fun samePolicy(): Boolean = snapshot.second === trust
 
         // throws Revoked if the listener is gone. it says nothing about a surface.
         fun check() = guarded { }
@@ -110,9 +128,16 @@ object Access {
         internal fun valid(): Boolean = !arrival.retired() && surfaces.any { arrival.unchanged(it) } && client()
 
         // the same right, held for one client. everything done for a token holder goes
-        // through one of these: matching the token proves nothing a moment later.
+        // through one of these: matching the token proves nothing a moment later. it also ends
+        // when the token expires, by the end that record has: record is as it was when the request
+        // came in, so renewing the token does not make this last longer, or bring it back. nothing
+        // interrupts a wait then, but no commit gets through.
         fun forClient(ctx: Context, record: TokenStore.Record): Permit =
-            Permit(arrival, surfaces) { TokenStore.current(ctx, record) != null }
+            Permit(arrival, surfaces, TokenStore.standing(ctx, record))
+
+        // Storage checks the original arrival under the same lock as surface
+        // switches, listener retirement, policy changes and the final rename.
+        fun approvalStanding(): () -> Boolean = { arrival.samePolicy() && valid() }
 
         // which surfaces it is for, for the audit log.
         fun via(): String = surfaces.joinToString("+") { it.name.lowercase() }

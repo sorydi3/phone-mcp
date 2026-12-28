@@ -84,6 +84,18 @@ real phone.
   token once with manual copy instead of auto-copy.
 - Done when: expired token is rejected, prefs file contains no plaintext
   token, clipboard preview is masked.
+- As built: all of `access.json` is encrypted, not only the tokens. Existing
+  tokens expire 30 days after they were made, not after the update. Last use is
+  kept in memory only. Tokens are still copied automatically, marked sensitive,
+  and cleared after 60 s, but only if the app can tell that they are still there
+  (best effort: from the background it cannot, and clears them when it is next in
+  front). A second file, `access.anchor`, has the hash of the last `access.json`,
+  so an older or a plain one put back later is refused. Replacing both files is
+  not detected; that takes write access to the app's private data. While the
+  clock is set back by a day or more no token works, and clients can be neither
+  added nor renewed, until it is right again or the user confirms on the clients
+  tab that it is right now, which ends every token for good until renewed. Not
+  yet compiled or run on a device.
 
 ## Slice 5 — MCP conformance and client proof
 

@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import java.io.IOException
 
-// the steps of replacing the file (see StateFile), and of deleting files in the old format
-// when the user starts over (see Storage).
-enum class Step { PREPARE, LAND, SYNC, CLEAR }
+// the steps of replacing the file (see StateFile and Anchor), in their order, and of deleting files
+// in the old format when the user starts over (see Storage). ANCHOR_SYNC is the last part of both
+// EXPECT and PIN, when the anchor has been renamed already, and is also done by itself at a start.
+// READ is reading the file: at a start, and after a rename that failed.
+enum class Step { PREPARE, EXPECT, LAND, SYNC, PIN, CLEAR, ANCHOR_SYNC, READ }
 
 // debug builds only: a context through which some steps of saving fail, as if the disk had
 // filled up or broken. fails picks them, by the step and the number of the attempt at it,
@@ -16,7 +18,8 @@ enum class Step { PREPARE, LAND, SYNC, CLEAR }
 // before runs right before each step. for LAND that is with Access's lock held, after the
 // check that the new file is still wanted. then runs after each step, before the app hears
 // how it went, and never with the lock held: after LAND it runs once the lock is let go,
-// just before SYNC, and so not at all if LAND fails.
+// just before SYNC, and so not at all if LAND fails. it does not run for ANCHOR_SYNC, which is in
+// the middle of another step, or for READ, which changes nothing.
 class FaultyStorage(
     base: Context,
     private val fails: (Step, Int) -> Boolean,
@@ -38,6 +41,7 @@ class FaultyStorage(
     override fun getApplicationContext(): Context = this
 
     override val stateFile: StateFile = object : StateFile(base.filesDir) {
+        override fun read(): ByteArray? = attempt(Step.READ) { super.read() }
         override fun prepare(content: ByteArray) = thenAfter(Step.PREPARE) { super.prepare(content) }
         override fun land() {
             attempt(Step.LAND) { super.land() }
@@ -50,6 +54,12 @@ class FaultyStorage(
             }
             thenAfter(Step.SYNC) { super.sync() }
         }
+    }
+
+    override val anchor: Anchor = object : Anchor(base.dataDir) {
+        override fun expect(prints: List<String>) = thenAfter(Step.EXPECT) { super.expect(prints) }
+        override fun pin(print: String) = thenAfter(Step.PIN) { super.pin(print) }
+        override fun sync() = attempt(Step.ANCHOR_SYNC) { super.sync() }
     }
 
     override fun deleteSharedPreferences(name: String): Boolean =

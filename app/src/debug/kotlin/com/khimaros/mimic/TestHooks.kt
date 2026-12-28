@@ -2,8 +2,10 @@ package com.khimaros.mimic
 
 import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +22,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -128,6 +131,104 @@ class TestHooks : BroadcastReceiver() {
             damage(ctx, get("how"))
             JSONObject()
         }
+        "leave_plain" -> {
+            leavePlain(ctx, get("days").toLong(), get("again") == "true")
+            JSONObject()
+        }
+        "keep_file" -> {
+            stateFile(ctx).copyTo(kept(ctx), overwrite = true)
+            JSONObject()
+        }
+        "put_file_back" -> {
+            keepGood(ctx)
+            kept(ctx).copyTo(stateFile(ctx), overwrite = true)
+            JSONObject()
+        }
+        "lose_anchor" -> {
+            keepGood(ctx)
+            check(anchorFile(ctx).delete()) { "there was no anchor" }
+            JSONObject()
+        }
+        "lose_file" -> {
+            keepGood(ctx)
+            check(stateFile(ctx).delete()) { "there was no file" }
+            JSONObject()
+        }
+        "interrupted" -> {
+            interrupted(ctx, checkNotNull(step(get("before"))))
+            JSONObject()
+        }
+        // not while a save is changing it.
+        "anchor" -> synchronized(checkNotNull(static(Storage::class.java, "saving"))) {
+            JSONObject().put("prints", JSONArray(Anchor(ctx.dataDir).read().orEmpty()))
+        }
+        "abandoned" -> abandoned(ctx, get("id"), get("target"), get("how"))
+        "start_unsynced" -> startUnsynced(ctx, get("empty") == "true")
+        "clock_seen" -> {
+            clockSeen(ctx, get("ahead").toLongOrNull())
+            JSONObject()
+        }
+        "die_in_save" -> dieInSave(ctx, get("change"), get("id"), checkNotNull(step(get("before"))))
+        "late_renewal" -> lateRenewal(ctx, get("id"))
+        "blocked_for" -> blockedFor(ctx, get("hours").toLong(), get("back").toLong())
+        "trust_clock" -> {
+            val fails = step(get("fails"))
+            JSONObject().put("trusted", TokenStore.trustClock(FaultyStorage(ctx, { step, _ -> step == fails })))
+        }
+        "clock_behind" -> JSONObject().put("behind", WallClock.behind(System.currentTimeMillis()))
+        "valid_earlier" -> validEarlier(ctx, get("id"), get("ms").toLong())
+        "stale_renewal" -> staleRenewal(ctx, get("id"), get("how"))
+        "coverage" -> onClockWriter {
+            val file = if (get("fail") == "true") object : StateFile(ctx.dataDir, WallClock.NAME) {
+                override fun prepare(content: ByteArray) { throw java.io.IOException("checkpoint failure") }
+            } else StateFile(ctx.dataDir, WallClock.NAME)
+            synchronized(checkNotNull(static(WallClock::class.java, "lock"))) {
+                WallClock::class.java.getDeclaredField("file").apply { isAccessible = true }.set(null, file)
+                WallClock::class.java.getDeclaredField("coveredUntil").apply { isAccessible = true }.setLong(null, 0)
+            }
+            JSONObject()
+        }
+        "short_restarts" -> {
+            // Replay consecutive twenty-minute process lifetimes against a frozen wall.
+            val boot = static(WallClock::class.java, "boot") as Int
+            val start = System.currentTimeMillis()
+            var wall = start
+            var elapsed = 0L
+            repeat(75) {
+                val disk = WallClock.encode(wall, elapsed)
+                elapsed += HOUR_MS / 3
+                wall = WallClock.decode(disk, boot, elapsed)
+            }
+            val disk = WallClock.encode(wall, elapsed)
+            val legacy = "clock seen 1\n$start\n".toByteArray()
+            JSONObject().put("advanced", wall - start)
+                .put("legacy", WallClock.decode(legacy, boot, elapsed) - start)
+                .put("reboot", WallClock.decode(disk, boot + 1, 0L) - wall)
+                .put("late_boot", WallClock.decode(disk, boot + 1, 12 * HOUR_MS) - wall)
+                .put("regression", runCatching { WallClock.decode(disk, boot, elapsed - 1) }.isFailure)
+        }
+        "pair_recovery" -> {
+            val code = startPairing(ctx, System.currentTimeMillis())
+            seen(System.currentTimeMillis() + 2 * DAY_MS)
+            check(TokenStore.trustClock(ctx))
+            val now = System.currentTimeMillis()
+            val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP))
+            JSONObject().put("window", TokenStore.pairingActive(now))
+                .put("paired", TokenStore.redeem(permit, ctx, code, now, "old-era") != null)
+        }
+        "pair_while_behind" -> pairWhileBehind(ctx)
+        "expired_approval" -> expiredApproval(ctx, get("id"), get("how"))
+        "file" -> JSONObject().put("text", stateFile(ctx).readText())
+        "expire" -> {
+            expire(ctx, get("id"), get("ms").toLong())
+            JSONObject()
+        }
+        "expires" -> JSONObject().put("expires", TokenStore.list(ctx).first { it.id == get("id") }.expires)
+        "renew" -> {
+            val fails = step(get("fails"))
+            JSONObject().put("found", TokenStore.renew(FaultyStorage(ctx, { step, _ -> step == fails }), get("id")))
+        }
+        "copy_secret" -> copySecret(ctx, get("ms").toLong(), get("then"), get("foreign"), get("replayed") == "true")
         "repair" -> {
             repair(ctx)
             JSONObject()
@@ -148,7 +249,7 @@ class TestHooks : BroadcastReceiver() {
         "late_pair" -> latePair(ctx, get("revoke"), get("code"))
         "late_run" -> lateRun(ctx, get("id"), get("revoke") == "true", get("package"))
         "late_answer" -> lateAnswer(ctx, get("revoke"), get("at"), get("code"))
-        "race_pair" -> racePair(ctx)
+        "race_pair" -> racePair(ctx, get("during"))
         "locked_changes" -> lockedChanges(ctx)
         "block" -> {
             Blocklist.beginAdd(ctx, get("package"))()
@@ -779,7 +880,7 @@ class TestHooks : BroadcastReceiver() {
         val kinds = { arr: JSONArray -> JSONArray((0 until arr.length()).map { arr.getJSONObject(it).getString("k") }) }
         val switches = ctx.getSharedPreferences(SWITCHES, Context.MODE_PRIVATE).getString("journal", null) ?: "[]"
         return JSONObject()
-            .put("clients", kinds(JSONObject(stateFile(ctx).readText().substringAfter('\n')).getJSONArray("journal")))
+            .put("clients", kinds(Storage.contents(stateFile(ctx).readBytes()).all.getJSONArray("journal")))
             .put("switches", kinds(JSONArray(switches)))
     }
 
@@ -795,7 +896,7 @@ class TestHooks : BroadcastReceiver() {
 
     // remember an answer, as Commands.ask does.
     private fun answer(ctx: Context, id: String, cls: String, target: String, allow: Boolean) =
-        Permissions.saveAnswer(ctx, Access.exclusive { Permissions.remember(ctx, id, cls, target, allow) })
+        Permissions.saveAnswer(ctx, Access.exclusive { Permissions.remember(ctx, id, cls, target, allow, { true }) })
 
     private fun revokeGrants(ctx: Context, id: String) {
         for (r in Permissions.rules(ctx, id)) Permissions.revoke(ctx, id, r.id)
@@ -810,7 +911,7 @@ class TestHooks : BroadcastReceiver() {
         val fresh = { UUID.randomUUID().toString() }
         val remember = { target: String, allow: Boolean, ids: List<String> ->
             val draws = ids.iterator()
-            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, allow) { draws.next() } }
+            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, allow, { true }) { draws.next() } }
         }
         val first = fresh()
         val second = fresh()
@@ -892,7 +993,7 @@ class TestHooks : BroadcastReceiver() {
             "pair" -> {
                 val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
                 val now = System.currentTimeMillis()
-                val code = TokenStore.startPairing(ctx, now)
+                val code = startPairing(ctx, now)
                 try {
                     checkNotNull(TokenStore.redeem(permit, slow, code, now, "cancelled")) { "bad code" }
                 } catch (_: Access.Revoked) {
@@ -914,16 +1015,212 @@ class TestHooks : BroadcastReceiver() {
 
     private fun backup(ctx: Context) = File(ctx.filesDir, "test-backup")
 
+    private fun anchorFile(ctx: Context) = File(ctx.dataDir, Anchor.NAME)
+
+    private fun anchorBackup(ctx: Context) = File(ctx.filesDir, "test-anchor-backup")
+
+    // a copy of the file as it once was, for put_file_back.
+    private fun kept(ctx: Context) = File(ctx.filesDir, "test-kept")
+
+    // a good copy of the file and of its anchor, for repair.
+    private fun keepGood(ctx: Context) {
+        stateFile(ctx).copyTo(backup(ctx), overwrite = true)
+        anchorFile(ctx).copyTo(anchorBackup(ctx), overwrite = true)
+    }
+
+    // let a file that was made up here count, so that it is refused, if at all, for what is in it.
+    private fun accept(ctx: Context, content: ByteArray) = Anchor(ctx.dataDir).pin(sha256(content))
+
+    // die right before a step of saving that a client is revoked, or renewed, or that the user takes
+    // the clock for right. to be used with
+    // hook_then_die, though it never gets that far.
+    private fun dieInSave(ctx: Context, change: String, id: String, before: Step): JSONObject {
+        val dying = FaultyStorage(ctx, { _, _ -> false }, before = { step ->
+            if (step == before) Process.killProcess(Process.myPid())
+        })
+        when (change) {
+            "revoke" -> TokenStore.revoke(dying, id)
+            "renew" -> TokenStore.renew(dying, id)
+            "trust_clock" -> TokenStore.trustClock(dying)
+            else -> throw IllegalArgumentException("unknown change: $change")
+        }
+        throw IllegalStateException("still alive")
+    }
+
+    // the token of a request in progress runs out, and is renewed before the request goes on.
+    // "before": the request could act until then. "committed", "sent": whether it can act, or be
+    // answered, after that. "new": whether a request that comes in then can.
+    private fun lateRenewal(ctx: Context, id: String): JSONObject {
+        expire(ctx, id, RUNS_OUT_MS)
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val permit = { r: TokenStore.Record ->
+            checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, r)
+        }
+        val works = { act: () -> Unit -> try { act(); true } catch (_: Access.Revoked) { false } }
+        val late = permit(record)
+        val out = JSONObject().put("before", works { late.check() })
+        Thread.sleep(maxOf(0L, record.expires - System.currentTimeMillis()) + 1)
+        check(TokenStore.renew(ctx, id)) { "no such client" }
+        return out.put("committed", works { late.commit { } }).put("sent", works { late.deliver({}) {} })
+            .put("new", works { permit(TokenStore.list(ctx).first { it.id == id }).check() })
+    }
+
+    private fun startPairing(ctx: Context, now: Long): String =
+        checkNotNull(TokenStore.startPairing(ctx, now)) { "the clock is behind" }
+
+    // have the app believe that it saw that time so many ms ago, and that this is what it has saved.
+    // it has no way to do that, and the device's clock is not for a test to set, so this reaches in.
+    private fun seen(wall: Long, agoMs: Long = 0) {
+        val field = { name: String -> WallClock::class.java.getDeclaredField(name).apply { isAccessible = true } }
+        val long = checkNotNull(Long::class.javaPrimitiveType)
+        val mark = field("mark").type.getDeclaredConstructor(long, long).apply { isAccessible = true }
+            .newInstance(wall, SystemClock.elapsedRealtime() - agoMs)
+        synchronized(checkNotNull(static(WallClock::class.java, "lock"))) {
+            field("mark").set(null, mark)
+            field("due").setLong(null, wall + Defaults.CLOCK_SAVE_MS)
+        }
+    }
+
+    // on the one thread that writes the time seen: whatever it had to do before is done then.
+    private fun <T> onClockWriter(block: () -> T): T {
+        val task = FutureTask(Callable { block() })
+        (static(WallClock::class.java, "writer") as Executor).execute(task)
+        return task.get(WAIT_S, TimeUnit.SECONDS)
+    }
+
+    // the clock was set back by `back` ms, and the app has been running for that many hours since,
+    // and is asked now. "caught_up": the clock is no longer far behind what was saved when it was set
+    // back, so a restart that knew only that would let everybody in. "behind": what the app says.
+    private fun blockedFor(ctx: Context, hours: Long, back: Long): JSONObject {
+        val ran = hours * HOUR_MS
+        val now = System.currentTimeMillis()
+        val before = now - ran + back
+        onClockWriter { clockSeen(ctx, before - now) }
+        seen(before, agoMs = ran)
+        val behind = WallClock.behind(System.currentTimeMillis())
+        onClockWriter { }
+        return JSONObject().put("caught_up", now >= before - Defaults.CLOCK_BACK_MS).put("behind", behind)
+    }
+
+    // whether a client's token would work if the clock was set back by that many ms now. "by_time":
+    // whether it would if only the time of its end counted.
+    private fun validEarlier(ctx: Context, id: String, ms: Long): JSONObject {
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val at = System.currentTimeMillis() - ms
+        return JSONObject().put("valid", record.valid(at)).put("by_time", at < record.expires)
+    }
+
+    // renew a client, but not have that saved before the clock was set back. how: "begun", it was on
+    // its way, and "failed", it could not be saved, and is tried again: both after the user has said
+    // that the clock is right. "behind": on its way, and they have not. "renewed": what the renewal
+    // reports. "failures": what is still listed as failed.
+    private fun staleRenewal(ctx: Context, id: String, how: String): JSONObject {
+        check(how in listOf("begun", "failed", "behind")) { "unknown way: $how" }
+        var renewed = false
+        val renew = TokenStore.beginRenew(if (how == "failed") FaultyStorage(ctx, { step, _ -> step == Step.PREPARE }) else ctx, id)
+        if (how == "failed") {
+            try { renew() } catch (_: Storage.NotSaved) {}
+            check(Storage.failures().size == 1) { "nothing to try again" }
+        }
+        seen(System.currentTimeMillis() + 2 * DAY_MS)
+        try {
+            if (how != "behind") check(TokenStore.trustClock(ctx)) { "the clock is not trusted" }
+            if (how == "failed") Storage.retry(ctx) else renewed = renew()
+        } finally {
+            if (how == "behind") seen(System.currentTimeMillis())
+        }
+        val record = TokenStore.list(ctx).first { it.id == id }
+        return JSONObject().put("renewed", renewed).put("valid", record.valid(System.currentTimeMillis()))
+            .put("failures", Storage.failures().size)
+    }
+
+    // the clock is set back while a pairing window is open, and a client comes with the right code.
+    // then the user tries each other way to add or renew a client. "ended": how many tokens have
+    // ended by all that. the clock is right again afterwards.
+    private fun pairWhileBehind(ctx: Context): JSONObject {
+        val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
+        val code = startPairing(ctx, System.currentTimeMillis())
+        val before = TokenStore.list(ctx)
+        seen(System.currentTimeMillis() + 2 * DAY_MS)
+        try {
+            val now = System.currentTimeMillis()
+            return JSONObject().put("paired", TokenStore.redeem(permit, ctx, code, now, "behind") != null)
+                .put("window", TokenStore.pairingActive(now))
+                .put("opened", TokenStore.startPairing(ctx, now) != null)
+                .put("minted", TokenStore.mintLegacy(ctx, "behind") != null)
+                .put("renewed", TokenStore.renew(ctx, before.first().id))
+                .put("behind", WallClock.behind(now))
+                .put("ended", TokenStore.list(ctx).count { it.ended })
+                .put("unchanged", TokenStore.list(ctx) == before)
+        } finally {
+            seen(System.currentTimeMillis())
+        }
+    }
+
+    // a client asks for the list of apps, and the user approves that for good (the test has to do it).
+    // the token is good until the command was admitted, and runs out before the command does anything:
+    // its arguments are first read then. how: "expired", just that; "renewed", and the user renews it
+    // before the command goes on; "unsaved", the approval cannot be saved, and only then the token runs
+    // out, is renewed, and all that failed is tried again; "control", it does not run out. "in_time":
+    // the command was admitted before that. "failed": how much could not be saved, and "failures": how
+    // much of that is left in the end.
+    private fun expiredApproval(ctx: Context, id: String, how: String): JSONObject {
+        check(how in listOf(
+            "expired", "renewed", "unsaved", "control", "surface", "listener", "policy", "retry_surface", "early_renew",
+        )) { "unknown way: $how" }
+        expire(ctx, id, ADMITTED_BY_MS)
+        val record = TokenStore.list(ctx).first { it.id == id }
+        val generation = Access.Generation()
+        val permit = checkNotNull(Access.Arrival(generation).permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, record)
+        val runOut = {
+            Thread.sleep(maxOf(0L, record.expires - System.currentTimeMillis()) + 1)
+            if (how != "expired") check(TokenStore.renew(ctx, id)) { "not renewed" }
+        }
+        var inTime: Boolean? = null
+        val get: (String) -> String? = {
+            if (inTime == null) {
+                inTime = System.currentTimeMillis() < record.expires
+                if (how == "expired" || how == "renewed") runOut()
+            }
+            null
+        }
+        // PREPARE follows the final command check, before the locked rename.
+        var prepared = false
+        val disk = FaultyStorage(ctx, { step, _ ->
+            step == Step.PREPARE && how in listOf("unsaved", "retry_surface", "early_renew")
+        }, then = { step ->
+            if (step == Step.PREPARE && !prepared) {
+                prepared = true
+                when (how) {
+                    "surface" -> offAndOn(ctx, "http")
+                    "listener" -> generation.retire()
+                    "policy" -> {
+                        AppState.setRequireApproval(ctx, false)
+                        AppState.setRequireApproval(ctx, true)
+                    }
+                }
+            }
+        })
+        val result = Commands.runGuarded(disk, Cmd.PACKAGES, get, record, SystemClock.uptimeMillis() + APPROVAL_MS, permit)
+        val failed = Storage.failures().size
+        if (how in listOf("surface", "listener", "policy")) check(prepared)
+        if (how == "unsaved") runOut()
+        if (how == "retry_surface") offAndOn(ctx, "http")
+        if (how == "early_renew") check(TokenStore.renew(ctx, id))
+        Storage.retry(ctx)
+        return JSONObject().put("in_time", inTime == true).put("ok", result.ok).put("failed", failed)
+            .put("failures", Storage.failures().size)
+    }
+
     // the app can still read its file, but not replace it, also after a restart.
     private fun breakStorage(ctx: Context, broken: Boolean) =
         check(ctx.filesDir.setWritable(!broken)) { "could not change the files directory" }
 
     // put what is in force where, and as, it was kept before there was a StateFile, and keep
-    // a good copy of that file for repair. beside: leave the file itself too. the app does not
-    // notice until it is restarted.
+    // a good copy of that file for repair. beside: leave the file itself, and its anchor, too. the
+    // app does not notice until it is restarted.
     private fun oldFormat(ctx: Context, how: String, beside: Boolean) {
-        val file = stateFile(ctx)
-        file.copyTo(backup(ctx), overwrite = true)
+        keepGood(ctx)
         writeOld(ctx)
         when (how) {
             "whole" -> {}
@@ -936,7 +1233,7 @@ class TestHooks : BroadcastReceiver() {
             }
             else -> throw IllegalArgumentException("unknown old format: $how")
         }
-        if (!beside) check(file.delete()) { "there was no file" }
+        if (!beside) check(stateFile(ctx).delete() && anchorFile(ctx).delete()) { "there was no file, or no anchor" }
     }
 
     private fun oldFile(ctx: Context, name: String) = File(ctx.dataDir, "shared_prefs/$name.xml")
@@ -953,30 +1250,222 @@ class TestHooks : BroadcastReceiver() {
     }
 
     // damage the file, and keep a good copy for repair. good files in the old format are
-    // there too: they must not be used instead.
+    // there too: they must not be used instead. the anchor has the damaged file, so that this alone
+    // does not keep everybody out.
     private fun damage(ctx: Context, how: String) {
         val file = stateFile(ctx)
-        file.copyTo(backup(ctx), overwrite = true)
+        keepGood(ctx)
         writeOld(ctx)
         val content = file.readBytes()
         val text = String(content, Charsets.UTF_8)
-        file.writeBytes(when (how) {
+        val damaged = when (how) {
             "empty" -> ByteArray(0)
             "cut" -> content.copyOf(content.size / 2)
-            // still json, and still a list of clients: only the hash tells.
-            "changed" -> text.replaceFirst("\"kind\":\"legacy\"", "\"kind\":\"paired\"")
+            // still json: the hash tells.
+            "changed" -> text.replaceFirst("\"version\":2", "\"version\":3")
                 .also { check(it != text) { "nothing to change" } }.toByteArray(Charsets.UTF_8)
-            "same_id", "same_subject", "same_client" -> ambiguous(text, how)
+            // the hash is right: only the key tells.
+            "resealed" -> resealed(text)
+            // the file is as it was. the good copy cannot be encrypted then, or it would be lost too,
+            // and one that is not encrypted counts only without an anchor.
+            "lost_key" -> {
+                backup(ctx).writeBytes(plain(content, 0))
+                check(anchorBackup(ctx).delete()) { "there was no anchor" }
+                keys().deleteEntry(Vault.ALIAS)
+                content
+            }
+            "no_expiry", "no_ended", "same_id", "same_subject", "same_client" -> ambiguous(content, how)
             else -> throw IllegalArgumentException("unknown damage: $how")
-        })
+        }
+        file.writeBytes(damaged)
+        accept(ctx, damaged)
     }
 
-    // the same content and a hash that is right, but with one more rule, the opposite of one
-    // that is there, which has the id of that rule or is about the same thing; or with one
-    // more client, which has the id of another.
-    private fun ambiguous(text: String, how: String): ByteArray {
+    private fun keys() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun hashed(json: String): ByteArray =
+        (sha256(json.toByteArray(Charsets.UTF_8)) + "\n" + json).toByteArray(Charsets.UTF_8)
+
+    // the first byte of what is encrypted is another one.
+    private fun resealed(text: String): ByteArray {
         val all = JSONObject(text.substringAfter('\n'))
-        if (how == "same_client") {
+        val sealed = all.getJSONObject("sealed")
+        val data = Base64.decode(sealed.getString("data"), Base64.NO_WRAP)
+        data[0] = (data[0].toInt() xor 1).toByte()
+        sealed.put("data", Base64.encodeToString(data, Base64.NO_WRAP))
+        return hashed(all.toString())
+    }
+
+    // the same as an earlier version of the app would have saved it: not encrypted, and with no
+    // word of when a token expires. each was made that many days before it really was.
+    private fun plain(content: ByteArray, days: Long): ByteArray {
+        val all = Storage.contents(content).all.put("version", 1)
+        val clients = all.getJSONArray("clients")
+        for (i in 0 until clients.length()) clients.getJSONObject(i).let {
+            it.remove("expires")
+            it.remove("ended")
+            it.put("created", it.getLong("created") - days * DAY_MS)
+        }
+        return hashed(all.toString())
+    }
+
+    // leave such a file, and a good copy for repair. the app does not notice until it is restarted.
+    // again: the anchor stays, as when somebody puts that file there after it was replaced once.
+    // otherwise there is none, since the earlier version made none.
+    private fun leavePlain(ctx: Context, days: Long, again: Boolean) {
+        val file = stateFile(ctx)
+        keepGood(ctx)
+        file.writeBytes(plain(file.readBytes(), days))
+        if (!again) check(anchorFile(ctx).delete()) { "there was no anchor" }
+    }
+
+    // leave what there is if the app dies while it replaces such a file with an encrypted one, before
+    // that has got its name (LAND), or after, and before only that counts (PIN). a start cannot be
+    // made to die there, so this is put together by hand.
+    private fun interrupted(ctx: Context, before: Step) {
+        val file = stateFile(ctx)
+        keepGood(ctx)
+        val encrypted = file.readBytes()
+        val old = plain(encrypted, 0)
+        Anchor(ctx.dataDir).expect(listOf(sha256(old), sha256(encrypted)))
+        when (before) {
+            Step.LAND -> file.writeBytes(old)
+            Step.PIN -> {}
+            else -> throw IllegalArgumentException("nothing to tell apart: $before")
+        }
+    }
+
+    // let a client's token end that many ms from now, and save that.
+    private fun expire(ctx: Context, id: String, ms: Long) {
+        val expires = System.currentTimeMillis() + ms
+        Access.exclusive {
+            Storage.take(ctx, { false }) { s ->
+                s.copy(clients = s.clients.map { if (it.id == id) it.copy(expires = expires) else it })
+            }
+        }
+        Storage.save(ctx)
+    }
+
+    // offer an approval whose new file is written, and expected by the anchor, but never gets its
+    // place. how: "overruled", it is withdrawn before that; "unnamed", the rename fails; "unrestored",
+    // and the anchor cannot be put back either; "unsynced", the anchor is renamed but not synced;
+    // "overruled_unread", "unnamed_unread": the file in place cannot be read just then. then
+    // save again, with nothing changed. "given": how the offer ended. "before", "after": how many
+    // contents the anchor has before and after that save. "counts": whether the abandoned one is
+    // among them then. it is kept for put_file_back.
+    private fun abandoned(ctx: Context, id: String, target: String, how: String): JSONObject {
+        check(how in listOf("overruled", "unnamed", "unrestored", "unsynced", "overruled_unread", "unnamed_unread")) {
+            "unknown way: $how"
+        }
+        val answer = Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, true, { true }) }
+        val approval = checkNotNull(answer.approval) { "that is no offer" }
+        val faulty = FaultyStorage(ctx, fails = { step, number ->
+            when (how) {
+                "unnamed" -> step == Step.LAND
+                "unrestored" -> step == Step.LAND || (step == Step.EXPECT && number == 2)
+                "unsynced" -> step == Step.ANCHOR_SYNC
+                "overruled_unread" -> step == Step.READ
+                "unnamed_unread" -> step == Step.LAND || step == Step.READ
+                else -> false
+            }
+        }) { step ->
+            if (step == Step.PREPARE) File(ctx.filesDir, "${StateFile.NAME}.new").copyTo(kept(ctx), overwrite = true)
+            if (step == Step.EXPECT && how.startsWith("overruled")) Storage.withdraw(approval)
+        }
+        val given = try { Storage.give(faulty, approval).name } catch (_: Storage.NotSaved) { "FAILED" }
+        Storage.dismissFailures()
+        val prints = { synchronized(checkNotNull(static(Storage::class.java, "saving"))) { Anchor(ctx.dataDir).read().orEmpty() } }
+        val before = prints()
+        Storage.save(ctx)
+        val after = prints()
+        return JSONObject().put("given", given).put("before", before.size).put("after", after.size)
+            .put("counts", sha256(kept(ctx).readBytes()) in after)
+    }
+
+    // read the file as a start does, when the anchor has only that one, but its directory cannot be
+    // synced. a start cannot be given a faulty disk, so this calls what it calls, and then again as
+    // it should be. empty: with other directories, where nothing was saved yet but for the rest of a
+    // first save by an earlier version. "always", "once": whether the file counts as safe if the sync
+    // fails each time, or only the first. "control": if it works. "rest": whether that file is there.
+    private fun startUnsynced(ctx: Context, empty: Boolean): JSONObject {
+        val place = File(ctx.cacheDir, "test-empty")
+        place.deleteRecursively()
+        val base = if (empty) Elsewhere(ctx, place) else ctx
+        val rest = File(base.filesDir, "${StateFile.NAME}.new")
+        if (empty) rest.writeText("{\"clients\":[{\"t\":\"plain\"}]}")
+        val find = Storage::class.java.getDeclaredMethod("find", Context::class.java).apply { isAccessible = true }
+        val start = { fails: (Step, Int) -> Boolean ->
+            find.invoke(Storage, FaultyStorage(base, fails))
+            static(Storage::class.java, "synced") == true
+        }
+        // reading the journal again makes other objects of it, which nobody would ever mark as done.
+        val filed = Storage::class.java.getDeclaredField("filed").apply { isAccessible = true }
+        return synchronized(checkNotNull(static(Storage::class.java, "saving"))) {
+            val journal = filed.get(null)
+            try {
+                JSONObject().put("control", start { _, _ -> false })
+                    .put("always", start { step, _ -> step == Step.ANCHOR_SYNC })
+                    .put("once", start { step, number -> step == Step.ANCHOR_SYNC && number == 1 })
+                    .put("rest", empty && rest.exists())
+            } finally {
+                find.invoke(Storage, ctx)
+                filed.set(null, journal)
+                place.deleteRecursively()
+            }
+        }
+    }
+
+    // the same app, with its files in another directory.
+    private class Elsewhere(base: Context, private val dir: File) : ContextWrapper(base) {
+        override fun getApplicationContext(): Context = this
+        override fun getDataDir(): File = dir
+        override fun getFilesDir(): File = File(dir, "files").apply { mkdirs() }
+    }
+
+    // leave what there is if the clock was that far ahead when the app ran last, and was set back
+    // since, or, without a number, a damaged file. the app does not notice until it is restarted.
+    private fun clockSeen(ctx: Context, ahead: Long?) {
+        val file = StateFile(ctx.dataDir, WallClock.NAME)
+        file.prepare(if (ahead == null) "damaged".toByteArray() else WallClock.encode(System.currentTimeMillis() + ahead))
+        file.land()
+        file.sync()
+    }
+
+    // copy something as a token is, for so long, and then, if given, something else as an address
+    // is, or as another app would copy it (foreign). replayed: that app has put the marks of the
+    // first copy on its own. "sensitive": as android has it right after the first. the app has to be
+    // in front.
+    private fun copySecret(ctx: Context, ms: Long, then: String, foreign: String, replayed: Boolean): JSONObject {
+        val main = Handler(Looper.getMainLooper())
+        val copy = FutureTask(Callable {
+            Clipboard.copySecret(ctx, "test-secret", ms)
+            val clipboard = ctx.getSystemService(ClipboardManager::class.java)
+            val marks = clipboard.primaryClipDescription?.extras
+            val sensitive = marks?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+            if (then.isNotEmpty()) Clipboard.copy(ctx, then)
+            if (foreign.isNotEmpty()) {
+                val clip = ClipData.newPlainText("", foreign)
+                if (replayed) clip.description.extras = checkNotNull(marks) { "there were no marks" }
+                clipboard.setPrimaryClip(clip)
+            }
+            sensitive
+        })
+        main.post(copy)
+        return JSONObject().put("sensitive", copy.get(WAIT_S, TimeUnit.SECONDS))
+    }
+
+    // the same content, encrypted and with a hash that is right, but with one more rule, the
+    // opposite of one that is there, which has the id of that rule or is about the same thing; or
+    // with one more client, which has the id of another; or a client does not say when it expires, or
+    // whether it has ended.
+    private fun ambiguous(content: ByteArray, how: String): ByteArray {
+        val all = Storage.contents(content).all
+        if (how == "no_expiry" || how == "no_ended") {
+            all.getJSONArray("clients").getJSONObject(0).remove(if (how == "no_expiry") "expires" else "ended")
+        } else if (how == "same_client") {
             val clients = all.getJSONArray("clients")
             clients.put(JSONObject(clients.getJSONObject(0).toString()).put("t", "other"))
         } else {
@@ -986,15 +1475,17 @@ class TestHooks : BroadcastReceiver() {
             val other = JSONObject(rule.toString()).put("allow", !rule.getBoolean("allow"))
             list.put(if (how == "same_id") other.put("target", "other.app") else other.put("id", "other"))
         }
-        val json = all.toString()
-        val hash = MessageDigest.getInstance("SHA-256").digest(json.toByteArray(Charsets.UTF_8))
-        return (hash.joinToString("") { "%02x".format(it) } + "\n" + json).toByteArray(Charsets.UTF_8)
+        return Storage.pack(all)
     }
 
-    // put the good copy back, without files in the old format, which the app would leave there.
+    // put the good copy back, and its anchor if it had one, without files in the old format, which
+    // the app would leave there.
     private fun repair(ctx: Context) {
         for (name in OLD) check(ctx.deleteSharedPreferences(name)) { "could not delete $name" }
         check(backup(ctx).renameTo(stateFile(ctx))) { "nothing to repair" }
+        val anchor = anchorFile(ctx)
+        val good = anchorBackup(ctx)
+        check(if (good.exists()) good.renameTo(anchor) else !anchor.exists() || anchor.delete()) { "no good anchor" }
     }
 
     // revoke a client, or all, while a step of saving fails, every time. then, if `other`
@@ -1056,7 +1547,7 @@ class TestHooks : BroadcastReceiver() {
         var later: Permissions.Answer? = null
         val slow = FaultyStorage(ctx, { _, _ -> false }) { step ->
             if (later == null && step == during) later = Access.exclusive {
-                Permissions.remember(ctx, id, ActionClass.LAUNCH, denied, false)
+                Permissions.remember(ctx, id, ActionClass.LAUNCH, denied, false, { true })
             }
         }
         if (again) {
@@ -1079,7 +1570,7 @@ class TestHooks : BroadcastReceiver() {
         var denial: Permissions.Answer? = null
         val faulty = FaultyStorage(ctx, { step, _ -> breaks && denial != null && step == Step.PREPARE }) { step ->
             if (denial == null && step == during) denial = onOwnThread {
-                Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false) }
+                Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false, { true }) }
             }
         }
         val allowed = try {
@@ -1098,7 +1589,7 @@ class TestHooks : BroadcastReceiver() {
     // rename, and was not in force before it. the rest is as for deniedMeanwhile.
     private fun deniedAtRename(ctx: Context, id: String, target: String, breaks: Boolean): JSONObject {
         val denying = FutureTask(Callable {
-            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false) }
+            Access.exclusive { Permissions.remember(ctx, id, ActionClass.LAUNCH, target, false, { true }) }
         })
         val thread = Thread(denying)
         var reached = false
@@ -1543,29 +2034,35 @@ class TestHooks : BroadcastReceiver() {
         override fun close() = real.close()
     }
 
-    // revoke one client while another pairs, many times over. "back": revoked clients
-    // that are valid again; "lost": paired clients that are not.
-    private fun racePair(ctx: Context): JSONObject {
-        var back = 0
-        var lost = 0
-        repeat(RACES) {
-            val victim = mint(ctx, "victim")
-            val code = TokenStore.startPairing(ctx, System.currentTimeMillis())
-            val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }
-            val start = CyclicBarrier(2)
-            val pairing = FutureTask(Callable {
-                start.await()
-                TokenStore.redeem(permit, ctx, code, System.currentTimeMillis(), "racer")
-            })
-            Thread(pairing).start()
-            start.await()
-            TokenStore.revoke(ctx, victim.id)
-            val paired = checkNotNull(pairing.get(WAIT_S, TimeUnit.SECONDS)) { "did not pair" }
-            if (TokenStore.verify(ctx, victim.token)) back++
-            if (!TokenStore.verify(ctx, paired.token)) lost++
-            TokenStore.revoke(ctx, paired.id)
-        }
-        return JSONObject().put("races", RACES).put("back", back).put("lost", lost)
+    // Interleave after preparation but before the locked check and rename.
+    private fun racePair(ctx: Context, during: String): JSONObject {
+        val victim = mint(ctx, "victim")
+        val code = startPairing(ctx, System.currentTimeMillis())
+        val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP))
+        var reached = false
+        var newer: String? = null
+        val disk = FaultyStorage(ctx, { _, _ -> false }, then = { step ->
+            if (step == Step.PREPARE && !reached) {
+                reached = true
+                when (during) {
+                    "client" -> check(TokenStore.drop(ctx, victim.id))
+                    "surface" -> offAndOn(ctx, "mcp")
+                    "new" -> newer = startPairing(ctx, System.currentTimeMillis())
+                    else -> error("unknown transition")
+                }
+            }
+        })
+        val paired = try {
+            TokenStore.redeem(permit, disk, code, System.currentTimeMillis(), "racer")
+        } catch (_: Access.Revoked) { null }
+        check(reached)
+        val next = newer?.let { TokenStore.redeem(permit, ctx, it, System.currentTimeMillis(), "next") }
+        val result = JSONObject().put("paired", paired != null).put("newer", next != null)
+            .put("victim", TokenStore.verify(ctx, victim.token))
+            .put("failures", Storage.failures().size)
+        TokenStore.revoke(ctx, victim.id)
+        for (r in listOfNotNull(paired, next)) TokenStore.revoke(ctx, r.id)
+        return result
     }
 
     // the same without luck: for each kind of change to the token list, whether it
@@ -1601,10 +2098,14 @@ class TestHooks : BroadcastReceiver() {
 
     // a manifest receiver is a new object for each broadcast; the state is not.
     private companion object {
+        const val HOUR_MS = 60 * 60_000L
+        const val DAY_MS = 24 * HOUR_MS
+        const val ADMITTED_BY_MS = 15_000L  // the prompt has to be found and answered in that time
         const val HOLD_MAX_S = 30L
         const val BLOCK_MAX_S = 180L  // the suite goes through the ui meanwhile, which is slow
         const val WAIT_S = 5L
         const val SETTLE_MS = 300L
+        const val RUNS_OUT_MS = 2_000L
         // longer than a tap and Defaults.GESTURE_MARGIN_MS, shorter than what android puts up with.
         const val MAIN_BUSY_MAX_MS = 4_500L
         const val RACES = 50

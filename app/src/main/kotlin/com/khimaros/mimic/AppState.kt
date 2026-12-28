@@ -69,6 +69,8 @@ object AppState {
         ctx: Context, kind: String, vararg fields: Pair<String, Any>, edit: SharedPreferences.Editor.() -> Unit = {},
     ) {
         check(Access.held()) { "a switch needs the access lock" }
+        if (kind == "require_approval" || kind == "bind_address") Access.trustChanged()
+        if (kind != "surface") TokenStore.cancelPairing()
         val made = AuditLog.change(kind, *fields)
         val open = unlogged(ctx).filterNot { it.done } + made
         val editor = prefs(ctx).edit()

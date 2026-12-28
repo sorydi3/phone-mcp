@@ -18,7 +18,8 @@ import java.security.MessageDigest
 //
 // the disk has all of it in one file, which is only ever replaced as a whole (StateFile).
 // so a restart finds one state that was saved, never a mix of two, and a save that fails
-// leaves the last one as it was: there is nothing to put back.
+// leaves the last one as it was: there is nothing to put back. which file counts is kept apart
+// from it (Anchor), so that an older one cannot take its place.
 //
 // what is in force changes under Access's lock. the disk is slow and the main thread takes
 // that lock, so neither the lock nor the main thread may be held up by reading, writing, or
@@ -40,19 +41,25 @@ object Storage {
     // covers its subject (see Permissions.Rule.overrules). again: whether it still makes
     // sense to try it later. text tells the user what did not happen. fits: whether it can
     // be made on top of a state, which may be another than when it was announced (see
-    // tryGive). if not, it fails.
+    // tryGive). if not, it fails. stands: whether what it was based on still holds, such as the token
+    // of the request that it came from. it is asked with Access's lock held, up to the rename that
+    // makes the change, also when that is tried again later. once it says no the offer is dropped for
+    // good, like one that was overruled. saved: what to do once it is in force and safe on disk, and
+    // only then. it comes before anything else is saved. neither of the two may wait or throw.
     class Offer(
         val client: String,
         val subject: String,
         val again: Boolean,
         val text: (Context) -> String,
         val fits: (State) -> Boolean = { true },
+        val stands: () -> Boolean = { true },
+        val saved: () -> Unit = {},
         val change: (State) -> State,
     )
 
     // what is wrong with the copy on disk.
     enum class Problem {
-        UNREADABLE,  // it is damaged, or could not be read, so no client is let in
+        UNREADABLE,  // it is damaged, not the last one, or could not be read, so no client is let in
         OLD_FORMAT,  // there is none, but there is one in the old format: no client is let in
         NOT_SAVED,   // something in force is not in it, or a power loss could undo it
     }
@@ -63,12 +70,14 @@ object Storage {
     enum class Given {
         SAVED,
         UNSYNCED,   // in force, and a restart finds it, but a power loss could undo it
-        OVERRULED,  // a later change came first, so it is not in force
+        OVERRULED,  // a later change came first, or it does not stand any more, so it is not in force
     }
 
-    private const val VERSION = 1
+    private const val VERSION = 2
+    private const val PLAIN_VERSION = 1  // not encrypted, and its tokens had no end: see Contents
     private const val DIGEST_CHARS = 64  // sha-256 in hex
     private const val KEY_JOURNAL = "journal"
+    private const val KEY_SEALED = "sealed"
     private val EMPTY = State(emptyList(), emptyMap(), Blocklist.Edits())
 
     // the preference files that had the clients and their rules before there was StateFile.
@@ -92,15 +101,26 @@ object Storage {
     // used only with Access's lock.
     private val owed = LinkedHashSet<AuditLog.Change>()
 
-    // held by whoever uses the disk. take it before Access's lock, never after. the five
+    // held by whoever uses the disk. take it before Access's lock, never after. the seven
     // below are used only with it, but anyone may read `problem`.
     private val saving = Any()
 
-    // what the file holds (nothing, if there is none yet), or null if that is not known.
+    // what the file holds (nothing, if there is none yet), or null if that is not known, or if it
+    // is in plain text and so has to be replaced in any case.
     private var onDisk: State? = null
 
-    // whether it would survive a power loss.
+    // the file is of PLAIN_VERSION.
+    private var plain = false
+
+    // whether it would survive a power loss, and is the only one that counts, for good: the anchor on
+    // disk has its print and no other (see Anchor). false as soon as that may have changed.
     private var synced = false
+
+    // the prints of what may be in the file now, or after a power loss, and may count then. never
+    // that of a file that was refused: it must not count just because the user starts over. it gets
+    // longer only if a new file is in place and its directory cannot be synced: then each of them
+    // may come back. what never got there is not in it (see giveUp).
+    private var possible = emptyList<String>()
 
     // the journal as it is in the file. it gets there with the state it led to, in one write, so
     // a crash cannot leave one without the other: the next start puts what is missing into the
@@ -137,13 +157,24 @@ object Storage {
         if (loaded()) return
         requireWorker()
         val first = synchronized(saving) {
-            if (loaded()) false else { AppState.recover(ctx); read(ctx); note(); true }
+            // the clock first: whether a token still works depends on it.
+            if (loaded()) false else { WallClock.load(ctx); AppState.recover(ctx); read(ctx); note(); true }
         }
         if (!first) return
+        if (synchronized(saving) { plain }) encryptPlain(ctx)
         AuditLog.started(ctx, state(ctx).clients.size)
         forgetSoon(ctx)
         onChanged?.invoke()
         if (problem != null) MimicService.instance?.tellStorageProblem()
+    }
+
+    // a version of the app before Vault has left its file. its clients are in force by now, each with
+    // an end, and are saved again right away, so that their tokens are no longer there in plain
+    // text. if that fails, it is a change that is not saved, like any other: the user is told, any
+    // later save does it too, and the next start comes to the same ends.
+    private fun encryptPlain(ctx: Context) {
+        if (state(ctx).clients.isNotEmpty()) tell(ctx, R.string.dated_toast)
+        try { save(ctx) } catch (_: NotSaved) {}
     }
 
     // hand something to the audit log after all that the journals had, also while another thread
@@ -179,6 +210,8 @@ object Storage {
         waiting.removeAll(replaces)
         failed.removeAll(replaces)
         inForce = next
+        Access.trustChanged()
+        TokenStore.cancelPairing()
         val changes = AuditLog.changes(before, next)
         journal = unlogged() + changes
         owed.addAll(changes)
@@ -202,11 +235,18 @@ object Storage {
     // announce a change that gives access. nothing is given until give. that must follow, or
     // withdraw.
     fun offer(offer: Offer): Offer = Access.exclusive {
+        TokenStore.cancelPairing()
+        enqueue(offer)
+    }
+
+    // Redemption consumed its own code. It must keep the epoch it just captured.
+    fun enqueue(offer: Offer): Offer {
+        check(Access.held())
         val same = { o: Offer -> o.client == offer.client && o.subject == offer.subject }
         waiting.removeAll(same)
         failed.removeAll(same)
         waiting.add(offer)
-        offer
+        return offer
     }
 
     // drop an offer that was not given. it did not fail, so it is not listed as that, and
@@ -222,7 +262,7 @@ object Storage {
     fun give(ctx: Context, offer: Offer): Given {
         requireWorker()
         val given = try {
-            synchronized(saving) { tryGive(ctx, offer).also { note() } }
+            synchronized(saving) { tryGive(ctx, offer).also { if (it == Given.SAVED) offer.saved() }.also { note() } }
         } catch (e: Throwable) {
             fail(offer)
             throw e
@@ -236,9 +276,13 @@ object Storage {
     // a toast needs neither the ui nor the accessibility service: a client may have paired
     // over http without either.
     private fun tellUnsynced(ctx: Context) {
-        val app = ctx.applicationContext
-        Handler(Looper.getMainLooper()).post { Toast.makeText(app, R.string.not_synced_toast, Toast.LENGTH_LONG).show() }
+        tell(ctx, R.string.not_synced_toast)
         (ctx as? StateFile.Source)?.toldUnsynced()
+    }
+
+    private fun tell(ctx: Context, text: Int) {
+        val app = ctx.applicationContext
+        Handler(Looper.getMainLooper()).post { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
     }
 
     // null if it could not be saved. call with `saving` held.
@@ -261,18 +305,19 @@ object Storage {
     // the access in the file, and puts it in force, and in the log.
     private fun tryGive(ctx: Context, offer: Offer): Given? {
         while (true) {
-            val (base, open) = Access.exclusive { if (offer in waiting) Pair(state(ctx), unlogged()) else null }
+            val (base, open) = Access.exclusive { if (wanted(offer)) Pair(state(ctx), unlogged()) else null }
                 ?: return Given.OVERRULED
             if (!offer.fits(base)) return if (fail(offer)) null else Given.OVERRULED
             val next = offer.change(base)
             val changes = AuditLog.changes(base, next)
-            val written = write(ctx, next, open + changes) { offer in waiting && state(ctx) == base }
+            val written = write(ctx, next, open + changes) { wanted(offer) && state(ctx) == base }
             if (written == Written.DROPPED) continue
             if (written == Written.FAILED) return if (fail(offer)) null else Given.OVERRULED
             val made = Access.exclusive {
                 unreadable = false  // the file has been replaced
                 val wanted = waiting.remove(offer)
                 if (wanted) inForce = offer.change(state(ctx))
+                if (wanted) Access.trustChanged()
                 if (wanted) journal = unlogged() + changes
                 owed.addAll(changes)
                 if (wanted) AuditLog.changed(ctx, changes) else for (c in changes) c.done = true
@@ -285,8 +330,15 @@ object Storage {
         }
     }
 
+    // whether an offer is still to be made. one that does not stand is dropped here, and does not come
+    // back if it would stand again. call with Access's lock held.
+    private fun wanted(offer: Offer): Boolean {
+        if (offer in waiting && !offer.stands()) waiting.remove(offer)
+        return offer in waiting
+    }
+
     // false if the offer was overruled: then it is of no interest that it failed.
-    private fun fail(offer: Offer): Boolean = Access.exclusive { waiting.remove(offer) && failed.add(offer) }
+    private fun fail(offer: Offer): Boolean = Access.exclusive { wanted(offer) && waiting.remove(offer) && failed.add(offer) }
 
     // try again to read what could not be read, to save what could not be saved, and to
     // make the changes that failed. one that makes no sense later stays listed until it is
@@ -362,18 +414,47 @@ object Storage {
     // what is in force falls between them. if only the last step fails, the file has been
     // replaced, and a restart finds the new state: it counts as such, but is not safe from
     // a power loss. open: the journal that goes with the state, taken in the same moment.
+    //
+    // the anchor has to follow. if the app dies
+    //   before expect is done: the old file is there, and counts. so it does if expect fails.
+    //   between that and the rename: the old file is there, and still counts.
+    //   between the rename and pin: either is there, and both count. the next start pins it.
+    //   after pin: only the new one counts.
+    // a change is not reported as saved before pin, so what was reported cannot be undone by
+    // putting an older file back, and no crash leaves a file that does not count. the journal is in
+    // the file, so it counts, or does not, together with its state.
+    //
+    // from expect on the anchor may have a content that never gets into the file, also if expect
+    // fails halfway. so nothing is synced then until either the new file is pinned, or the anchor is
+    // as it was (see giveUp): or the next save would find nothing to do, and leave it there.
     private fun write(ctx: Context, state: State, open: List<AuditLog.Change>, wanted: () -> Boolean): Written {
         val file = file(ctx)
-        try {
-            file.prepare(encode(state, open))
-            val landed = Access.exclusive { wanted().also { if (it) file.land() } }
-            if (!landed) return Written.DROPPED
+        val content = try {
+            encode(state, open).also { file.prepare(it) }
         } catch (_: Exception) {
             return Written.FAILED
         }
+        val print = printOf(content)
+        val before = possible
+        val safe = synced
+        synced = false
+        possible = before + print
+        // true from just before the rename on, however that ends.
+        var renaming = false
+        val landed = try {
+            anchor(ctx).expect(possible)
+            Access.exclusive { wanted().also { if (it) { renaming = true; file.land() } } }
+        } catch (_: Exception) {
+            null
+        }
+        if (landed != true) {
+            giveUp(ctx, file, print, before, safe, renaming)
+            return if (landed == null) Written.FAILED else Written.DROPPED
+        }
         onDisk = state
+        plain = false
         filed = open
-        synced = sync(file)
+        synced = sync(file) && pin(ctx, print)
         if (synced) tellGone(open)
         // the user has started over. until that is safe the old files stay, so that they are
         // still reported if it is lost.
@@ -382,6 +463,28 @@ object Storage {
             oldFormat = false
         }
         return Written.LANDED
+    }
+
+    // the new content did not get into the file, so it must not count: it may give access that the
+    // user was told is not given, or has denied since. the anchor goes back to what it had before,
+    // which is only the file in place if that was safe. if this fails, nothing is synced, and the next
+    // save, also of the same state, writes a new file and pins that.
+    //
+    // only the rename could have put it in place. if that was never tried (the offer was overruled, or
+    // the anchor could not be written), it is out of `possible` without a look at the file, which may
+    // not be readable just now. if it was tried (renaming), its error may not say what the disk has
+    // done, so the file is looked at: if the content is there after all, or nobody can tell, it stays,
+    // or a file that is in place might not count. the next save that works sorts that out.
+    private fun giveUp(
+        ctx: Context, file: StateFile, print: String, before: List<String>, safe: Boolean, renaming: Boolean,
+    ) {
+        if (renaming) {
+            val there = try { printOf(file.read()) } catch (_: Exception) { return }
+            if (there == print) return
+        }
+        possible = before
+        file.discard()
+        synced = try { anchor(ctx).expect(before); safe } catch (_: Exception) { false }
     }
 
     // tried once, and it does not matter if it fails: the new file is there by now, so what
@@ -399,6 +502,26 @@ object Storage {
 
     private fun sync(file: StateFile): Boolean = try { file.sync(); true } catch (_: Exception) { false }
 
+    // from here on only the file with that print counts. call only once it is safe: a power loss
+    // that brought back another one would leave nobody in. as it is safe, no older one can come back,
+    // so none has to count in the next save either, even if this fails: then the anchor on disk still
+    // has them, until that save.
+    private fun pin(ctx: Context, print: String): Boolean {
+        possible = listOf(print)
+        return try { anchor(ctx).pin(print); true } catch (_: Exception) { false }
+    }
+
+    // when the app starts: whether only the file with that print counts, for good. that the anchor
+    // says so is not enough. its last change may have been renamed, but not synced, and then a power
+    // loss would bring back the one before it, which may have an older file. so it is synced here, or
+    // else made again.
+    private fun settle(ctx: Context, anchored: List<String>?, print: String): Boolean {
+        val only = anchored == listOf(print)
+        return only && syncAnchor(ctx) || pin(ctx, print)
+    }
+
+    private fun syncAnchor(ctx: Context): Boolean = try { anchor(ctx).sync(); true } catch (_: Exception) { false }
+
     // put what is on disk in force. call with `saving` held. if it cannot be read, nobody is
     // let in. false then.
     private fun read(ctx: Context): Boolean {
@@ -412,8 +535,19 @@ object Storage {
             // unless the user has changed something since it could not be read.
             if (inForce == null || unreadable) {
                 inForce = found ?: EMPTY
+                if (unreadable && found != null) {
+                    Access.trustChanged()
+                    TokenStore.cancelPairing()
+                }
                 unreadable = found == null
                 if (found != null) TokenStore.reserve(found.clients)
+                // that their tokens have an end now is a change, and is saved and logged like one.
+                if (found != null && plain) {
+                    val dated = AuditLog.dated(found.clients)
+                    journal = unlogged() + dated
+                    owed.addAll(dated)
+                    AuditLog.changed(ctx, dated)
+                }
             }
         }
         return !unreadable
@@ -422,21 +556,41 @@ object Storage {
     // once there is a file, only that counts, readable or not. if there is none, there are no
     // clients yet, unless there are old files: those are not imported, and that is for the
     // user to know and not to be passed over, so it throws as for a damaged file.
+    //
+    // once there is an anchor, only what it has counts: neither an older file, nor one in plain text
+    // unless its replacement was interrupted, nor that the file is gone. there is none only until the
+    // first start of a version that knows of it. what is there then can only be in plain text, or
+    // nothing: an encrypted file without an anchor has lost it.
     private fun find(ctx: Context): State {
         val file = file(ctx)
         oldFormat = false
+        plain = false
+        possible = emptyList()  // in case the anchor cannot be read
+        val anchored = anchor(ctx).read()
+        possible = anchored ?: emptyList()
         val content = file.read()
+        val print = printOf(content)
+        check(anchored == null || print in anchored) { "not what was saved last" }
         if (content != null) {
-            val state = decode(content)
-            filed = decodeJournal(content)
-            onDisk = state
-            synced = sync(file)
+            val found = contents(content)
+            check(anchored != null || found.plain) { "the anchor is gone" }
+            val state = decode(found)
+            filed = decodeJournal(found)
+            plain = found.plain
+            onDisk = if (plain) null else state
+            possible = anchored ?: listOf(print)
+            // one in plain text is about to be replaced (see encryptPlain), and that pins the new one.
+            synced = !plain && sync(file) && settle(ctx, anchored, print)
             return state
         }
+        possible = anchored ?: listOf(print)
         oldFormat = hasOldFiles(ctx)
         check(!oldFormat) { "only data in the old format" }
+        // an earlier version may have died in its first save, and left tokens there in plain text. it
+        // never counts, and nothing else would replace it before there is something to save.
+        file.discard()
         onDisk = EMPTY
-        synced = true
+        synced = settle(ctx, anchored, print)
         return EMPTY
     }
 
@@ -452,39 +606,64 @@ object Storage {
     private fun file(ctx: Context): StateFile =
         (ctx as? StateFile.Source)?.stateFile ?: StateFile(ctx.applicationContext.filesDir)
 
-    // a line with the sha-256 of the rest, and then json. the hash is not a secret: it is
-    // there to notice damage that is still json, such as a denial that is gone.
+    private fun anchor(ctx: Context): Anchor =
+        (ctx as? StateFile.Source)?.anchor ?: Anchor(ctx.applicationContext.dataDir)
+
+    // stands for a content of the file, or for there being none, in the anchor. no two saves have the
+    // same one, not even of the same state: each is encrypted with another iv.
+    private fun printOf(content: ByteArray?): String = if (content == null) Anchor.NONE else digest(content)
+
+    // what a file has in it, decrypted. plain: it was not encrypted, and its clients do not say when
+    // they expire, since an earlier version of the app has written it. such a file is read, or
+    // everyone would have to pair again, but none is ever written (see encryptPlain), and none
+    // counts any more once an encrypted one was saved (see find).
+    internal class Contents(val all: JSONObject, val plain: Boolean)
+
     private fun encode(state: State, open: List<AuditLog.Change>): ByteArray {
         val rules = JSONObject()
         for ((id, list) in state.rules) rules.put(id, Permissions.encode(list))
-        val json = JSONObject().put("version", VERSION)
+        return pack(JSONObject()
             .put("clients", TokenStore.encode(state.clients)).put("rules", rules)
             .put(Blocklist.KEY, Blocklist.encode(state.blocks))
-            .put(KEY_JOURNAL, AuditLog.encode(open))
-            .toString().toByteArray(Charsets.UTF_8)
+            .put(KEY_JOURNAL, AuditLog.encode(open)))
+    }
+
+    // a line with the sha-256 of the rest, and then json, which has all that was given, encrypted.
+    // the hash is not a secret: it tells damage from a key that is lost. only if the file is not
+    // one that can still be read may a new key take the place of one that does not work.
+    internal fun pack(all: JSONObject): ByteArray {
+        val sealed = Vault.seal(all.toString().toByteArray(Charsets.UTF_8), replace = onDisk == null)
+        val json = JSONObject().put("version", VERSION).put(KEY_SEALED, sealed).toString().toByteArray(Charsets.UTF_8)
         return (digest(json) + "\n").toByteArray(Charsets.UTF_8) + json
     }
 
-    // throws if the content is not exactly what encode made, or its clients or rules are
-    // ambiguous.
-    private fun decode(content: ByteArray): State {
+    // the reverse. throws if the content is not exactly what pack made, or if it cannot be decrypted.
+    internal fun contents(content: ByteArray): Contents {
         check(content.size > DIGEST_CHARS && content[DIGEST_CHARS] == '\n'.code.toByte()) { "cut short" }
         val json = content.copyOfRange(DIGEST_CHARS + 1, content.size)
         check(String(content, 0, DIGEST_CHARS, Charsets.UTF_8) == digest(json)) { "damaged" }
-        val all = JSONObject(String(json, Charsets.UTF_8))
-        check(all.getInt("version") == VERSION) { "unknown version" }
+        val outer = JSONObject(String(json, Charsets.UTF_8))
+        val version = outer.getInt("version")
+        if (version == PLAIN_VERSION) return Contents(outer, plain = true)
+        check(version == VERSION) { "unknown version" }
+        val opened = Vault.open(outer.getJSONObject(KEY_SEALED))
+        return Contents(JSONObject(String(opened, Charsets.UTF_8)), plain = false)
+    }
+
+    // throws if it is not what encode made, or its clients or rules are ambiguous.
+    private fun decode(contents: Contents): State {
+        val all = contents.all
         val saved = all.getJSONObject("rules")
         val rules = saved.keys().asSequence().associateWith { Permissions.decode(saved.getJSONArray(it)) }
         Permissions.requireDistinct(rules)
-        val clients = TokenStore.decode(all.getJSONArray("clients"))
+        val clients = TokenStore.decode(all.getJSONArray("clients"), dated = !contents.plain)
         TokenStore.requireDistinct(clients)
         return State(clients, rules, Blocklist.decode(all))
     }
 
-    // only for content that decode has accepted. a file from before there was a journal has none.
-    private fun decodeJournal(content: ByteArray): List<AuditLog.Change> {
-        val json = String(content, DIGEST_CHARS + 1, content.size - DIGEST_CHARS - 1, Charsets.UTF_8)
-        val all = JSONObject(json)
+    // only for contents that decode has accepted. a file from before there was a journal has none.
+    private fun decodeJournal(contents: Contents): List<AuditLog.Change> {
+        val all = contents.all
         return if (all.has(KEY_JOURNAL)) AuditLog.decode(all.getJSONArray(KEY_JOURNAL)) else emptyList()
     }
 

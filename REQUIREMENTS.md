@@ -114,6 +114,9 @@ that local server require.
   nothing afterwards: it uses no pairing code or attempt, gets no token, leaves no
   remembered approval, and starts no command. this holds for each surface on its own,
   while the others stay on, and switching it back on does not revive the request.
+  Listener retirement, bind changes, the kill switch and any actual surface change
+  in either direction invalidate the device-wide pairing code and pending redemptions.
+  An unrelated surface switch leaves an otherwise valid approval pending.
 - R3.1d no client can keep the server from answering others by being slow or eager: the time to
   read a request and to send a response, the requests served and waiting, and the rate and the
   requests in progress of each client are limited, and whoever is over a limit is told so (408,
@@ -152,9 +155,31 @@ that local server require.
     including http -- for a freshly minted token. the code is valid only inside an
     open window and only once; outside a window every code is rejected.
   - **legacy token**: for clients that cannot run the handshake (mcp config and
-    the like), the app can reveal a long-lived token to paste in by hand.
+    the like), the app can reveal a token to paste in by hand.
+- R4.3a every token expires 30 days after it was made. an expired one is refused on every surface,
+  and that is in the audit log. the ui shows each client's end, and a client can ask for its own.
+  only the user can renew a token, at the device. that does not bring back a request whose token ran
+  out while it was in progress. setting the clock back by more than a day does not
+  make one last: while the clock is that far behind the latest time that the app has seen, also before a
+  restart, no token works, for new requests and for those in progress. that ends when the clock is right
+  again, or when the user says at the device, asked for just that, that it is right now: all tokens end
+  then, for good, whatever the clock says later, until the user renews them. meanwhile clients are neither
+  added nor renewed, and pairing cannot decide it. a renewal begun before that decision does not count
+  after it. accepting the clock also closes any pairing window. repeated short process
+  restarts must not reset elapsed time or multiply the rollback allowance. a pending
+  approval must still have its original live surface, listener, token, clock era and
+  policy at the file rename, including on retry. tokens from a version without an end
+  get one, counted from when they were made, and
+  the user is told.
 - R4.4 tokens are stored only in app-private storage (unreadable by other apps
-  without root) and compared in constant time against every issued token.
+  without root) and compared in constant time against every issued token. they are encrypted there
+  with a key that does not leave the android keystore, and never saved otherwise. if the key is lost
+  R8.8 applies. a file that an earlier version has left in plain text is replaced at the first start.
+  that happens once: a plain file that turns up later is refused, as in R8.8.
+- R4.4a R8.8 also applies to saved clients that are not the ones saved last, so putting back an older file
+  does not undo a revocation that was reported as saved. a crash at any point while saving leaves
+  a state that is accepted. once a save is reported as done, no other content is accepted: neither an
+  older one, nor one of a change that failed or was overruled, also after a power loss. this does not hold against whoever can write all of the app's private data.
 - R4.5 the user can revoke a specific client, or all of them, from the app; a
   revoked client is rejected immediately while the rest keep working. that includes
   its requests in progress: none of them starts a command, leaves a grant, or begins a
@@ -163,6 +188,13 @@ that local server require.
   cannot be undone. minting a token outside pairing (the legacy token) and all
   revocation are gui-only, so they require physical access to the device -- a remote
   client cannot mint extra tokens or revoke peers.
+  Revoking one or all clients, changing approval settings, modes, grants, denials or
+  the blocklist, renewing a token or creating a legacy token invalidates pairing when
+  the user acts. Clock rollback detection or recovery, storage recovery and starting
+  over do the same. A paired client awaiting rename must still pass this check.
+  Replacement, use, expiry, exhausted attempts and process restart end the code.
+  An older save finishing, a wrong guess with attempts left, malformed or rate-limited
+  requests, another token expiring and a coverage lapse alone preserve the current code.
 
 ## R5 clients
 
@@ -195,7 +227,9 @@ that local server require.
   pair; it copies the code and token to the clipboard when shown and the bind
   address on demand, so the common path needs no manual selection. a token that is
   ready only after the user has asked for a newer code or token, or has left the
-  screen, is neither shown nor copied.
+  screen, is neither shown nor copied. a copied code or token is marked as sensitive, and is
+  taken off the clipboard after a while, or when the app is next in front if it cannot see the
+  clipboard then. nothing else is ever cleared.
 - R7.5 the bind interface is chosen in the ui from loopback and each detected
   vpn tunnel address, shown with its interface name; a non-loopback choice is
   flagged as plain http over a vpn that mimic cannot identify.

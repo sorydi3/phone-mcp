@@ -271,6 +271,27 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] regenerate docs/media/hero.png (`make media`): it still shows the old name
 - [ ] make the release key, back it up, and set the secrets
 
+## fork slice 4: token lifecycle (code complete; not yet compiled, tested, or run on a device)
+
+- [x] every token expires after 30 days; refused and on record then; shown per client, with last use
+- [x] renewing in the ui, as an offer that a revocation overrules
+- [x] `access.json` encrypted with a key of the android keystore; nobody is let in if that is lost
+- [x] plain `access.json` of slices 1 to 3 taken over: ends from when each token was made, encrypted at
+      the first start, a toast and an audit entry per client
+- [x] `access.anchor`: only the `access.json` that was saved last counts, and a plain one is taken over once
+- [x] a content that was given up does not count after the next save, and a start syncs the anchor it finds
+- [x] `clock.seen`: no token works while the clock is set back by more than a day
+- [x] a request goes by the end its token had when it came in, whatever is renewed meanwhile
+- [x] findings of the third review, not yet compiled either: the time seen is saved while the clock is behind;
+      tokens end for good (`ended`), and only by the user's own word that the clock is right; renewals and
+      requests from before that are dropped; an approval does not outlive the token of its request; a content
+      whose rename was never tried is taken out of the anchor even if the file cannot be read
+- [x] codes and tokens marked sensitive on the clipboard, and cleared if known to be still there, by the mark
+      and the text; clients tab `FLAG_SECURE`
+- [x] static checks, debug hooks, e2e tests, and docs
+- [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
+- [ ] see how long a save takes with the keystore of a real phone
+
 ## backlog
 
 - a key from the android keystore for the audit chain, so that root cannot simply make up a new one.

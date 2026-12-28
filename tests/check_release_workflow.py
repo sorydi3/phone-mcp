@@ -315,7 +315,14 @@ class ListenerWiringTest(unittest.TestCase):
         guarded = member(core, "fun runGuarded(")
         self.assertRegex(guarded, r"if \(cls == null\) \{\n\s+permit\.check\(\)\n\s+if \(action != Cmd\.STATUS\) \{\n"
                                   r"\s+entry\.log\(AuditLog\.INVALID\)\n\s+return fail\(.*\)\n\s+\}\n"
-                                  r"\s+entry\.log\(AuditLog\.EXEMPT\)\n\s+return inTime \{ run\(ctx, action, get\) \}\n\s+\}")
+                                  r"\s+entry\.log\(AuditLog\.EXEMPT\)\n"
+                                  r"\s+return inTime \{ run\(ctx, action, get\)\.also \{ "
+                                  r"\(it\.data as\? JSONObject\)\?\.put\(\"token_expires\", record\.expires\) \} \}\n\s+\}\n")
+        # what is added to that result is when the client's own token expires, and nothing else is
+        # added, or goes by that time: the permit does (see TokenStore.current).
+        self.assertEqual(core.count("token_expires"), 1)
+        self.assertEqual(len(re.findall(r"\bexpires\b", core)), 1)
+        self.assertEqual(guarded.count(".also {"), 3)  # inTime's, this one, and the target's
         self.assertIn("val command = { if (launch != null) start(ctx, launch, get) "
                       "else run(ctx, action, get, target, endBy) }\n", guarded)
         self.assertIn("val admitted = { inTime(command) }\n", guarded)
@@ -394,7 +401,6 @@ class ListenerWiringTest(unittest.TestCase):
                          r"\A[^{]*\(\) -> Unit \{\n"
                          r"\s+Access\.revoking \{\n"
                          r"\s+Storage\.take\(ctx, \{ true \}\) \{ it\.copy\(clients = emptyList\(\), rules = emptyMap\(\)\) \}\n"
-                         r"\s+close\(ctx, \"cancelled\"\)\n"
                          r"\s+\}\n"
                          r"\s+return \{ Storage\.save\(ctx\) \}\n"
                          r"    \}\n\Z")
@@ -412,7 +418,7 @@ class ListenerWiringTest(unittest.TestCase):
             ("fun mintLegacy(", ("Storage.requireWorker()",
                                  "return beginMintLegacy(ctx, label)()\n")),
             ("internal fun beginMintLegacy(", (
-                "val minted = Access.exclusive { mint(ctx, Defaults.KIND_LEGACY, label, draw) }\n",
+                "val minted = Access.exclusive { mint(ctx, Defaults.KIND_LEGACY, label, draw) } ?: return { null }\n",
                 "return { saved(ctx, minted) }\n")),
             ("private fun saved(", (
                 "if (Storage.give(ctx, minted.offer) == Storage.Given.OVERRULED) return null\n",

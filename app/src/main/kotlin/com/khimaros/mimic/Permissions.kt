@@ -61,13 +61,17 @@ object Permissions {
     // in force at once, and cancels the approvals it covers that are still being saved, or
     // could not be. an approval is in force only once it is saved. call only in a commit of the
     // client's permit, so that no revoked client gets one, and then saveAnswer without
-    // the lock. draw makes up an id; only the device tests bring their own.
+    // the lock. stands: see Storage.Offer. an approval is saved after its command has run, or
+    // later still if that failed, so it has to say until when the request had a right to it
+    // (Access.Permit.approvalStanding). a denial needs none. draw makes up an id; only the device tests
+    // bring their own.
     fun remember(
-        ctx: Context, tokenId: String, cls: String, target: String, allow: Boolean, draw: () -> String = { randomId() },
+        ctx: Context, tokenId: String, cls: String, target: String, allow: Boolean, stands: () -> Boolean,
+        draw: () -> String = { randomId() },
     ): Answer {
         val rule = Rule(freshId(ctx, draw), cls, target, allow)
         val change = { s: Storage.State -> edit(s, tokenId) { rules -> rules.filterNot { it.subject == rule.subject } + rule } }
-        if (allow) return Answer(offer(tokenId, rule, R.string.not_saved_allow, change))
+        if (allow) return Answer(offer(tokenId, rule, R.string.not_saved_allow, stands, change))
         Storage.take(ctx, { it.client == tokenId && rule.overrules(it.subject) }, change)
         return Answer(null)
     }
@@ -84,8 +88,9 @@ object Permissions {
         }
     }
 
-    // instead of saveAnswer, for an approval whose command did nothing for lack of time: it is
-    // not in force yet, and now never will be. a denial is, and stays.
+    // instead of saveAnswer, for an approval whose command did nothing for lack of time, or whose
+    // request was revoked, or ran out, meanwhile: it is not in force yet, and now never will be. a
+    // denial is, and stays.
     fun withdraw(answer: Answer) {
         answer.approval?.let { Storage.withdraw(it) }
     }
@@ -105,7 +110,8 @@ object Permissions {
         val rule = rules(ctx, tokenId).firstOrNull { it.id == ruleId }
         val change = { s: Storage.State -> edit(s, tokenId) { rules -> rules.filterNot { it == rule } } }
         if (rule != null && !rule.allow) {
-            val undeny = offer(tokenId, rule, R.string.not_saved_undeny, change)
+            // the user does that in the ui, so it hangs on no request.
+            val undeny = offer(tokenId, rule, R.string.not_saved_undeny, { true }, change)
             return { Storage.give(ctx, undeny); true }
         }
         Access.exclusive {
@@ -114,12 +120,14 @@ object Permissions {
         return { Storage.save(ctx); rule != null }
     }
 
-    private fun offer(tokenId: String, rule: Rule, text: Int, change: (Storage.State) -> Storage.State) =
-        Storage.offer(Storage.Offer(
-            tokenId, rule.subject, again = true,
-            text = { it.getString(text, tokenId, rule.cls, if (rule.target == TARGET_ANY) "any app" else rule.target) },
-            change = change,
-        ))
+    private fun offer(
+        tokenId: String, rule: Rule, text: Int, stands: () -> Boolean, change: (Storage.State) -> Storage.State,
+    ) = Storage.offer(Storage.Offer(
+        tokenId, rule.subject, again = true,
+        text = { it.getString(text, tokenId, rule.cls, if (rule.target == TARGET_ANY) "any app" else rule.target) },
+        stands = stands,
+        change = change,
+    ))
 
     // change the rules of a client, if it is still there.
     private fun edit(s: Storage.State, tokenId: String, change: (List<Rule>) -> List<Rule>): Storage.State {
