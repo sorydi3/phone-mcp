@@ -8,8 +8,12 @@ is written and not that it works: the device tests are test_revocation_survives_
 those after it in test_e2e.py. in particular they cannot prove anything about crashes, or about
 what happens at the same time."""
 
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/com/khimaros/mimic"
@@ -758,27 +762,97 @@ class BlocklistTest(unittest.TestCase):
 class PasswordTest(unittest.TestCase):
     assertOrder = DurableChangesTest.assertOrder
 
+    def test_password_fixture_toolchain(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        self.assertRegex((root / "mise.toml").read_text(), r'(?m)^kotlin = "2\.1\.21"$')
+        for workflow in ("ci.yml", "release.yml"):
+            config = (root / ".github/workflows" / workflow).read_text()
+            self.assertRegex(config, r"(?m)^ +install_args: .*\bkotlin\b", workflow)
+            self.assertRegex(config, r"(?m)^ +run: make (?:lint )?test$", workflow)
+
+    def test_password_tree_fixtures(self):
+        if not (shutil.which("kotlinc") and shutil.which("java")):
+            if os.environ.get("CI"):
+                self.fail("CI requires kotlinc and java for password fixtures")
+            self.skipTest("requires kotlinc and java")
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = pathlib.Path(tmp) / "mask.jar"
+            fixture = pathlib.Path(__file__).with_name("PasswordMaskTest.kt")
+            subprocess.run(["kotlinc", SRC / "PasswordMask.kt", fixture, "-include-runtime", "-d", jar], check=True)
+            subprocess.run(["java", "-jar", jar], check=True)
+
     def test_every_output_and_query_is_masked(self):
         tree = source("NodeTree.kt")
-        # one place each reads the text, the description, and the children of a node.
+        # Only classification and internal guards can read raw names. Everything returned
+        # to a client, including query candidates, goes through the mask.
         for name, read in (("textOf", "node.text?"), ("descOf", "node.contentDescription?"),
-                           ("children", "node.getChild(")):
-            self.assertEqual(tree.count(read), 1, read)
-            self.assertOrder(body(tree, name), "if (secret(node))", "else", read)
-        self.assertEqual(len(re.findall(r"(?<!android)\.text\b|\.contentDescription\b|\.getChild\b", tree)), 3)
-        self.assertNotRegex(tree, r"hintText|stateDescription|tooltipText|\.extras")
+                           ("children", "masks.rawChildren(node)")):
+            self.assertOrder(body(tree, name), "if (masks.protectedField(node))", "else", read)
+        raw = r"(?<!android)\.text\b|\.contentDescription\b|\.hintText\b|\.getChild\b"
+        for name in ("fieldInfo", "names", "textOf", "descOf", "rawChildren"):
+            tree = tree.replace(body(tree, name), "")
+        self.assertNotRegex(tree, raw)
+        self.assertNotRegex(tree, r"stateDescription|tooltipText|\.extras")
+        for name in ("matchesQuery", "matchesFilter", "nodeJson", "compactValue",
+                     "labelOf", "gatherText"):
+            for read in ("textOf(", "descOf("):
+                self.assertIn(read, body(tree, name))
+        for name in ("walk", "treeJson", "gatherText"):
+            self.assertIn("children(masks, node)", body(tree, name))
+        for name in ("nodeJson", "compactValue"):
+            self.assertIn("labelOf(masks, node)", body(tree, name))
+        self.assertIn("inheritedLabel(masks, node)", body(tree, "labelOf"))
+        for name in ("namesAt", "namesAround"):
+            self.assertIn("names(it)", body(tree, name))
         for name in ("Commands.kt", "MimicService.kt"):
             self.assertNotRegex(source(name), r"\bnode\.(text|contentDescription)\b", name)
-        secret = body(tree, "secret")
+        secret = body(tree, "platformSecret")
         self.assertIn("node.isPassword ||", secret)
         self.assertIn("in PASSWORD_TYPES", secret)
         for kind in ("TEXT_VARIATION_PASSWORD", "TEXT_VARIATION_WEB_PASSWORD", "TEXT_VARIATION_VISIBLE_PASSWORD",
                      "NUMBER_VARIATION_PASSWORD"):
             self.assertIn(f"InputType.TYPE_{kind}", tree)
 
+    def test_webview_password_context_without_platform_flags(self):
+        tree = source("NodeTree.kt")
+        for name in ("at", "names"):
+            self.assertIn("rawChildren(node)", body(tree, name))
+            self.assertNotRegex(body(tree, name), r"textOf|descOf|protectedField")
+        self.assertOrder(body(tree, "names"), "guardNames(platformSecret(node)", "node.isEditable",
+                         'endsWith("EditText")', "node.text, node.contentDescription")
+        self.assertEqual(tree.count("guardNames("), 1)
+        self.assertIn("masks(node).standalone(node)", body(tree, "secret"))
+        self.assertIn("TYPE_INPUT_METHOD", body(tree, "masks"))
+        self.assertIn("catch (_: IllegalStateException)", body(tree, "masks"))
+        for name in ("fieldInfo", "names"):
+            self.assertIn("node.className?.toString().orEmpty()", body(tree, name))
+        for read in ("node.viewIdResourceName?.substringAfterLast", "node.contentDescription",
+                     "node.hintText", "node.text", "node.isEditable", "node.maxTextLength == 1",
+                     'endsWith("WebView")', "node.isScrollable", "platformSecret(node)"):
+            self.assertIn(read, body(tree, "fieldInfo"))
+        tree = source("PasswordMask.kt")
+        self.assertIn("if (platformSecret || field) emptyList()", tree)
+        self.assertIn("decisions.getOrPut(n)", tree)
+        self.assertIn("neighbors.getOrPut(parent)", tree)
+        self.assertEqual(tree.count("generateSequence("), 1)
+        self.assertIn("Normalizer.Form.NFC", tree)
+        self.assertIn("nodes.label(n)", body(tree, "classify"))
+        self.assertIn("rawChildren(n).any", body(tree, "classify"))
+        # Exercise the literal Kotlin pattern with Python's Unicode letter equivalent.
+        pattern = tree.split("val PASSWORD_WORD = Regex(", 1)[1].split("RegexOption.IGNORE_CASE", 1)[0]
+        words = "".join(re.findall('"""(.*?)"""', pattern)).replace(r"\p{L}", r"[^\W\d_]")
+        self.assertTrue(words)
+        self.assertIn("PASSWORD_WORD.containsMatchIn(words)", tree)
+        self.assertIn('equals("code", ignoreCase = true)', tree)
+        for label in ("Contraseña", "pass_login_label", "clave", "password", "pwd", "PIN", "otp", "verification code", "contraseñas",
+                      "código de seguridad", "código", "CVV", "CVC"):
+            self.assertRegex(label, re.compile(words, re.I))
+        for label in ("search", "shopping", "compass", "postcode"):
+            self.assertNotRegex(label, re.compile(words, re.I))
+
     def test_own_credentials_are_masked(self):
         tree = source("NodeTree.kt")
-        self.assertIn("node.viewIdResourceName == CREDENTIAL_ID", body(tree, "secret"))
+        self.assertIn("node.viewIdResourceName == CREDENTIAL_ID", body(tree, "platformSecret"))
         self.assertIn('CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"', tree)
         # it goes by the id of the one view that shows them.
         layout = (SRC.parents[3] / "res/layout/activity_main.xml").read_text(encoding="utf-8")
@@ -791,7 +865,13 @@ class PasswordTest(unittest.TestCase):
         # a node that cannot be refreshed is refused, not taken for what it was.
         self.assertOrder(body(service, "requireFresh"), "if (!node.refresh()) throw", "if (NodeTree.secret(node)) throw")
         self.assertIn("NodeTree.showsSecret(it)", body(service, "requireCapturable"))
-        self.assertIn("node.isVisibleToUser || node.isFocused", body(source("NodeTree.kt"), "showsSecret"))
+        tree = source("NodeTree.kt")
+        self.assertOrder(body(tree, "showsSecret"), "anySecret(", "it.isVisibleToUser || it.isFocused")
+        self.assertOrder(body(tree, "secretAt"), "anySecret(", "getBoundsInScreen", "contains(x, y)")
+        self.assertOrder(body(tree, "anySecret"), "inherited || masks.protectedField(node)", "masked && matches(node)",
+                         "rawChildren(node)", "anySecret(masks, it, masked, matches)")
+        self.assertOrder(body(service, "requireClick"), "requireFresh(node)", "NodeTree.namesAround(node)")
+        self.assertOrder(body(service, "clickNode"), "requireClick(app, node)", "requireClick(app, n)", "performAction(")
 
     def test_keyboard_and_paste_do_not_fill_in_a_password(self):
         service = source("MimicService.kt")
@@ -1329,7 +1409,7 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("audit", source(name).lower(), name)
         # nor see it on mimic's own screen.
         tree = source("NodeTree.kt")
-        self.assertIn("node.viewIdResourceName in AUDIT_IDS", body(tree, "secret"))
+        self.assertIn("node.viewIdResourceName in AUDIT_IDS", body(tree, "platformSecret"))
         layout = (SRC.parents[3] / "res/layout/activity_main.xml").read_text(encoding="utf-8")
         for name in ("audit_state", "audit_list"):
             self.assertIn(f":id/{name}", tree)

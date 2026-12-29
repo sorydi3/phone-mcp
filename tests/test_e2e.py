@@ -2903,19 +2903,30 @@ def test_clients_cannot_operate_mimics_own_screen(token):
                                             (0x12, "false"), (0, "true")],
                          ids=["password", "shown", "web", "visible", "pin", "flag_only"])
 def test_password_field_is_masked(token, kind, password):
-    result = adb.hook("redacted", type=kind, password=password)
+    result = adb.hook("redacted", type=kind, password=password, editable="false")
+    assert result["neutral"] is True, result
     for out in result["outputs"]:
         assert "hunter2" not in out and "[password]" in out, out
     assert result["found"] == 0 and result["shows"] is True, result
     assert result["typed"] == "refused: password field", result
 
 
-def test_plain_field_is_not_masked(token):
+def test_plain_noneditable_is_not_masked(token):
     # the control for the test above.
-    result = adb.hook("redacted", type=0x1, password="false")
+    result = adb.hook("redacted", type=0x1, password="false", editable="false")
+    assert result["neutral"] is False, result
     assert all("hunter2" in out for out in result["outputs"]), result
     assert result["found"] == 2 and result["shows"] is False, result
     assert result["typed"] != "refused: password field", result
+
+
+def test_plain_editable_needs_context(token):
+    result = adb.hook("redacted", type=0x1, password="false", editable="true")
+    assert result["neutral"] is False and result["spanish"] is True, result
+    # The same editable without any connection must fail closed.
+    assert all("hunter2" not in out and "[password]" in out for out in result["outputs"]), result
+    assert result["found"] == 0 and result["shows"] is True, result
+    assert result["typed"] == "refused: password field", result
 
 
 # ---- the audit log ----

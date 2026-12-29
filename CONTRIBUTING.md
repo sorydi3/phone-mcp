@@ -123,6 +123,16 @@ so write `7000000`, never `07000000`.
 
 ## tests
 
+`make check-access` runs the password tree fixture with Java and Kotlin
+2.1.21 from mise. Missing tools skip that fixture locally and fail CI.
+The debug `redacted` hook isolates platform flags on a non-editable node
+and checks detached editable refusal across dumps, queries, visibility
+and typing. For the Usuario and Contraseña controls it reads fabricated
+Android nodes and supplies synthetic parent and sibling links to the
+classifier. These controls do not exercise live WebView traversal, Android
+label resolution or typing into a connected field. Verify those separately
+on a device with dummy values.
+
 prefer end-to-end integration tests over unit tests. e2e tests live in `tests/`,
 are written in python, and are managed with `uv`. they install the apk, enable
 the service, pair, and exercise the intent protocol against a real device or

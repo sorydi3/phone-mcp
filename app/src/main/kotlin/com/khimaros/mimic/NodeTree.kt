@@ -3,8 +3,11 @@ package com.khimaros.mimic
 import android.graphics.Rect
 import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONArray
 import org.json.JSONObject
+
+private typealias Masks = PasswordMask<AccessibilityNodeInfo>
 
 // a node with no name of its own borrows one from its descendants. bounded so a
 // scroll container cannot absorb the whole screen into a single label.
@@ -59,60 +62,64 @@ object NodeTree {
 
     // DUMP: render the (filtered) tree in the requested format. returns either a
     // json value (tree/flat) or a string (compact).
-    fun render(root: AccessibilityNodeInfo?, cfg: ViewConfig): Any = when (cfg.format) {
-        "compact" -> collect(root, cfg).joinToString("\n") { compactLine(it, cfg.compactFields) }
-        "flat" -> JSONArray().apply { collect(root, cfg).forEach { put(nodeJson(it, cfg.jsonFields)) } }
-        else -> treeJson(root, cfg, 0) ?: JSONObject()
+    fun render(root: AccessibilityNodeInfo?, cfg: ViewConfig): Any {
+        val masks = masks(root)
+        return when (cfg.format) {
+            "compact" -> collect(masks, root, cfg).joinToString("\n") { compactLine(masks, it, cfg.compactFields) }
+            "flat" -> JSONArray().apply {
+                collect(masks, root, cfg).forEach { put(nodeJson(masks, it, cfg.jsonFields)) }
+            }
+            else -> treeJson(masks, root, cfg, 0) ?: JSONObject()
+        }
     }
 
-    // FIND / CLICK / SET_TEXT target resolution: nodes matching filter+query in
-    // pre-order. interaction takes the first.
-    fun collect(root: AccessibilityNodeInfo?, cfg: ViewConfig): List<AccessibilityNodeInfo> {
+    private fun collect(masks: Masks, root: AccessibilityNodeInfo?, cfg: ViewConfig): List<AccessibilityNodeInfo> {
         val out = ArrayList<AccessibilityNodeInfo>()
-        if (root != null) walk(root, cfg, 0) { out.add(it) }
+        if (root != null) walk(masks, root, cfg, 0) { out.add(it) }
         return out
     }
 
     fun firstMatch(root: AccessibilityNodeInfo?, cfg: ViewConfig): AccessibilityNodeInfo? =
-        collect(root, cfg).firstOrNull()
+        collect(masks(root), root, cfg).firstOrNull()
 
     private fun walk(
+        masks: Masks,
         node: AccessibilityNodeInfo,
         cfg: ViewConfig,
         depth: Int,
         emit: (AccessibilityNodeInfo) -> Unit,
     ) {
-        if (selected(node, cfg)) emit(node)
+        if (selected(masks, node, cfg)) emit(node)
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (child in children(node)) walk(child, cfg, depth + 1, emit)
+            for (child in children(masks, node)) walk(masks, child, cfg, depth + 1, emit)
         }
     }
 
     // a node survives into a tree render if it is selected itself or has any
     // selected descendant, so container structure around matches is preserved.
-    private fun treeJson(node: AccessibilityNodeInfo?, cfg: ViewConfig, depth: Int): JSONObject? {
+    private fun treeJson(masks: Masks, node: AccessibilityNodeInfo?, cfg: ViewConfig, depth: Int): JSONObject? {
         if (node == null) return null
         val children = JSONArray()
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (child in children(node)) treeJson(child, cfg, depth + 1)?.let { children.put(it) }
+            for (child in children(masks, node)) treeJson(masks, child, cfg, depth + 1)?.let { children.put(it) }
         }
-        if (!selected(node, cfg) && children.length() == 0) return null
-        return nodeJson(node, cfg.jsonFields).also {
+        if (!selected(masks, node, cfg) && children.length() == 0) return null
+        return nodeJson(masks, node, cfg.jsonFields).also {
             if ("children" in cfg.jsonFields && children.length() > 0) it.put("children", children)
         }
     }
 
-    private fun selected(node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean =
-        passesFilter(node, cfg) && matchesQuery(node, cfg)
+    private fun selected(masks: Masks, node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean =
+        passesFilter(masks, node, cfg) && matchesQuery(masks, node, cfg)
 
-    private fun passesFilter(node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean {
+    private fun passesFilter(masks: Masks, node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean {
         cfg.pkg?.let { if (node.packageName?.toString() != it) return false }
-        return cfg.filters.all { matchesFilter(node, it) }
+        return cfg.filters.all { matchesFilter(masks, node, it) }
     }
 
-    private fun matchesFilter(node: AccessibilityNodeInfo, name: String): Boolean = when (name) {
+    private fun matchesFilter(masks: Masks, node: AccessibilityNodeInfo, name: String): Boolean = when (name) {
         "interactive" -> actionable(node)
-        "text" -> textOf(node) != null || descOf(node) != null
+        "text" -> textOf(masks, node) != null || descOf(masks, node) != null
         "visible" -> node.isVisibleToUser
         else -> true
     }
@@ -124,13 +131,13 @@ object NodeTree {
         node.isClickable || node.isLongClickable || node.isEditable ||
             node.isScrollable || node.isCheckable
 
-    private fun matchesQuery(node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean {
+    private fun matchesQuery(masks: Masks, node: AccessibilityNodeInfo, cfg: ViewConfig): Boolean {
         val q = cfg.query ?: return true
         val hay = when (cfg.by ?: "text") {
             "id" -> node.viewIdResourceName
             "class" -> node.className?.toString()
-            "desc" -> descOf(node)
-            else -> textOf(node)
+            "desc" -> descOf(masks, node)
+            else -> textOf(masks, node)
         } ?: return false
         return when (cfg.match) {
             "exact" -> hay == q
@@ -139,15 +146,15 @@ object NodeTree {
         }
     }
 
-    private fun nodeJson(node: AccessibilityNodeInfo, fields: Set<String>): JSONObject {
+    private fun nodeJson(masks: Masks, node: AccessibilityNodeInfo, fields: Set<String>): JSONObject {
         val o = JSONObject()
         val r = Rect().also { node.getBoundsInScreen(it) }
         if ("class" in fields) node.className?.let { o.put("class", it.toString()) }
-        if ("text" in fields) textOf(node)?.let { o.put("text", it) }
-        if ("desc" in fields) descOf(node)?.let { o.put("desc", it) }
+        if ("text" in fields) textOf(masks, node)?.let { o.put("text", it) }
+        if ("desc" in fields) descOf(masks, node)?.let { o.put("desc", it) }
         // omitted when text/desc already carries it, so a node that names itself
         // is not serialized twice.
-        if ("label" in fields) labelOf(node)
+        if ("label" in fields) labelOf(masks, node)
             ?.takeUnless { it == o.optString("text") || it == o.optString("desc") }
             ?.let { o.put("label", it) }
         if ("id" in fields) node.viewIdResourceName?.let { o.put("id", it) }
@@ -160,22 +167,22 @@ object NodeTree {
     // one terse line per node, a tab-delimited column per field -- by default
     // "cx,cy<tab>class<tab>label<tab>id". built for llm context budgets;
     // everything needed to click is on the line.
-    private fun compactLine(node: AccessibilityNodeInfo, fields: List<String>): String {
+    private fun compactLine(masks: Masks, node: AccessibilityNodeInfo, fields: List<String>): String {
         val r = Rect().also { node.getBoundsInScreen(it) }
         return fields.joinToString("\t") { field ->
             // collapse tabs/newlines so each node stays on one line whatever its
             // text content.
-            compactValue(node, r, field).replace(WHITESPACE, " ").trim()
+            compactValue(masks, node, r, field).replace(WHITESPACE, " ").trim()
         }
     }
 
-    private fun compactValue(node: AccessibilityNodeInfo, r: Rect, field: String): String = when (field) {
+    private fun compactValue(masks: Masks, node: AccessibilityNodeInfo, r: Rect, field: String): String = when (field) {
         "center" -> "${r.centerX()},${r.centerY()}"
         "bounds" -> "${r.left},${r.top},${r.right},${r.bottom}"
         "class" -> node.className?.toString()?.substringAfterLast('.') ?: ""
-        "label" -> labelOf(node) ?: ""
-        "text" -> textOf(node) ?: ""
-        "desc" -> descOf(node) ?: ""
+        "label" -> labelOf(masks, node) ?: ""
+        "text" -> textOf(masks, node) ?: ""
+        "desc" -> descOf(masks, node) ?: ""
         "id" -> node.viewIdResourceName?.substringAfterLast('/') ?: ""
         "actions" -> actionsOf(node).joinToString(",")
         else -> ""
@@ -194,14 +201,43 @@ object NodeTree {
         InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
     )
 
-    // a password field. isPassword alone is not enough: android clears it while the user has
-    // the password shown. mimic's own token or pairing code counts as one too: a client that
-    // may read mimic's screen could become another client with it. so does the audit log, which
-    // no client may read.
-    fun secret(node: AccessibilityNodeInfo): Boolean = node.isPassword ||
-        (node.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) in PASSWORD_TYPES ||
-        ((node.viewIdResourceName == CREDENTIAL_ID || node.viewIdResourceName in AUDIT_IDS) &&
-            node.packageName?.toString() == BuildConfig.APPLICATION_ID)
+    fun secret(node: AccessibilityNodeInfo): Boolean = masks(node).standalone(node)
+
+    private fun platformSecret(node: AccessibilityNodeInfo): Boolean =
+        node.isPassword ||
+            (node.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) in PASSWORD_TYPES ||
+            ((node.viewIdResourceName == CREDENTIAL_ID || node.viewIdResourceName in AUDIT_IDS) &&
+                node.packageName?.toString() == BuildConfig.APPLICATION_ID)
+
+    private fun masks(root: AccessibilityNodeInfo?): Masks {
+        // Android rejects connection queries on unsealed, fabricated nodes.
+        // Treat them as detached, never as keyboard windows.
+        val keyboard = try {
+            root?.window?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        } catch (_: IllegalStateException) {
+            false
+        }
+        return PasswordMask(object : PasswordNodes<AccessibilityNodeInfo> {
+            override fun read(node: AccessibilityNodeInfo) = fieldInfo(node, keyboard)
+            override fun childList(node: AccessibilityNodeInfo) = NodeTree.rawChildren(node).toList()
+            override fun parent(node: AccessibilityNodeInfo) = connection { node.parent }
+            override fun label(node: AccessibilityNodeInfo) = connection { node.labeledBy }
+        })
+    }
+
+    private fun connection(query: () -> AccessibilityNodeInfo?): AccessibilityNodeInfo? =
+        try { query() } catch (_: IllegalStateException) { null }
+
+    internal fun fieldInfo(node: AccessibilityNodeInfo, keyboard: Boolean): FieldInfo {
+        val kind = node.className?.toString().orEmpty()
+        return FieldInfo(
+            text = node.text?.toString().orEmpty(), desc = node.contentDescription?.toString().orEmpty(),
+            hint = node.hintText?.toString().orEmpty(), id = node.viewIdResourceName?.substringAfterLast('/').orEmpty(),
+            field = node.isEditable || kind.endsWith("EditText"), single = node.maxTextLength == 1,
+            platformSecret = platformSecret(node), clickable = node.isClickable, button = kind.endsWith("Button"),
+            page = node.isScrollable || kind.endsWith("WebView"), keyboard = keyboard, count = node.childCount,
+        )
+    }
 
     // R.id.creds, as android reports it.
     private const val CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"
@@ -209,17 +245,31 @@ object NodeTree {
     // R.id.audit_state and R.id.audit_list.
     private val AUDIT_IDS = setOf("${BuildConfig.APPLICATION_ID}:id/audit_state", "${BuildConfig.APPLICATION_ID}:id/audit_list")
 
-    // whether a screenshot would show a password field, or is taken while one is typed into.
+    // Geometry checks must still visit hidden subtrees. A visible child can
+    // extend beyond the bounds of an invisible password wrapper.
     fun showsSecret(node: AccessibilityNodeInfo): Boolean =
-        if (secret(node)) node.isVisibleToUser || node.isFocused else children(node).any { showsSecret(it) }
+        anySecret(masks(node), node, false) { it.isVisibleToUser || it.isFocused }
+
+    fun secretAt(root: AccessibilityNodeInfo, x: Int, y: Int): Boolean =
+        anySecret(masks(root), root, false) { node ->
+            node.isVisibleToUser && Rect().also { node.getBoundsInScreen(it) }.contains(x, y)
+        }
+
+    private fun anySecret(
+        masks: Masks,
+        node: AccessibilityNodeInfo,
+        inherited: Boolean,
+        matches: (AccessibilityNodeInfo) -> Boolean,
+    ): Boolean {
+        val masked = inherited || masks.protectedField(node)
+        return (masked && matches(node)) || masks.rawChildren(node).any { anySecret(masks, it, masked, matches) }
+    }
 
     // every visible node with this point in its bounds. a node may reach outside its parent.
     private fun at(node: AccessibilityNodeInfo, x: Int, y: Int): Sequence<AccessibilityNodeInfo> = sequence {
         if (node.isVisibleToUser && Rect().also { node.getBoundsInScreen(it) }.contains(x, y)) yield(node)
-        for (child in children(node)) yieldAll(at(child, x, y))
+        for (child in rawChildren(node)) yieldAll(at(child, x, y))
     }
-
-    fun secretAt(root: AccessibilityNodeInfo, x: Int, y: Int): Boolean = at(root, x, y).any { secret(it) }
 
     // what a touch at a point, or a click on a node, may be about: the texts of what is
     // there and of all that it is in, short of anything else that can be clicked by itself.
@@ -230,45 +280,49 @@ object NodeTree {
         generateSequence(node) { it.parent }.toList().flatMap { names(it) }.distinct()
 
     private fun names(node: AccessibilityNodeInfo): List<String> =
-        listOfNotNull(textOf(node), descOf(node)) +
-            children(node).filterNot { it.isClickable }.toList().flatMap { names(it) }
+        guardNames(platformSecret(node), node.isEditable || node.className?.toString().orEmpty().endsWith("EditText"),
+            node.text, node.contentDescription) +
+            rawChildren(node).filterNot { it.isClickable }.toList().flatMap { names(it) }
 
-    // the only way down the tree. what is inside a password field stays there.
-    private fun children(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> =
-        if (secret(node)) emptySequence()
-        else (0 until node.childCount).asSequence().mapNotNull { node.getChild(it) }
+    // Output and queries never descend into a protected field.
+    private fun children(masks: Masks, node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> =
+        if (masks.protectedField(node)) emptySequence()
+        else masks.rawChildren(node).asSequence()
 
-    // the only two places that read what a node says. queries go through them too, or a
+    private fun rawChildren(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> =
+        (0 until node.childCount).asSequence().mapNotNull { node.getChild(it) }
+
+    // the only two places that return what a node says. queries go through them too, or a
     // client could guess a password by what matches.
-    private fun textOf(node: AccessibilityNodeInfo): String? =
-        if (secret(node)) MASK else node.text?.toString()?.takeIf { it.isNotEmpty() }
+    private fun textOf(masks: Masks, node: AccessibilityNodeInfo): String? =
+        if (masks.protectedField(node)) MASK else node.text?.toString()?.takeIf { it.isNotEmpty() }
 
-    private fun descOf(node: AccessibilityNodeInfo): String? =
-        if (secret(node)) MASK else node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+    private fun descOf(masks: Masks, node: AccessibilityNodeInfo): String? =
+        if (masks.protectedField(node)) MASK else node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
 
     // the node's name: its own text or content-description, else -- for a node
     // that can be acted on -- the text of its descendants. a clickable row whose
     // name lives in child TextViews is the dominant android pattern, and without
     // this a screen of them reads as indistinguishable containers.
-    private fun labelOf(node: AccessibilityNodeInfo): String? =
-        textOf(node) ?: descOf(node) ?: if (actionable(node)) inheritedLabel(node) else null
+    private fun labelOf(masks: Masks, node: AccessibilityNodeInfo): String? =
+        textOf(masks, node) ?: descOf(masks, node) ?: if (actionable(node)) inheritedLabel(masks, node) else null
 
-    private fun inheritedLabel(node: AccessibilityNodeInfo): String? {
+    private fun inheritedLabel(masks: Masks, node: AccessibilityNodeInfo): String? {
         val parts = ArrayList<String>()
-        gatherText(node, 0, parts)
+        gatherText(masks, node, 0, parts)
         return parts.takeIf { it.isNotEmpty() }?.joinToString(LABEL_JOIN)
     }
 
     // descent stops at a descendant that is itself clickable: that text names the
     // child, not this node. a row's title and summary both make the label, since
     // the summary is often what tells two rows apart.
-    private fun gatherText(node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
+    private fun gatherText(masks: Masks, node: AccessibilityNodeInfo, depth: Int, out: MutableList<String>) {
         if (depth >= LABEL_MAX_DEPTH) return
-        for (child in children(node)) {
+        for (child in children(masks, node)) {
             if (out.size >= LABEL_MAX_PARTS) return
             if (child.isClickable) continue
-            val own = textOf(child) ?: descOf(child)
-            if (own != null) out.add(own) else gatherText(child, depth + 1, out)
+            val own = textOf(masks, child) ?: descOf(masks, child)
+            if (own != null) out.add(own) else gatherText(masks, child, depth + 1, out)
         }
     }
 

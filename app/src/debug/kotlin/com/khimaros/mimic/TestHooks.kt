@@ -269,7 +269,7 @@ class TestHooks : BroadcastReceiver() {
         "gesture_unreported" -> gestureUnreported()
         "scroll_not_lifted" -> scrollNotLifted()
         "gesture_in_time" -> gestureInTime(ctx, get("command"), get("left").toLong())
-        "redacted" -> redacted(get("type").toInt(), get("password") == "true")
+        "redacted" -> redacted(get("type").toInt(), get("password") == "true", get("editable") == "true")
         "audit" -> AuditLog.view(ctx, AUDIT_SHOWN).let { json(it) }
         // fails: it has to report that it was not cleared completely.
         "clear_audit" -> {
@@ -1953,18 +1953,17 @@ class TestHooks : BroadcastReceiver() {
         return true
     }
 
-    // a field of an input type, with a secret in it, as every output has it, whether queries
-    // can find the secret, and what typing into it does. the field is made up here: android
-    // lets an app fill in a node, and no screen of another app is sure to have such a field.
-    @Suppress("DEPRECATION")  // the constructor needs a newer android
-    private fun redacted(type: Int, password: Boolean): JSONObject {
+    // A detached editable always fails closed. Use a classless, non-editable
+    // node to isolate Android password flags in output, search and typing.
+    @Suppress("DEPRECATION")
+    private fun redacted(type: Int, password: Boolean, editable: Boolean): JSONObject {
         val node = AccessibilityNodeInfo.obtain()
-        node.className = "android.widget.EditText"
+        if (editable) node.className = "android.widget.EditText"
         node.text = "hunter2"
         node.contentDescription = "hunter2"
         node.inputType = type
         node.isPassword = password
-        node.isEditable = true
+        node.isEditable = editable
         node.isVisibleToUser = true
         val config = { args: Map<String, String> -> ViewConfig.from { args[it] } }
         val fields = NODE_FIELDS.joinToString(",")
@@ -1976,8 +1975,21 @@ class TestHooks : BroadcastReceiver() {
         // a made up node cannot be refreshed, so typing into it is always refused: but only as
         // a password field if it is one.
         val typed = try { service.setNodeText(service.front(), node, "x").toString() } catch (e: RuntimeException) { e.message }
+        // Fabricated nodes have no accessibility connection. Supply only
+        // the topology here, reading both siblings through the real adapter.
+        fun attached(label: String): Boolean {
+            val sibling = AccessibilityNodeInfo.obtain().apply { text = label }
+            val info = listOf(FieldInfo(count = 2), NodeTree.fieldInfo(sibling, false), NodeTree.fieldInfo(node, false))
+            return PasswordMask(object : PasswordNodes<Int> {
+                override fun read(node: Int) = info[node]
+                override fun childList(node: Int) = if (node == 0) listOf(1, 2) else emptyList()
+                override fun parent(node: Int) = if (node == 0) null else 0
+                override fun label(node: Int): Int? = null
+            }).standalone(2)
+        }
         return JSONObject().put("outputs", JSONArray(outputs)).put("found", found).put("typed", typed)
             .put("shows", NodeTree.showsSecret(node))
+            .put("neutral", attached("Usuario")).put("spanish", attached("Contraseña"))
     }
 
     // pair, then send the answer the way the server does, over a socket of our own,

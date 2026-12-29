@@ -778,6 +778,48 @@ own with `adb shell pm list packages`, or on the blocked tab against the app's s
 a node is a password field if `isPassword` is set or its input type is one of the password
 variations (android clears `isPassword` while the user has the password shown).
 
+WebViews can expose a plain editable with neither flag. On 2026-12-29 a login
+dump exposed the test value next to `Contraseña` (`pass_login_label`).
+`NodeTree.secret` also checks the node and its ancestors for credential words
+in resource names, descriptions, hints, field or container text, associated
+labels and adjacent siblings. Editable fields also check their children.
+This applies even when Android returns a focused child directly. Visibility
+and hit testing include children outside a masked parent's bounds.
+
+Two passes look for labels on either side, scanning up to three levels
+inside each sibling. Rows containing inputs do not lend their labels to
+other rows. A clickable container can label a neighboring input or input
+group only. Inside the container, a title such as “Passwords” still masks
+an adjacent static summary, even in Settings. A clickable row displaying
+a password or code can have exactly the same two text children.
+Sibling text, descriptions and hints longer than 64 characters
+are excluded from label inference. Empty nodes, punctuation and ordinary
+buttons can intervene. A label can also cross one short helper to an input.
+
+A label covers consecutive inputs, including individually wrapped cells,
+while at most one lacks a maximum length of one. A group with more than
+four children must contain inputs meeting that same condition to inherit
+a nearby label or be masked by its own ID or hint. WebView and scrollable
+page metadata alone cannot mask the page unless the node is itself an
+input. Outside keyboard windows a detached editable or EditText fails closed.
+
+A traversal caches children, sibling results and decisions for that operation.
+Output stops at a mask. Geometry checks pass it down. Only standalone targets
+need to walk back up the tree. The internal launch and paste guards still
+see names such as 1Password and Paste through masked wrappers. They exclude
+platform secrets, mimic's sensitive views and input fields from those names.
+
+An adjacent username, search for “password” or ordinary “Code” field can
+still be masked, blocking typing into that field and screenshots.
+Standalone `pincode` and `otpcode` match, but longer lowercase names such
+as `loginpincode` and `loginotpcode` can go undetected. Keyboard windows skip label inference.
+Buttons and known actions such as “Show password” are exempt from nearby
+masking, so a value presented as a button may escape detection. Deep or
+distant labels, unsupported languages, unlabelled fields and custom PIN pads
+can also expose secrets. Separate static text cells can leak later digits
+because only inputs extend a code run. Multiple missing length limits can
+also end the run early. Block apps where that risk is unacceptable.
+
 - `NodeTree` masks its text and description as `[password]` where it reads them, so that
   covers every format, borrowed labels, and queries, and does not go into its children. an
   empty field looks the same. it can still be found by id or class.

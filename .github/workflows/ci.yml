@@ -40,7 +40,7 @@ jobs:
           "$sdkmanager" "platforms;android-34" "build-tools;35.0.0"
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: java gradle
+          install_args: java gradle kotlin
       # make runs ./gradlew if there is one, and otherwise the gradle from mise.
       # the e2e suite needs a device, so it cannot run here.
       - name: test

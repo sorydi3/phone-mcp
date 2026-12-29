@@ -6,6 +6,7 @@
 [tools]
 java = "temurin-17"
 gradle = "8.10.2"
+kotlin = "2.1.21"
 python = "3.12"
 uv = "0.11"
 

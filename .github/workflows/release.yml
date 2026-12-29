@@ -84,7 +84,7 @@ jobs:
           "$sdkmanager" "platforms;android-34" "build-tools;35.0.0"
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: java gradle
+          install_args: java gradle kotlin
       - name: release keystore
         # decoded outside the workspace so it cannot be picked up by a later step
         # or archived with the build output.
