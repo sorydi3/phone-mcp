@@ -338,7 +338,7 @@ object Commands {
     }
 
     private fun view(service: MimicService, app: String, action: String, get: (String) -> String?): Result {
-        val root = service.activeRoot(app)
+        val root = measured(Stage.ACTIVE_ROOT) { service.activeRoot(app) }
         var cfg = ViewConfig.from(get)
         // FIND defaults to a flat match list unless an explicit format is given.
         if (action == Cmd.FIND && get(Extras.FORMAT) == null) cfg = cfg.copy(format = "flat")
@@ -356,8 +356,8 @@ object Commands {
         val timeoutMs = waitTimeoutMs(get)
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            val root = service.activeRoot(app)
-            if (NodeTree.firstMatch(root, cfg) != null) return ok(NodeTree.render(root, cfg))
+            val root = measured(Stage.ACTIVE_ROOT) { service.activeRoot(app) }
+            NodeTree.renderMatches(root, cfg)?.let { return ok(it) }
             if (System.currentTimeMillis() >= deadline)
                 return fail("wait: \"$query\" not found within ${"%.1f".format(timeoutMs / 1000.0)}s")
             Thread.sleep(Defaults.WAIT_POLL_MS)
@@ -410,10 +410,12 @@ object Commands {
             )
         }
         while (true) {
-            val root = service.activeRoot(app)
-            val match = NodeTree.firstMatch(root, cfg) != null
-            if (!armed && !match) armed = true  // the starting matches have scrolled away
-            if (armed && match) return ok(NodeTree.render(root, cfg))
+            val root = measured(Stage.ACTIVE_ROOT) { service.activeRoot(app) }
+            if (armed) {
+                NodeTree.renderMatches(root, cfg)?.let { return ok(it) }
+            } else if (NodeTree.firstMatch(root, cfg) == null) {
+                armed = true  // the starting matches have scrolled away
+            }
             // over intents the timeout is cut to the time left, so it may be up only because of that.
             if (steps == 0 && !MimicService.scrollFits(endBy)) return outOfTime()
             if (steps >= maxSteps || System.currentTimeMillis() >= deadline)
@@ -441,7 +443,7 @@ object Commands {
     // a text-only compact render of the screen -- a cheap fingerprint of what is on
     // screen, which shifts as content scrolls and holds steady at the end.
     private fun signature(root: AccessibilityNodeInfo): String =
-        NodeTree.render(root, SIGNATURE_CFG).toString()
+        measured(Stage.SIGNATURE) { NodeTree.render(root, SIGNATURE_CFG).toString() }
 
     // poll until the screen differs from `before` (the drag moved content), or the
     // window elapses with no change (the content did not move -- the end).
@@ -449,7 +451,7 @@ object Commands {
         val deadline = System.currentTimeMillis() + windowMs
         while (true) {
             Thread.sleep(Defaults.WAIT_POLL_MS)
-            if (signature(service.activeRoot(app)) != before) return true
+            if (signature(measured(Stage.ACTIVE_ROOT) { service.activeRoot(app) }) != before) return true
             if (System.currentTimeMillis() >= deadline) return false
         }
     }
@@ -512,7 +514,7 @@ object Commands {
     // window, fresh at call time (stateless interaction).
     private fun resolve(service: MimicService, app: String, get: (String) -> String?): AccessibilityNodeInfo? =
         if (get(Extras.QUERY).isNullOrEmpty()) null
-        else NodeTree.firstMatch(service.activeRoot(app), ViewConfig.from(get))
+        else NodeTree.firstMatch(measured(Stage.ACTIVE_ROOT) { service.activeRoot(app) }, ViewConfig.from(get))
 
     // list launchable apps (package, label, launcher component), optionally
     // filtered by a substring of either. only apps visible through the manifest

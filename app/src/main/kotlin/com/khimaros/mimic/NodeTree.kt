@@ -37,6 +37,11 @@ data class ViewConfig(
     val jsonFields: Set<String> = fields ?: NODE_FIELDS.toSet()
     val compactFields: List<String> = (fields ?: COMPACT_FIELDS).filter { it != "children" }
 
+    // Copies for format/filter are made before traversal. Cache invalid patterns too.
+    val pattern: Regex? by lazy {
+        query?.let { runCatching { Regex(it) }.getOrNull() }
+    }
+
     fun plusFilter(name: String): ViewConfig = copy(filter = "$filter,$name")
 
     companion object {
@@ -62,50 +67,72 @@ object NodeTree {
 
     // DUMP: render the (filtered) tree in the requested format. returns either a
     // json value (tree/flat) or a string (compact).
-    fun render(root: AccessibilityNodeInfo?, cfg: ViewConfig): Any {
+    fun render(root: AccessibilityNodeInfo?, cfg: ViewConfig): Any =
+        renderMatches(root, cfg) ?: when (cfg.format) {
+            "compact" -> ""
+            "flat" -> JSONArray()
+            else -> JSONObject()
+        }
+
+    // Only null means a miss. A selected row may serialize to an empty string
+    // and a tree may omit the children containing the actual matches.
+    fun renderMatches(root: AccessibilityNodeInfo?, cfg: ViewConfig): Any? {
+        if (root == null) return null
         val masks = masks(root)
-        return when (cfg.format) {
-            "compact" -> collect(masks, root, cfg).joinToString("\n") { compactLine(masks, it, cfg.compactFields) }
-            "flat" -> JSONArray().apply {
-                collect(masks, root, cfg).forEach { put(nodeJson(masks, it, cfg.jsonFields)) }
+        if (cfg.format != "compact" && cfg.format != "flat") {
+            return measured(Stage.TREE) { treeJson(masks, root, cfg, 0) }
+        }
+        val rows = ArrayList<AccessibilityNodeInfo>()
+        measured(Stage.SELECT_ROWS) {
+            walk(masks, root, cfg, 0) { rows.add(it); false }
+        }
+        if (rows.isEmpty()) return null
+        return measured(Stage.FORMAT_ROWS) {
+            if (cfg.format == "compact") {
+                rows.joinToString("\n") { compactLine(masks, it, cfg.compactFields) }
+            } else JSONArray().apply {
+                rows.forEach { put(nodeJson(masks, it, cfg.jsonFields)) }
             }
-            else -> treeJson(masks, root, cfg, 0) ?: JSONObject()
         }
     }
 
-    private fun collect(masks: Masks, root: AccessibilityNodeInfo?, cfg: ViewConfig): List<AccessibilityNodeInfo> {
-        val out = ArrayList<AccessibilityNodeInfo>()
-        if (root != null) walk(masks, root, cfg, 0) { out.add(it) }
-        return out
-    }
-
     fun firstMatch(root: AccessibilityNodeInfo?, cfg: ViewConfig): AccessibilityNodeInfo? =
-        collect(masks(root), root, cfg).firstOrNull()
+        measured(Stage.FIRST_MATCH) {
+            root?.let { walk(masks(it), it, cfg, 0) { true } }
+        }
 
+    // Return the first selected node for which stop returns true, in preorder.
     private fun walk(
         masks: Masks,
         node: AccessibilityNodeInfo,
         cfg: ViewConfig,
         depth: Int,
-        emit: (AccessibilityNodeInfo) -> Unit,
-    ) {
-        if (selected(masks, node, cfg)) emit(node)
+        stop: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo? {
+        if (selected(masks, node, cfg) && stop(node)) return node
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (child in children(masks, node)) walk(masks, child, cfg, depth + 1, emit)
+            for (child in children(masks, node)) {
+                walk(masks, child, cfg, depth + 1, stop)?.let { return it }
+            }
         }
+        return null
     }
 
     // a node survives into a tree render if it is selected itself or has any
     // selected descendant, so container structure around matches is preserved.
     private fun treeJson(masks: Masks, node: AccessibilityNodeInfo?, cfg: ViewConfig, depth: Int): JSONObject? {
         if (node == null) return null
-        val children = JSONArray()
+        // Misses are common while polling. Allocate only for surviving children.
+        var descendants: JSONArray? = null
         if (cfg.maxDepth < 0 || depth < cfg.maxDepth) {
-            for (child in children(masks, node)) treeJson(masks, child, cfg, depth + 1)?.let { children.put(it) }
+            for (child in children(masks, node)) {
+                val row = treeJson(masks, child, cfg, depth + 1) ?: continue
+                descendants = (descendants ?: JSONArray()).put(row)
+            }
         }
-        if (!selected(masks, node, cfg) && children.length() == 0) return null
+        if (!selected(masks, node, cfg) && descendants == null) return null
         return nodeJson(masks, node, cfg.jsonFields).also {
-            if ("children" in cfg.jsonFields && children.length() > 0) it.put("children", children)
+            if ("children" in cfg.jsonFields && descendants != null) it.put("children", descendants)
         }
     }
 
@@ -141,7 +168,7 @@ object NodeTree {
         } ?: return false
         return when (cfg.match) {
             "exact" -> hay == q
-            "regex" -> runCatching { Regex(q).containsMatchIn(hay) }.getOrDefault(false)
+            "regex" -> runCatching { cfg.pattern?.containsMatchIn(hay) == true }.getOrDefault(false)
             else -> hay.contains(q, ignoreCase = true)
         }
     }

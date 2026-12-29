@@ -1538,6 +1538,32 @@ def test_mcp_wait(token):
     assert r["isError"] is False and isinstance(r["content"][0]["text"], str)
 
 
+def test_mcp_poll_views_match_find(token):
+    adb.shell("am", "start", "-n", adb.ACTIVITY)
+    time.sleep(1.0)
+
+    def payload(name, args):
+        result = _mcp_call(token, "mimic_" + name, args)
+        assert not result["isError"]
+        return result["content"][0]["text"]
+
+    args = {"by": "text", "query": "(?i)general", "match": "regex", "filter": "visible",
+            "format": "compact", "fields": "text,class", "max_depth": -1}
+    expected = payload("find", args)
+    assert "general" in expected.lower() and "\t" in expected
+    assert payload("wait", args) == expected
+    assert payload("scroll", dict(args, direction="down")) == expected
+    assert payload("find", dict(args, query="(", format="flat")) == "[]"
+    invalid = _mcp_call(token, "mimic_wait", dict(args, query="(", timeout=1))
+    assert invalid["isError"] and 'wait: "(" not found' in invalid["content"][0]["text"]
+    # Match the root alone. A compact row without columns is still a hit.
+    root = dict(args, by="class", query=".", max_depth=0, fields="children", filter="all")
+    assert payload("wait", dict(root, timeout=1)) == ""
+    for fmt in ("flat", "tree"):
+        view = dict(args, format=fmt)
+        assert json.loads(payload("wait", view)) == json.loads(payload("find", view))
+
+
 def test_mcp_unknown_tool_is_error(token):
     s, b = adb.mcp(token, "tools/call", {"name": "mimic_nope"})
     assert s == 200 and b["error"]["code"] == -32602 and "result" not in b
@@ -2715,6 +2741,12 @@ def test_shown_credential_is_masked(token):
     creds = [n for n in b["data"] if n.get("id") == f"{adb.PKG}:id/creds"]
     assert [n["text"] for n in creds] == ["[password]"], creds
     assert not any(code in v for n in b["data"] for v in n.values())
+    for action, extra in (("wait", {}), ("scroll", {"direction": "down"})):
+        args = dict(extra, by="id", query=f"{adb.PKG}:id/creds", match="exact", timeout=1,
+                    format="compact", fields="text,label,desc")
+        status, result = adb.http("POST", f"/v1/{action}", token, args)
+        assert status == 200 and result["ok"]
+        assert "[password]" in result["data"] and code not in result["data"]
     s, b = adb.http("POST", "/v1/screenshot", token, {})
     assert b == {"ok": False, "error": "refused: password field"}, b
     s, b = adb.http_pair(code, "maskclient")  # closes the pairing window

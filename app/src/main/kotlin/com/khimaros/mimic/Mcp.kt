@@ -66,7 +66,7 @@ object Mcp {
                     return badParams()
                 }
                 try {
-                    callTool(ctx, action, args, record, permit)
+                    measured(Stage.MCP_COMMAND) { callTool(ctx, action, args, record, permit) }
                 } catch (_: RuntimeException) {
                     // Revocation (IOException) and interruption still abort delivery.
                     return "200 OK" to rpcError(id, -32603, "internal error")
@@ -133,7 +133,7 @@ object Mcp {
             data is String -> data
             data is JSONObject && data.optBoolean("launched") -> "launched the app"
             data is JSONObject && data.optBoolean("performed") -> "performed"
-            data != null -> data.toString()
+            data != null -> measured(Stage.MCP_DATA) { data.toString() }
             else -> "ok"
         }
         return toolResult(text, isError = !result.ok)
@@ -152,11 +152,13 @@ object Mcp {
         return JSONObject().put("content", JSONArray().put(block)).put("isError", false)
     }
 
-    private fun rpcResult(id: Any?, result: Any): String = JSONObject()
-        .put("jsonrpc", "2.0")
-        .put("id", id ?: JSONObject.NULL)
-        .put("result", result)
-        .toString()
+    private fun rpcResult(id: Any?, result: Any): String = measured(Stage.MCP_RPC) {
+        JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", id ?: JSONObject.NULL)
+            .put("result", result)
+            .toString()
+    }
 
     private fun rpcError(id: Any?, code: Int, message: String): String = JSONObject()
         .put("jsonrpc", "2.0")
@@ -208,13 +210,13 @@ object Mcp {
     private val MATCH = prop("string", "exact | contains | regex", listOf("exact", "contains", "regex"))
     private val DEPTH = prop("integer", "max tree depth (-1 = unlimited)")
     private val PACKAGE = prop("string", "restrict to one app package")
-    private val FIELDS = prop("string", "comma list: class,text,desc,label,id,bounds,center,actions. in compact format these become the columns, in the order given")
+    private val FIELDS = prop("string", "comma list: class,text,desc,label,id,bounds,center,actions. in compact format these become the columns, in the order given. Include label for interactive rows named by child text.")
 
     private val TOOLS: JSONArray = JSONArray(listOf(
         tool("mimic_status", "report whether the service is enabled and which surfaces are on", schema(emptyList(), emptyMap())),
-        tool("mimic_dump", "dump the active window node tree; filter on-device to keep output small",
+        tool("mimic_dump", "dump the active window node tree; filter on-device to keep output small. For smaller results use format=compact, fields=center,text,desc. Include label for interactive rows named by child text.",
             schema(emptyList(), mapOf("filter" to FILTER, "format" to FORMAT, "max_depth" to DEPTH, "package" to PACKAGE, "fields" to FIELDS))),
-        tool("mimic_find", "find nodes matching a query; returns a flat match list by default",
+        tool("mimic_find", "find nodes matching a query; returns a flat match list by default. For smaller results use format=compact, fields=center,text,desc. Include label for interactive rows named by child text.",
             schema(listOf("query"), mapOf(
                 "query" to prop("string", "the text/id/class/desc to match"),
                 "by" to BY, "match" to MATCH, "format" to FORMAT, "fields" to FIELDS, "filter" to FILTER, "max_depth" to DEPTH, "package" to PACKAGE))),
@@ -235,18 +237,20 @@ object Mcp {
             schema(listOf("text"), mapOf("text" to prop("string", "text to enter"), "by" to BY, "query" to prop("string", "value to match (omit to target the focused field)"), "match" to MATCH))),
         tool("mimic_global", "perform a global navigation action",
             schema(listOf("nav"), mapOf("nav" to prop("string", "back | home | recents | notifications", listOf("back", "home", "recents", "notifications"))))),
-        tool("mimic_scroll", "scroll the active window in a direction; with a query, keep scrolling until a node matching it is visible on screen (returns the visible matches), stopping at the end of the content or the timeout",
+        tool("mimic_scroll", "scroll the active window in a direction; with a query, keep scrolling until a node matching it is visible on screen (returns the visible matches), stopping at the end of the content or the timeout. For smaller results use format=compact, fields=center,text,desc. Include label for interactive rows named by child text.",
             schema(listOf("direction"), mapOf(
                 "direction" to prop("string", "the content-reveal direction: up | down | left | right", listOf("up", "down", "left", "right")),
                 "query" to prop("string", "scroll until an on-screen node matches this text/id/class/desc; omit to scroll once"),
                 "by" to BY, "match" to MATCH, "filter" to FILTER, "package" to PACKAGE,
+                "format" to FORMAT, "fields" to FIELDS, "max_depth" to DEPTH,
                 "steps" to prop("integer", "max scrolls with a query, or exact scrolls without one (default 1)"),
                 "skip_visible" to prop("boolean", "ignore matches already on screen; keep scrolling to the next occurrence in this direction"),
                 "timeout" to prop("number", "seconds to keep scrolling for a match (default 10)")))),
-        tool("mimic_wait", "wait until a node matching the query appears in the active window (polls); returns the matches, or fails on timeout",
+        tool("mimic_wait", "wait until a node matching the query appears in the active window (polls); returns the matches, or fails on timeout. For smaller results use format=compact, fields=center,text,desc. Include label for interactive rows named by child text.",
             schema(listOf("query"), mapOf(
                 "query" to prop("string", "the text/id/class/desc to wait for"),
                 "by" to BY, "match" to MATCH, "filter" to FILTER, "package" to PACKAGE,
+                "format" to FORMAT, "fields" to FIELDS, "max_depth" to DEPTH,
                 "timeout" to prop("number", "seconds to wait (default 10)")))),
         tool("mimic_packages", "list launchable apps as {package, label, component}; optionally filter by a substring of either. the component can be passed straight to mimic_launch",
             schema(emptyList(), mapOf(

@@ -887,6 +887,86 @@ class PasswordTest(unittest.TestCase):
         self.assertIn("android.R.string.paste", body(service, "isPaste"))
 
 
+class ViewSpeedTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_preorder_short_circuit_uses_masked_walk(self):
+        tree = source("NodeTree.kt")
+        first = body(tree, "firstMatch")
+        self.assertIn("walk(masks(it), it, cfg, 0) { true }", first)
+        self.assertNotRegex(first, r"collect|render|rawChildren")
+        walk = body(tree, "walk")
+        self.assertOrder(walk, "selected(masks, node, cfg) && stop(node)) return node",
+                         "cfg.maxDepth < 0 || depth < cfg.maxDepth", "children(masks, node)",
+                         "walk(masks, child, cfg, depth + 1, stop)?.let { return it }")
+        self.assertIn("for (child in children(masks, node))", walk)
+        self.assertIn("else masks.rawChildren(node).asSequence()", body(tree, "children"))
+        self.assertIn("(0 until node.childCount).asSequence().mapNotNull { node.getChild(it) }",
+                      body(tree, "rawChildren"))
+        self.assertNotRegex(walk, r"isVisibleToUser|rawChildren")
+        self.assertIn("val pattern: Regex? by lazy", tree)
+        self.assertIn("runCatching { Regex(it) }.getOrNull()", tree)
+        query = body(tree, "matchesQuery")
+        self.assertNotIn("Regex(", query)
+        self.assertIn("cfg.pattern?.containsMatchIn(hay) == true", query)
+
+    def test_one_selection_per_poll_and_empty_rows(self):
+        commands = source("Commands.kt")
+        for name in ("waitFor", "scrollFor"):
+            poll = commands.split(f"fun {name}(", 1)[1].split("\n    }\n", 1)[0]
+            self.assertOrder(poll, "ViewConfig.from(get)", "while (true)", "service.activeRoot(app)",
+                             "NodeTree.renderMatches(root, cfg)?.let { return ok(it) }")
+            self.assertNotIn("NodeTree.render(", poll)
+        self.assertNotIn("firstMatch", body(commands, "waitFor"))
+        self.assertOrder(commands.split("fun scrollFor(", 1)[1], 'plusFilter("visible")', "if (armed)",
+                         "renderMatches(", "else if (NodeTree.firstMatch(root, cfg) == null)", "armed = true")
+        render = body(source("NodeTree.kt"), "renderMatches")
+        self.assertOrder(render, "val masks = masks(root)", "treeJson(masks, root, cfg, 0)",
+                         "walk(masks, root, cfg, 0)", "if (rows.isEmpty()) return null", "rows.joinToString")
+        self.assertEqual(render.count("walk("), 1)
+        self.assertOrder(body(source("NodeTree.kt"), "treeJson"),
+                         "treeJson(masks, child, cfg, depth + 1) ?: continue",
+                         "(descendants ?: JSONArray()).put(row)",
+                         "if (!selected(masks, node, cfg) && descendants == null) return null",
+                         '"children" in cfg.jsonFields')
+
+    def test_trace_labels_are_fixed(self):
+        trace = source("SpeedTrace.kt")
+        self.assertOrder(trace, "if (!BuildConfig.DEBUG) return block()", "Trace.beginSection(stage.name)",
+                         "finally", "Trace.endSection()")
+        self.assertNotRegex(trace, r"Log\.|println|String|query|token")
+        for name in ("Commands.kt", "Mcp.kt", "NodeTree.kt"):
+            self.assertNotRegex(source(name), r"Trace\.|measured\((?!Stage\.[A-Z_]+\))")
+
+    def test_cli_poll_view_options(self):
+        cli = (pathlib.Path(__file__).resolve().parents[1] / "cli/mimic").read_text()
+        for name, args, expected in (
+            ("wait", ["target"], ["WAIT"]),
+            ("scroll", ["down", "target"], ["SCROLL", "direction", "down"]),
+        ):
+            command = cli.split(f"cmd_{name}() {{", 1)[1].split("\n}", 1)[0]
+            script = r'''need_token() { :; }
+send() { printf "%s\n" "$@"; }
+''' + command
+            result = subprocess.run(["sh", "-ec", script, name, *args, "--fields", "center,label",
+                                     "--max-depth", "0", "--format", "compact"],
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), expected + [
+                "query", "target", "format", "compact", "fields", "center,label", "max_depth", "0"])
+
+    def test_shared_view_controls(self):
+        catalog = source("Mcp.kt")
+        for name in ("dump", "find", "wait", "scroll"):
+            tool = catalog.split(f'tool("mimic_{name}",', 1)[1].split('tool("', 1)[0]
+            for prop in ('"format" to FORMAT', '"fields" to FIELDS', '"max_depth" to DEPTH', "format=compact",
+                         "Include label for interactive rows named by child text"):
+                self.assertIn(prop, tool, name)
+        for key in ("FORMAT", "FIELDS", "MAX_DEPTH"):
+            self.assertIn(f"get(Extras.{key})", source("NodeTree.kt").split("fun from(", 1)[1].split("object NodeTree", 1)[0])
+        self.assertIn("req.query[k] ?: if (args.has(k)", source("HostService.kt"))
+        self.assertIn("intent.getStringExtra(k)", source("CommandReceiver.kt"))
+
+
 class McpContractTest(unittest.TestCase):
     assertOrder = DurableChangesTest.assertOrder
 

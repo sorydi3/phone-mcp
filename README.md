@@ -55,6 +55,8 @@ mimic screenshot                                          # fallback PNG capture
 
 every command prints a JSON envelope (`{"ok":...,"data":...}`) and exits nonzero on error. prefix `--pretty` (requires `jq`) to unwrap and format output for a terminal. see [SKILL.md](SKILL.md) for the full CLI and MCP reference.
 
+For smaller MCP results and debug trace instructions, see [Measuring view commands](docs/view-performance.md).
+
 ## architecture
 
 ```text

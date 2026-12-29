@@ -123,7 +123,7 @@ view (filtering/query run on-device):
   mimic find QUERY [--by text|id|class|desc]
                   [--match exact|contains|regex]
                   [+ any dump option]
-  mimic wait QUERY [--by ...] [--match ...] [--timeout SECONDS] [--package P]
+  mimic wait QUERY [--by ...] [--match ...] [--timeout SECONDS] [+ any dump option]
                   poll the active window until a node matches; returns the matches,
                   or fails on timeout (default 10s). prefer this over sleeping.
                   long waits need the http surface (intents is capped ~8s).
@@ -136,7 +136,7 @@ interact (stateless -- targets re-resolve every call):
   mimic text       VALUE [--id ID | --text T | --class C | --desc D] [--match M]
                    (no target -> types into the currently focused field)
   mimic scroll     up|down|left|right [QUERY] [--match M] [--timeout S] [--steps N]
-                            [--skip-visible]
+                            [--by ...] [--skip-visible] [+ any dump option with QUERY]
                    with QUERY: scroll until a node matching it is on screen, then
                    return the match (already-visible -> returns at once; this is
                    scroll-into-view). it matches only visible nodes -- scrolling
