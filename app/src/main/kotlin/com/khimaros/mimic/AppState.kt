@@ -57,6 +57,7 @@ object AppState {
         if (changed) record(ctx, "surface", "surface" to surface.name.lowercase(), "on" to value) {
             putBoolean(key(surface), value)
         }
+        if (changed && !value && !anySurface(ctx)) KeepAwake.clear("kill")
         changed
     }
 
@@ -162,9 +163,16 @@ object AppState {
     fun setStartOnBoot(ctx: Context, value: Boolean) =
         prefs(ctx).edit().putBoolean(KEY_BOOT, value).apply()
 
+    fun keepAwake(ctx: Context) = prefs(ctx).getBoolean("keep_awake", true)
+
+    fun setKeepAwake(ctx: Context, value: Boolean) = Access.exclusive {
+        prefs(ctx).edit().putBoolean("keep_awake", value).apply()
+        KeepAwake.setting(value)
+    }
+
     // on by default: the per-token authorization rules apply (see Permissions), so
-    // a token alone cannot drive the device. when off, every authenticated request
-    // runs (the token is the only gate).
+    // a token alone cannot drive the device. turning this off skips per-token rules.
+    // the keep-awake cap can still block unattended commands for up to 120 seconds.
     fun requireApproval(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_APPROVAL, true)
 
     fun setRequireApproval(ctx: Context, value: Boolean) = Access.exclusive {

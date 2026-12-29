@@ -643,6 +643,12 @@ wildcard, and with no rule the token's `mode` decides (`allow_all` -> allow,
 app (`rootInActiveWindow.packageName`) for reads/input/screenshot, and `*` for the
 listing; `status`/`pair` are exempt from approval (`status` still needs a token).
 
+After 15 minutes of continuous keep-awake use, the next eligible interactive
+action requires phone approval even under `allow_all` or with approvals off.
+The cap survives restart. A cap-only answer applies once and saves no rule.
+HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
+Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
+
 a launch is resolved once, before it is authorized (`Commands.resolveLaunch`), and the
 result is used for the decision, the prompt, the remembered rule, and `startActivity`, so
 what starts is what was approved:
@@ -846,8 +852,9 @@ the overlay is a `TYPE_ACCESSIBILITY_OVERLAY` (no extra permission); when the
 optional `SYSTEM_ALERT_WINDOW` is granted it upgrades to `TYPE_APPLICATION_OVERLAY`.
 remembering "this app"/"all apps" writes a rule; on timeout the request returns
 `permission_required` so the client retries after approval. every token defaults to
-`ask`; a headless client that cannot answer a prompt is set to `allow_all` from its
-row in the ui so it never blocks.
+`ask`; `allow_all` skips ordinary prompts for unknown pairs. explicit intent confirmation
+still applies. the keep-awake cap can block unattended commands even with `allow_all`
+or approvals off for up to 120 seconds over HTTP or MCP (8 seconds for intents).
 
 prompts, gestures, and approved commands are kept apart by two locks in `MimicService`, both
 of the process, since android may replace the service while requests are running:
@@ -896,6 +903,58 @@ prompt is in front, and is of mimic's own package, so the user would be asked ab
 screen, or a grant for that would cover the prompt. a client that already has access to
 mimic's screen cannot read a prompt either.
 
+## interaction badge and screen timeout
+
+`Commands.runGuarded` acquires a ticket inside the admitted command, after
+the existing checks and command audit. Only INTERACT, TYPE and LAUNCH count.
+WAIT stays READ, including when it asks for permission. An interactive prompt
+gets a separate ticket after its window is added, bounded by the original
+answer deadline. Removal, denial and cancellation give it no grace. Only
+successful execution earns 90 seconds of grace per client. An unsuccessful
+retry leaves any earlier deadline alone.
+
+`Access` serializes the set of outstanding tickets and grace deadlines.
+Revocation prunes invalid permits before transport cancellation. Retiring a
+listener drops its requests. Last surface off, screen off, disabling the
+preference and accessibility disconnect or destruction clear ownership.
+A stale completion cannot recreate it. Window work runs on the main looper
+outside Access. Transition events go to the existing asynchronous audit
+writer. Routine starts, finishes and expirations share a one-minute tally.
+Badge failures are logged once until a badge attaches with a valid window ID.
+Keyguard is sampled outside Access before admission and rendering, and once
+per second while holding the screen on. A locked device loses its lease. A low or unknown battery without charging
+drops pending and grace tickets and blocks new tickets until recovery.
+Status is scoped to the calling client. During execution its remaining time
+is an upper bound, since finishing can shorten the lease.
+
+The first ticket sets a common 15-minute elapsed-realtime deadline. Gaps
+shorter than 90 seconds retain it, including the handoff from dialog to action.
+At the cap all tickets expire. A persisted flag requires a new phone decision
+even with remembered access or automatic approval. DENY still wins. The
+prompt itself cannot hold the screen at this point. Only the approved callback
+with the matching cap generation can re-arm. An old answer or a completion
+from a previous generation cannot do so. The deadline is checked on changes
+as well as by timer. Physical window removal depends on main-loop scheduling.
+
+The indicator uses `TYPE_ACCESSIBILITY_OVERLAY` without draw-over permission.
+`View.keepScreenOn` requests `FLAG_KEEP_SCREEN_ON` for the visible window.
+This ties the request to its lifetime, avoids a wake lock and leaves system
+settings unchanged. The existing modal approval card carries the request
+itself while shown. Window creation or identification failure drops the lease.
+There is no invisible power fallback. Android may suppress the overlay,
+particularly over secure content. Nothing changes or bypasses FLAG_SECURE.
+
+The badge is one line at the top edge. It shows a fixed command name and
+approval state or a generic active message during grace. It identifies the
+client by the first six characters of its generated ID, with +N for other
+clients. It omits labels, credentials, app names, screen data and parameters. No live
+announcements or countdown, and text changes are coalesced at 500 ms.
+A touchable Stop could be hit by a dispatched gesture. The local master
+switch remains the stop control. The badge takes neither focus nor touches.
+Window filtering matches its accessibility window ID and overlay type only.
+An unexpected active badge root fails closed. Display screenshots may include
+badge pixels and transitions can cause the usual unstable-screen refusal.
+
 ## audit log
 
 `AuditLog` records what was decided about access, for the user to look back at. `AuditChain`
@@ -915,6 +974,7 @@ keeps the files, in the app-private directory `files/audit/`.
 | `pairing_opened`, `pairing_refused` | the user starts pairing; a wrong code comes in meanwhile | `attempts_left` |
 | `pairing_closed` | the code can no longer be used | `why`: `code_used`, `expired`, `attempts_used_up`, `replaced`, `cancelled`, `clock` (it was set back) |
 | `surface`, `kill_switch`, `require_approval`, `bind_address` | the switch or address changes | `change`, `surface`, `on`, `surfaces_on`, `address` |
+| `keep_awake` | lease transitions, cap, low battery or window failure | `event`, with counts for `start`, `stop_finished` and `stop_expired` when `event` is `routine`. Process death can lose the pending one-minute tally. |
 | `journal_unreadable` | the journal of the switches made no sense at the start | `change`, `journal` |
 | `app_started` | the app starts | `clients` (how many), and all of the switches as they are |
 | `log_started`, `log_segment`, `log_cleared`, `log_repaired`, `log_exported`, `log_undeleted`, `gap` | the log itself | see below |

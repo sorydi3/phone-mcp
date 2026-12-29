@@ -317,14 +317,14 @@ class ListenerWiringTest(unittest.TestCase):
                                   r"\s+entry\.log\(AuditLog\.INVALID\)\n\s+return fail\(.*\)\n\s+\}\n"
                                   r"\s+entry\.log\(AuditLog\.EXEMPT\)\n"
                                   r"\s+return inTime \{ run\(ctx, action, get\)\.also \{ "
-                                  r"\(it\.data as\? JSONObject\)\?\.put\(\"token_expires\", record\.expires\) \} \}\n\s+\}\n")
-        # what is added to that result is when the client's own token expires, and nothing else is
+                                  r"\(it\.data as\? JSONObject\)\?\.put\(\"token_expires\", record\.expires\)\?\.put\(\"keep_awake\", KeepAwake\.status\(record\.id\)\) \} \}\n\s+\}\n")
+        # what is added to that result is the client's own expiry and wake status. Nothing else is
         # added, or goes by that time: the permit does (see TokenStore.current).
         self.assertEqual(core.count("token_expires"), 1)
         self.assertEqual(len(re.findall(r"\bexpires\b", core)), 1)
         self.assertEqual(guarded.count(".also {"), 3)  # inTime's, this one, and the target's
-        self.assertIn("val command = { if (launch != null) start(ctx, launch, get) "
-                      "else run(ctx, action, get, target, endBy) }\n", guarded)
+        self.assertIn("val result = if (launch != null) start(ctx, launch, get) "
+                      "else run(ctx, action, get, target, endBy)\n", guarded)
         self.assertIn("val admitted = { inTime(command) }\n", guarded)
         # nothing else runs or starts anything: each count is the definition and the uses above
         # (and, for start, the parameter of inTime by that name).
@@ -350,8 +350,8 @@ class ListenerWiringTest(unittest.TestCase):
             r"\s+entry\.log\(AuditLog\.DENIED\)\n"
             r"\s+denied\(ctx, cls, target\)\n"
             r"\s+\}\n"
-            r"\s+Permissions\.Decision\.ASK ->\n"
-            r"\s+ask\(ctx, record, cls, target, launch\?\.shown, promptBy, permit, entry, endBy, command\)\n"
+            r"\s+Permissions\.Decision\.ASK -> \{\n"
+            r"\s+ask\(ctx, record, cls, target, launch\?\.shown, promptBy, permit, entry, endBy, capOnly, command\)\n\s+\}\n"
             r"\s+\}\n"
             # decided, logged, and decided again, and only an ALLOW of the second time runs it.
             r"\s+return follow\(decide\(\)\) \{\n"

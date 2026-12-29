@@ -294,6 +294,17 @@ see [the brief](docs/fork/BRIEF-slice1-safe-defaults.md).
 - [ ] run `make test`, build, lint, and e2e on a host with the android sdk and a device
 - [ ] see how long a save takes with the keystore of a real phone
 
+## bounded interactive sessions
+
+- [x] Add the General toggle, per-command ownership, battery guard, 90-second
+      grace, 15-minute cap with phone reapproval, status and transition audit.
+- [x] Use a passive accessibility badge and the approval window for screen power.
+- [ ] Verify on Android with a short screen timeout, both approval window types,
+      concurrent clients, revoke and kill during a prompt, low battery, screen off,
+      service restart and a sustained session across the cap.
+- [ ] Check foreground binding, pass-through taps, large fonts, password fields,
+      secure screens and screenshot inclusion on device.
+
 ## backlog
 
 - a key from the android keystore for the audit chain, so that root cannot simply make up a new one.

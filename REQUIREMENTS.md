@@ -243,7 +243,8 @@ that local server require.
 
 - R8.1 a global "fine-grained permissions" mode, on by default: every command is
   authorized per token before it runs, so a fresh install cannot be driven by a
-  token alone. the user may turn it off (the token is then the only gate).
+  token alone. turning it off skips per-token rules. the keep-awake cap can still
+  block unattended commands for up to 120 seconds (R8.3).
 - R8.2 authorization is keyed by (token, action class, target app). classes:
   read (dump/find/wait), interact (tap/long-press/swipe/click/scroll/global), type
   (set-text), launch, screenshot, packages; status and pair are exempt. the target
@@ -252,8 +253,12 @@ that local server require.
   it starts, however it is asked for; a package and component that disagree are
   refused.
 - R8.3 each token has a mode: ask (prompt on an unknown class/app) or allow-all
-  (never prompt). every client defaults to ask; a headless client that cannot
-  answer a prompt is set to allow-all from its row in the ui.
+  (allow unknown pairs by default). every client defaults to ask. explicit
+  intent confirmation still applies. After 15 minutes of continuous keep-awake use, the next eligible interactive
+  action requires phone approval even under `allow_all` or with approvals off.
+  The cap survives restart. A cap-only answer applies once and saves no rule.
+  HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
+  Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
 - R8.4 on an unknown (class, app) the user is prompted over the foreground app
   (allow or deny, with remember scope: once, this app, or all apps). the request
   blocks until the answer or a per-surface timeout (the localhost surfaces wait

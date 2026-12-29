@@ -245,10 +245,13 @@ app's **http** surface and the cli will use it.
 - `accessibility service not enabled`: enable it in accessibility settings.
 - `no node matched query`: widen the query or `--match contains`; confirm with
   `mimic find`.
-- `permission_required`: the device has "fine-grained permissions" on (the default)
-  and a prompt is waiting on screen. the command blocks until the user answers; if it times out
-  first you get this -- the user approves the prompt (optionally "remember"), then
-  run the command again. `permission_denied` means the user (or a saved rule)
+- `permission_required` means the request needs on-device approval. If it timed
+  out, retry when the user can answer. After 15 minutes of continuous keep-awake use, the next eligible interactive
+  action requires phone approval even under `allow_all` or with approvals off.
+  The cap survives restart. A cap-only answer applies once and saves no rule.
+  HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
+  Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
+  `permission_denied` means the user (or a saved rule)
   rejected it; do not retry blindly.
 - `permission_required: the device is busy`: another request's prompt or command was in the way,
   so the user was not asked. run the command again a little later.

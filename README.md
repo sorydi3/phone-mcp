@@ -57,6 +57,30 @@ every command prints a JSON envelope (`{"ok":...,"data":...}`) and exits nonzero
 
 For smaller MCP results and debug trace instructions, see [Measuring view commands](docs/view-performance.md).
 
+## keeping the screen on
+
+**General → Keep screen on during interaction** is on by default. With accessibility
+connected, Phone MCP asks Android to keep an already lit screen on during an
+interactive approval prompt, an authorized action and up to 90 seconds after success.
+This covers tap, click, long press, swipe, scroll, set text, global navigation and
+launch on all three surfaces. Wait only observes the screen. Like status, dump,
+find, packages and screenshot, it never starts or extends this time.
+
+The small **Phone MCP** badge at the top edge lets touches pass through. During
+approval, the phone's approval card takes its place. Screenshots may include
+the badge. Use the **General** master switch to stop access, or disable only
+keep-awake to let Android use its usual timeout. Turning off the screen ends
+the current lease. Phone MCP never wakes or unlocks the phone.
+
+After 15 minutes of continuous keep-awake use, the next eligible interactive
+command waits for phone approval before it runs. This can block unattended
+clients even with `allow_all` or approvals off for up to 120 seconds over
+HTTP or MCP (8 seconds for intents).
+At 15% battery or lower without charging, only an action already running can
+finish with the screen held on. Authenticated status includes your own
+`keep_awake.active` and `remaining_ms`. These report the app's window request.
+Android can still hide overlays or turn off the screen.
+
 ## architecture
 
 ```text

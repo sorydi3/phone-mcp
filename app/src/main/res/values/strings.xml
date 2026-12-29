@@ -81,6 +81,8 @@
     <string name="overlay_state">draw over apps: %1$s</string>
     <string name="overlay_perm">grant draw over apps</string>
     <string name="prompt_title">Phone MCP: allow this action?</string>
+    <string name="prompt_cap">15-minute limit reached. Allow %1$s (%2$s) to %3$s %4$s this once and keep the screen on?</string>
+    <string name="awake_failed">Keep screen on unavailable. Android could not show the badge.</string>
     <string name="prompt_fmt">%1$s (%2$s) wants to %3$s %4$s.</string>
     <string name="scope_once">just this once</string>
     <string name="scope_this_app">remember for this app</string>
@@ -131,4 +133,5 @@
     <string name="mode_desc">mode %1$s</string>
     <string name="grant_row_fmt">%1$s %2$s %3$s</string>
     <string name="no_grants">no grants yet</string>
+    <string name="keep_awake">Keep screen on during interaction</string>
 </resources>

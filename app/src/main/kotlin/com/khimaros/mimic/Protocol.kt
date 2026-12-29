@@ -292,7 +292,12 @@ object Defaults {
     // prompt before giving up (kept under the intents broadcast window so `am`
     // does not anr; longer for the localhost surfaces a client holds open).
     const val MODE_ASK = "ask"             // prompt on unknown (class, app)
-    const val MODE_ALLOW_ALL = "allow_all" // never prompt (headless clients)
+    const val MODE_ALLOW_ALL = "allow_all" // allow unknown pairs, subject to intent and cap prompts
+    // After 15 minutes of continuous keep-awake use, the next eligible interactive
+    // action requires phone approval even under `allow_all` or with approvals off.
+    // The cap survives restart. A cap-only answer applies once and saves no rule.
+    // HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
+    // Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
     // the localhost surfaces hold the request open long enough for a human to
     // answer the prompt, so the one call returns the real allow/deny result.
     // intents is capped under the ~10s broadcast window to avoid an anr. both cover the wait

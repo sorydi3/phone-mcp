@@ -152,6 +152,10 @@ class MainActivity : Activity() {
         wireSurface(swHttp, AppState.http(this), true) { AppState.setHttp(this, it); syncMaster() }
         wireSurface(swMcp, AppState.mcp(this), true) { AppState.setMcp(this, it); syncMaster() }
         wireSurface(swMaster, AppState.anySurface(this), true) { AppState.setAllSurfaces(this, it); syncSurfaceSwitches() }
+        findViewById<Switch>(R.id.sw_awake).apply {
+            isChecked = AppState.keepAwake(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> AppState.setKeepAwake(this@MainActivity, on) }
+        }
         findViewById<Switch>(R.id.sw_approval).apply {
             isChecked = AppState.requireApproval(this@MainActivity)
             setOnCheckedChangeListener { _, checked -> AppState.setRequireApproval(this@MainActivity, checked) }
@@ -350,8 +354,16 @@ class MainActivity : Activity() {
             else getString(R.string.bind_warning)
     }
 
+    private val awakeListener: () -> Unit = {
+        findViewById<Switch>(R.id.sw_awake).setText(
+            if (KeepAwake.windowFailed) R.string.awake_failed else R.string.keep_awake
+        )
+    }
+
     override fun onResume() {
         super.onResume()
+        KeepAwake.onWindowChanged = awakeListener
+        awakeListener()
         // the host server process may have been killed (reinstall, swipe-away)
         // while its surface prefs stay on; reconcile so opening the app brings
         // the server back up to match the toggles.
@@ -369,6 +381,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         presenting++
+        if (KeepAwake.onWindowChanged === awakeListener) KeepAwake.onWindowChanged = null
         if (HostService.onBoundChanged === boundListener) HostService.onBoundChanged = null
         if (Storage.onChanged === storageListener) Storage.onChanged = null
         if (onChanged === changedListener) onChanged = null

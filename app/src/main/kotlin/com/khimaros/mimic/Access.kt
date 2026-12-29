@@ -46,6 +46,7 @@ object Access {
         val cancelled = ArrayList<Delivery>()
         val result = exclusive {
             block().also {
+                KeepAwake.revoked()
                 for ((thread, permit) in waiting) if (!permit.valid()) thread.interrupt()
                 delivering.filterTo(cancelled) { !it.permit.valid() }
             }

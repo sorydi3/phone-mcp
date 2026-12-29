@@ -86,6 +86,7 @@ class MimicService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        KeepAwake.connect(this)
         instance = this
         unended.set(null)  // android tells a new service nothing about the old one's gestures
     }
@@ -102,6 +103,7 @@ class MimicService : AccessibilityService() {
 
     private fun disconnected() {
         if (instance !== this) return
+        KeepAwake.disconnect(this)
         instance = null
         unended.set(null)
     }
@@ -147,7 +149,7 @@ class MimicService : AccessibilityService() {
     // intent, if given, is shown in full, and the answer is for this one time only: a
     // remembered one would cover intents that the user has not seen.
     fun promptPermission(
-        label: String, id: String, cls: String, target: String, intent: String?, by: Long,
+        label: String, id: String, cls: String, target: String, intent: String?, by: Long, permit: Access.Permit? = null, capOnly: Boolean = false,
     ): PromptOutcome? {
         check(promptTurn.isHeldByCurrentThread) { "not this request's turn" }
         if (!screen.tryLock(spare(by), TimeUnit.MILLISECONDS)) throw Blocklist.Refused(Blocklist.BUSY_ERROR)
@@ -162,7 +164,17 @@ class MimicService : AccessibilityService() {
         try {
             val latch = CountDownLatch(1)
             val result = AtomicReference<PromptOutcome?>(null)
-            mainHandler.post { showPrompt(label, id, cls, target, intent) { result.set(it); latch.countDown() } }
+            mainHandler.post {
+                if (instance !== this || !Access.exclusive { permit?.valid() != false } || SystemClock.uptimeMillis() >= by) {
+                    latch.countDown()
+                    return@post
+                }
+                showPrompt(label, id, cls, target, intent, capOnly) { result.set(it); latch.countDown() }
+                if (overlayView != null && permit != null) {
+                    promptTicket = KeepAwake.begin(id, permit, cls, cls, promptBy = by)
+                    KeepAwake.refresh()
+                }
+            }
             val answered = latch.await(by - SystemClock.uptimeMillis(), TimeUnit.MILLISECONDS)
             return if (answered) result.get() else null
         } finally {
@@ -185,7 +197,7 @@ class MimicService : AccessibilityService() {
     }
 
     private fun showPrompt(
-        label: String, id: String, cls: String, target: String, intent: String?, onResult: (PromptOutcome) -> Unit,
+        label: String, id: String, cls: String, target: String, intent: String?, capOnly: Boolean, onResult: (PromptOutcome) -> Unit,
     ) {
         removePrompt()
         val wm = getSystemService(WindowManager::class.java)
@@ -195,15 +207,15 @@ class MimicService : AccessibilityService() {
         Palette.of(themed).stylePrompt(view)
         val targetLabel = if (target == Permissions.TARGET_ANY) "any app" else target
         view.findViewById<TextView>(R.id.prompt_text).text =
-            getString(R.string.prompt_fmt, label, id, ActionClass.verb(cls), targetLabel)
+            getString(if (capOnly) R.string.prompt_cap else R.string.prompt_fmt, label, id, ActionClass.verb(cls), targetLabel)
         val scopeGroup = view.findViewById<RadioGroup>(R.id.prompt_scope)
         if (intent != null) {
             view.findViewById<TextView>(R.id.prompt_intent).text = getString(R.string.prompt_intent_fmt, intent)
             view.findViewById<View>(R.id.prompt_intent_box).visibility = View.VISIBLE
-            scopeGroup.visibility = View.GONE
         }
+        if (capOnly || intent != null) scopeGroup.visibility = View.GONE
         fun scope(): Permissions.Scope = when {
-            intent != null || scopeGroup.checkedRadioButtonId == R.id.scope_once -> Permissions.Scope.ONCE
+            capOnly || intent != null || scopeGroup.checkedRadioButtonId == R.id.scope_once -> Permissions.Scope.ONCE
             scopeGroup.checkedRadioButtonId == R.id.scope_all -> Permissions.Scope.ALL_APPS
             else -> Permissions.Scope.THIS_APP
         }
@@ -228,11 +240,119 @@ class MimicService : AccessibilityService() {
         }
     }
 
+    private var promptTicket: AwakeLease.Ticket<Access.Permit>? = null
+
     private fun removePrompt() {
         val v = overlayView ?: return
+        v.keepScreenOn = false
         overlayView = null
+        KeepAwake.finish(promptTicket, false)
+        promptTicket = null
+        KeepAwake.refresh()
         // at once, since promptsUp says right after this that it is gone.
         try { getSystemService(WindowManager::class.java)?.removeViewImmediate(v) } catch (_: Exception) {}
+    }
+
+    // Main thread only, except for the identity read by command workers.
+    private var badge: TextView? = null
+    @Volatile private var badgeId = -1
+    private var nextLabel = ""
+    private var labelDue = 0L
+    private val updateLabel = Runnable {
+        if (badge?.text != nextLabel) badge?.text = nextLabel
+        labelDue = SystemClock.uptimeMillis() + 500
+    }
+
+
+    internal fun hideBadge() {
+        overlayView?.keepScreenOn = false
+        val view = badge ?: return
+        mainHandler.removeCallbacks(updateLabel)
+        view.keepScreenOn = false
+        try {
+            badge = null
+            getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
+        } catch (_: RuntimeException) {
+            view.visibility = View.GONE
+        } finally {
+            badgeId = -1
+        }
+    }
+
+    internal fun showBadge(state: String): Boolean {
+        // The modal card already identifies Phone MCP and asks for approval.
+        // Never stack another window on top of its controls.
+        overlayView?.let {
+            hideBadge()
+            it.keepScreenOn = true
+            return true
+        }
+        val label = "Phone MCP · $state"
+        if (badge?.visibility == View.GONE) hideBadge()
+        badge?.let {
+            nextLabel = label
+            mainHandler.removeCallbacks(updateLabel)
+            mainHandler.postAtTime(updateLabel, labelDue)
+            return it.visibility == View.VISIBLE
+        }
+        val wm = getSystemService(WindowManager::class.java) ?: return false
+        val view = object : TextView(this) {
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                if (badge !== this) return
+                badgeId = runCatching { createAccessibilityNodeInfo().windowId }.getOrDefault(-1)
+                if (badgeId < 0) failed()
+                else KeepAwake.windowAttached(this@MimicService, badgeId)
+            }
+
+            private fun failed() {
+                keepScreenOn = false
+                visibility = View.GONE
+                KeepAwake.windowLost(this@MimicService)
+                mainHandler.post { if (badge === this) hideBadge() }
+            }
+
+            override fun onDetachedFromWindow() {
+                super.onDetachedFromWindow()
+                if (badge === this) failed()
+            }
+        }.apply {
+            text = label
+            textSize = 13f
+            setSingleLine()
+            setTextColor(android.graphics.Color.WHITE)
+            val pad = (4 * resources.displayMetrics.density).toInt()
+            setPadding(2 * pad, pad, 2 * pad, pad)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xF0243545.toInt())
+                cornerRadius = pad * 3f
+            }
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            keepScreenOn = true // ViewRoot applies FLAG_KEEP_SCREEN_ON while visible.
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.TOP or Gravity.END }
+        return try {
+            badge = view
+            wm.addView(view, lp)
+            labelDue = SystemClock.uptimeMillis() + 500
+            true
+        } catch (_: RuntimeException) {
+            hideBadge()
+            false
+        }
+    }
+
+    // A non-focusable, non-touchable overlay should never become active. If
+    // Android nevertheless returns it, fail closed instead of rebinding to it.
+    private fun appRoot() = rootInActiveWindow?.takeUnless { it.windowId >= 0 && it.windowId == badgeId }
+
+    private fun appWindows() = windows.filterNot {
+        it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.id >= 0 && it.id == badgeId
     }
 
     // ---- what may be read and acted on ----
@@ -256,8 +376,8 @@ class MimicService : AccessibilityService() {
         val deadline = System.currentTimeMillis() + Defaults.SCREEN_KNOWN_MS
         while (true) {
             forgetScreen()
-            val active = rootInActiveWindow
-            val shown = windows
+            val active = appRoot()
+            val shown = appWindows()
             val byWindow = shown.map { it.type to it.root }
             val roots = (listOfNotNull(active) + byWindow.mapNotNull { it.second }).distinct()
             if (roots.any { Blocklist.blocks(this, it.packageName?.toString()) }) throw Blocklist.Refused(Blocklist.ERROR)
@@ -303,7 +423,7 @@ class MimicService : AccessibilityService() {
     // it went by.
     private fun requireGesture(app: String, x1: Int, y1: Int, x2: Int, y2: Int, press: Boolean): List<Shown> {
         val roots = requireTouchable(app)
-        val shown = windows.sortedByDescending { it.layer }
+        val shown = appWindows().sortedByDescending { it.layer }
         val first = shown.firstOrNull { holds(it, x1, y1) } ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
         val root = first.root
         var pastes = false
@@ -351,7 +471,7 @@ class MimicService : AccessibilityService() {
             val before = requireGesture(app, x1, y1, x2, y2, press)
             meanwhile()
             requireTouchable(app)
-            if (windows.sortedByDescending { it.layer }.map { seen(it) } == before) return
+            if (appWindows().sortedByDescending { it.layer }.map { seen(it) } == before) return
         }
         throw Blocklist.Refused(Blocklist.MOVING_ERROR)
     }
@@ -406,7 +526,7 @@ class MimicService : AccessibilityService() {
     // returns which windows are on screen, to tell whether that changed.
     private fun requireCapturable(app: String): List<Int> {
         if (allowedRoots(app).any { NodeTree.showsSecret(it) }) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
-        return windows.map { it.id }
+        return appWindows().map { it.id }
     }
 
     // an answered prompt stays on screen for a moment, and would count as our own screen. then
@@ -415,8 +535,8 @@ class MimicService : AccessibilityService() {
         val deadline = System.currentTimeMillis() + Defaults.PROMPT_GONE_MS
         while (System.currentTimeMillis() < deadline) {
             forgetScreen()
-            val front = rootInActiveWindow
-            if (!promptUp() && front?.packageName != null && !isPrompt(front) && windows.none { overlaid(it) }) return
+            val front = appRoot()
+            if (!promptUp() && front?.packageName != null && !isPrompt(front) && appWindows().none { overlaid(it) }) return
             Thread.sleep(Defaults.SCREEN_POLL_MS)
         }
     }
@@ -427,7 +547,7 @@ class MimicService : AccessibilityService() {
     // ---- view ----
 
     // only the name, to compare: this checks nothing.
-    fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
+    fun foregroundPackage(): String? = appRoot()?.packageName?.toString()
 
     // the app in front, to authorize against. it may be a blocked one: check before naming it.
     // refused while a prompt is up, whatever is in front: a prompt would pass for mimic itself,
@@ -437,7 +557,7 @@ class MimicService : AccessibilityService() {
         val deadline = System.currentTimeMillis() + Defaults.SCREEN_KNOWN_MS
         while (true) {
             forgetScreen()
-            val root = rootInActiveWindow
+            val root = appRoot()
             if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)
             val name = root?.packageName?.toString()
             if (root != null && name != null && !isPrompt(root)) return name
@@ -449,7 +569,7 @@ class MimicService : AccessibilityService() {
     // all that is read later through this root is from the same window, so of the same app.
     fun activeRoot(app: String): AccessibilityNodeInfo {
         requireAllowed(app)
-        val root = rootInActiveWindow ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        val root = appRoot() ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
         // another window may have become active since.
         val front = root.packageName?.toString()
         if (Blocklist.blocks(this, front)) throw Blocklist.Refused(Blocklist.ERROR)

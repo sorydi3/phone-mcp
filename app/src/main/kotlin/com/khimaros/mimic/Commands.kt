@@ -118,7 +118,7 @@ object Commands {
                 }
                 entry.log(AuditLog.EXEMPT)
                 // with when the client's own token expires, so that it can tell its user in time.
-                return inTime { run(ctx, action, get).also { (it.data as? JSONObject)?.put("token_expires", record.expires) } }
+                return inTime { run(ctx, action, get).also { (it.data as? JSONObject)?.put("token_expires", record.expires)?.put("keep_awake", KeepAwake.status(record.id)) } }
             }
             // both ask android, so before the commit.
             val launch = try {
@@ -137,15 +137,31 @@ object Commands {
                 entry.refused(e)
                 return fail(e.message ?: Blocklist.ERROR)
             }
-            val command = { if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy) }
+            var barrier: Any? = null
+            val command = {
+                val ticket = KeepAwake.begin(record.id, permit, cls, action, barrier)
+                var success = false
+                try {
+                    val result = if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy)
+                    success = result.ok
+                    result
+                } finally {
+                    KeepAwake.finish(ticket, success)
+                }
+            }
             val admitted = { inTime(command) }
+            var capOnly = false
             val decide = {
+                val unlocked = AwakeLease.interactive(cls) && KeepAwake.unlocked()
                 permit.commit {
                     val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
                     val decided = if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
                     else Permissions.decision(ctx, client.id, client.mode, cls, target)
                     // with nothing to start there is nothing to ask: start only says why.
-                    val mustAsk = launch != null && launch.intent != null && launch.shown != null
+                    barrier = KeepAwake.barrier(cls, unlocked)
+                    capOnly = barrier != null && decided == Permissions.Decision.ALLOW
+                    val mustAsk = capOnly ||
+                        (launch != null && launch.intent != null && launch.shown != null)
                     if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided
                 }
             }
@@ -156,8 +172,9 @@ object Commands {
                     entry.log(AuditLog.DENIED)
                     denied(ctx, cls, target)
                 }
-                Permissions.Decision.ASK ->
-                    ask(ctx, record, cls, target, launch?.shown, promptBy, permit, entry, endBy, command)
+                Permissions.Decision.ASK -> {
+                    ask(ctx, record, cls, target, launch?.shown, promptBy, permit, entry, endBy, capOnly, command)
+                }
             }
             return follow(decide()) {
                 if (entry.log(AuditLog.ALLOWED)) follow(decide(), admitted) else fail(AuditLog.ERROR)
@@ -180,7 +197,7 @@ object Commands {
 
     private fun ask(
         ctx: Context, record: TokenStore.Record, cls: String, target: String, shown: String?, promptBy: Long,
-        permit: Access.Permit, entry: AuditLog.Command, endBy: Long, command: () -> Result,
+        permit: Access.Permit, entry: AuditLog.Command, endBy: Long, capOnly: Boolean, command: () -> Result,
     ): Result {
         val service = MimicService.instance
         if (service == null) {
@@ -198,7 +215,7 @@ object Commands {
         try {
             // blocks until the user answers the on-device prompt or the window closes.
             val outcome = try {
-                permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy) }
+                permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly) }
             } catch (e: Blocklist.Refused) {
                 permit.check()
                 entry.refused(e)
@@ -210,7 +227,7 @@ object Commands {
             }
             // only in a commit.
             val remember = {
-                if (outcome.scope == Permissions.Scope.ONCE) {
+                if (capOnly || outcome.scope == Permissions.Scope.ONCE) {
                     null
                 } else {
                     val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target

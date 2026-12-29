@@ -486,10 +486,10 @@ class LaunchTargetTest(unittest.TestCase):
                      "require(text.length <= Defaults.INTENT_SHOWN_MAX)"):
             self.assertIn(part, describe)
         self.assertNotRegex(describe, r"take\(|substring|ellipsi")
-        self.assertIn("promptPermission(record.label, record.id, cls, target, shown, promptBy)", body(self.text, "ask"))
+        self.assertIn("promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly)", body(self.text, "ask"))
         prompt = body(source("MimicService.kt"), "showPrompt")
         self.assertIn("getString(R.string.prompt_intent_fmt, intent)", prompt)
-        self.assertRegex(prompt, r"intent != null \|\| .* -> Permissions\.Scope\.ONCE\n")
+        self.assertRegex(prompt, r"capOnly \|\| intent != null \|\| .* -> Permissions\.Scope\.ONCE\n")
 
     def test_chooser_is_refused(self):
         # what android would start is not among the matches, so there is no intent to start.
@@ -555,7 +555,7 @@ class BlocklistTest(unittest.TestCase):
             ("globalNav", "requireAllowed(app)", "performGlobalAction("),
             ("clickNode", "requireClick(app, n)", "n.performAction("),
             ("setNodeText", "requireTouchable(app)", "node.performAction("),
-            ("activeRoot", "requireAllowed(app)", "rootInActiveWindow"),
+            ("activeRoot", "requireAllowed(app)", "appRoot()"),
             ("captureScreenshot", "requireCapturable(app)", "shoot("),
             # and what these go by.
             ("requireGesture", "requireTouchable(app)", "Blocklist.PASSWORD_ERROR"),
@@ -572,7 +572,7 @@ class BlocklistTest(unittest.TestCase):
         self.assertNotRegex(source("Commands.kt"), r"rootInActiveWindow|performAction|dispatchGesture")
         # every window counts, and one that cannot be told is refused.
         roots = body(service, "allowedRoots")
-        for part in ("shown.map", "rootInActiveWindow", "Blocklist.blocks(", "Blocklist.UNKNOWN_ERROR",
+        for part in ("shown.map", "appRoot()", "Blocklist.blocks(", "Blocklist.UNKNOWN_ERROR",
                      "front == null || shown.none { it.id == active?.windowId }"):
             self.assertIn(part, roots)
         self.assertIn("isOwn(it) }) throw", body(service, "requireTouchable"))
@@ -685,9 +685,9 @@ class BlocklistTest(unittest.TestCase):
     def test_prompt_does_not_pass_for_mimics_own_screen(self):
         service = source("MimicService.kt")
         # a prompt counts as up before it is in front, so the check comes after the look.
-        self.assertOrder(body(service, "front"), "val root = rootInActiveWindow",
+        self.assertOrder(body(service, "front"), "val root = appRoot()",
                          "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)", "!isPrompt(root)) return name")
-        self.assertOrder(body(service, "activeRoot"), "val root = rootInActiveWindow",
+        self.assertOrder(body(service, "activeRoot"), "val root = appRoot()",
                          "if (app == packageName && (promptUp() || isPrompt(root))) throw", "return root")
         self.assertIn("if (app == packageName && (promptUp() || !activity)) throw", body(service, "allowedRoots"))
         self.assertIn("root.window?.type != AccessibilityWindowInfo.TYPE_APPLICATION", body(service, "isPrompt"))
@@ -757,6 +757,79 @@ class BlocklistTest(unittest.TestCase):
         self.assertOrder(body(blocklist, "beginRemove"), "Storage.offer(", "{ Storage.give(ctx, offer) }")
         self.assertIn("Blocklist.encode(state.blocks)", body(storage, "encode"))
         self.assertNotIn("catch", body(blocklist, "decode"))
+
+
+class KeepAwakeTest(unittest.TestCase):
+    assertOrder = DurableChangesTest.assertOrder
+
+    def test_badge_guards_and_audit(self):
+        awake = source("KeepAwake.kt")
+        self.assertIn("isKeyguardLocked == false", awake)
+        for name in ("begin", "barrier", "render"):
+            self.assertIn("!unlocked", body(awake, name))
+        self.assertIn('if (!unlocked()) Access.exclusive { clear("locked") }', awake)
+        self.assertIn("Context.RECEIVER_NOT_EXPORTED", awake)
+        self.assertOrder(body(awake, "windowLost"), 'if (!windowFailed) event("window_failed")',
+                         "windowFailed = true", 'clear("window_failed")')
+        self.assertNotIn('"window_lost"', awake)
+        self.assertIn("windowLost(host)", body(awake, "render"))
+        self.assertEqual(awake.count("windowFailed = false"), 2)
+        self.assertIn("service === s && id >= 0) windowFailed = false", body(awake, "windowAttached"))
+        service = source("MimicService.kt")
+        self.assertIn("if (badgeId < 0) failed()", service)
+        self.assertIn("if (badge === this) failed()", service)
+        self.assertIn("KeepAwake.windowLost(this@MimicService)", service)
+        self.assertIn("KeepAwake.windowAttached(this@MimicService, badgeId)", service)
+        self.assertIn("if (KeepAwake.windowFailed) R.string.awake_failed", source("MainActivity.kt"))
+        self.assertOrder(body(source("Commands.kt"), "runGuarded"), "KeepAwake.unlocked()",
+                         "permit.commit {", "KeepAwake.barrier(cls, unlocked)")
+        self.assertOrder(body(awake, "event"), 'setOf("start", "stop_finished", "stop_expired")',
+                         'post("routine", counts)', "60_000L", "post(reason)")
+        self.assertIn("ticket.owner.take(6)", body(source("AwakeLease.kt"), "badge"))
+
+
+    def test_lease(self):
+        if not (shutil.which("kotlinc") and shutil.which("java")):
+            if os.environ.get("CI"):
+                self.fail("CI requires kotlinc and java for lease fixtures")
+            self.skipTest("requires kotlinc and java")
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = pathlib.Path(tmp) / "lease.jar"
+            fixture = pathlib.Path(__file__).with_name("AwakeLeaseTest.kt")
+            subprocess.run(["kotlinc", SRC / "Protocol.kt", SRC / "AwakeLease.kt", fixture,
+                            "-include-runtime", "-d", jar], check=True)
+            subprocess.run(["java", "-jar", jar], check=True)
+
+    def test_window_is_only_an_indicator(self):
+        service = source("MimicService.kt")
+        show = service.split("fun showBadge(", 1)[1].split("\n    }", 1)[0]
+        for flag in ("FLAG_NOT_TOUCHABLE", "FLAG_NOT_FOCUSABLE", "TYPE_ACCESSIBILITY_OVERLAY",
+                     "IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS", "keepScreenOn = true"):
+            self.assertIn(flag, show)
+        self.assertNotRegex(show, r"setOnClick|record|token|target|packageName")
+        self.assertIn("removeViewImmediate", body(service, "hideBadge"))
+        self.assertIn("it.id == badgeId", body(service, "appWindows"))
+        self.assertIn("rootInActiveWindow?.takeUnless", body(service, "appRoot"))
+        for name in ("allowedRoots", "requireGesture", "requireSteady", "awaitPromptGone", "requireCapturable"):
+            self.assertIn("appWindows()", body(service, name))
+        manifest = (SRC.parents[3] / "AndroidManifest.xml").read_text()
+        self.assertNotRegex(manifest, "WRITE_SETTINGS|WAKE_LOCK")
+        self.assertNotIn("SCREEN_OFF_TIMEOUT", service + source("KeepAwake.kt"))
+
+    def test_revocation_and_cap(self):
+        self.assertIn("KeepAwake.revoked()", body(source("Access.kt"), "revoking"))
+        self.assertIn('KeepAwake.clear("kill")', body(source("AppState.kt"), "set"))
+        self.assertIn("KeepAwake.disconnect(this)", body(source("MimicService.kt"), "disconnected"))
+        self.assertOrder(body(source("Commands.kt"), "runGuarded"), "barrier = KeepAwake.barrier(cls, unlocked)",
+                         "capOnly = barrier != null && decided == Permissions.Decision.ALLOW", "val mustAsk = capOnly ||")
+        self.assertOrder(body(source("Commands.kt"), "ask"), "if (capOnly || outcome.scope == Permissions.Scope.ONCE)",
+                         "null\n                } else {\n                    val t =", "Permissions.remember(")
+        prompt = body(source("MimicService.kt"), "showPrompt")
+        self.assertIn("if (capOnly) R.string.prompt_cap", prompt)
+        self.assertIn("if (capOnly || intent != null) scopeGroup.visibility = View.GONE", prompt)
+        self.assertIn("level * 100 <= scale * 15", source("KeepAwake.kt"))
+        self.assertIn("!permit.valid()", body(source("KeepAwake.kt"), "begin"))
+        self.assertNotIn("setKeepAwake", source("Commands.kt"))
 
 
 class PasswordTest(unittest.TestCase):
@@ -1012,7 +1085,7 @@ class AuditTest(unittest.TestCase):
         # command starts, whichever it is.
         self.assertRegex(guarded, r"val inTime = \{ start: \(\) -> Result ->\n\s+if \(SystemClock\.uptimeMillis\(\) < endBy\) \{\n"
                                   r"\s+start\(\)\.also \{ if \(it\.late\) entry\.expired\(\) \}\n\s+\} else \{\n\s+entry\.expired\(\)\n\s+fail\(LATE_ERROR\)\n")
-        self.assertIn("val command = { if (launch != null) start(", guarded)
+        self.assertOrder(guarded, "val command = {", "KeepAwake.begin(", "val result = if (launch != null) start(", "finally {", "KeepAwake.finish(ticket, success)")
         self.assertIn("val admitted = { inTime(command) }\n", guarded)
         self.assertIn("return inTime { run(ctx, action, get).also {", guarded)
         # what is no command does not run, and is on record.
@@ -1349,9 +1422,10 @@ class AuditTest(unittest.TestCase):
         ):
             self.assertRegex(body(state, name), change, name)
         self.assertIn('record(ctx, "kill_switch", "surfaces_on" to true)', body(state, "setAllSurfaces"))
-        # nothing else edits them: besides record there are start on boot, which gives no access,
+        # nothing else edits them: besides record there are boot and keep-awake, which give no access,
         # and the two edits that take what is done out of the journal.
-        self.assertEqual(state.count(".edit()"), 5)  # with record's call of the edit it is given
+        self.assertIn('putBoolean("keep_awake", value)', body(state, "setKeepAwake"))
+        self.assertEqual(state.count(".edit()"), 6)  # with record's call of the edit it is given
         self.assertEqual(body(state, "forgetLogged").count(".edit()"), 2)
         self.assertIn("putBoolean(KEY_BOOT, value)", state)
         # what is missing in the log is found at the next start, before that is on record.
@@ -1472,9 +1546,10 @@ class AuditTest(unittest.TestCase):
         # entries are put together there, or from fixed names and values of the app's own.
         posts = [(path.name, args) for path in SRC.glob("*.kt") if path.name != "AuditLog.kt"
                  for args in re.findall(r"AuditLog\.post\((.*)\)", source(path.name))]
-        self.assertEqual(len(posts), 3)
+        self.assertIn(("KeepAwake.kt", 'app, "keep_awake", "event" to reason, *fields'), posts)
+        self.assertEqual(len(posts), 4)
         posts += [("AppState.kt", args) for args in re.findall(r"(?<!fun )\brecord\((.*?)\)", source("AppState.kt"))]
-        self.assertEqual(len(posts), 3 + 5)
+        self.assertEqual(len(posts), 4 + 5)
         for name, args in posts:
             self.assertNotRegex(args, r"\.token\b|\bcode\b|\blabel\b|\bget\(", name)
 
