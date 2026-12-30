@@ -4091,6 +4091,23 @@ def _maps_main():
     assert adb.top_activity().startswith(MAPS + "/")
 
 
+def _settings_display():
+    # Keep Settings home underneath for Navigate up. Finish both transitions
+    # before approval, when a temporary loss of the foreground cannot pause us.
+    adb.shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
+    adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
+    deadline = time.monotonic() + 8
+    previous = None
+    while True:
+        activity = adb.top_activity()
+        if (activity == previous and activity.startswith(SETTINGS + "/")
+                and activity.endswith("DisplaySettingsActivity")):
+            return
+        previous = activity
+        assert time.monotonic() < deadline, ("Display did not settle", activity)
+        time.sleep(0.25)
+
+
 def _start_session(token, client, identity, target, launch, *, ask_type=False):
     adb.hook("set_mode", id=identity, mode="allow_all")
     adb.hook("grant", id=identity, **{"class": "launch"}, target=target, allow="true")
@@ -4130,7 +4147,9 @@ def session_client(token, request):
         pytest.skip("overlay inspection requires Android 10")
     toolbar = getattr(request, "param", None) == "toolbar"
     maps = toolbar and adb.shell("pm", "path", MAPS).startswith("package:")
-    target, launch = (MAPS, _maps_main) if maps else (SETTINGS, _settings_main)
+    target = MAPS if maps else SETTINGS
+    settings_launch = _settings_display if toolbar else _settings_main
+    launch = _maps_main if maps else settings_launch
     client, identity = _ask_client("sessionchecks")
     try:
         _start_session(token, client, identity, target, launch,
@@ -4493,11 +4512,12 @@ def test_session_toolbar_tap(session_client, token, capsys):
             # Switching apps pauses the Maps grant. Stop it and approve a new
             # Settings session without interacting with any Maps setup UI.
             _session_button("Stop")
-            _start_session(token, client, identity, SETTINGS, _settings_main)
+            _start_session(token, client, identity, SETTINGS, _settings_display)
             front = SETTINGS
             target = "Settings-fallback-onboarding"
     if front == SETTINGS:
-        adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
+        with capsys.disabled():
+            print(f"Toolbar tap target={target}", flush=True)
         point = _toolbar_point(client, front, h)
     before = adb.top_activity()
     assert before.startswith(front + "/")
