@@ -71,10 +71,9 @@ def locked():
 
 def install():
     adb("install", "-r", "-g", str(APK)).check_returncode()
-    # Settings can hide application overlays. On a clean emulator, exercise
-    # the default accessibility overlay through the read-only prompt provider.
-    if os.environ.get("MIMIC_ACCESSIBILITY_OVERLAY") != "1":
-        shell("appops", "set", PKG, "SYSTEM_ALERT_WINDOW", "allow")
+    # grant the optional draw-over permission so the approval prompt uses the
+    # application overlay, which uiautomator can dump and tap.
+    shell("appops", "set", PKG, "SYSTEM_ALERT_WINDOW", "allow")
 
 
 def enable_accessibility():
@@ -603,8 +602,16 @@ def tap_prompt_button(button):
         assert current is not None, f"prompt button changed: {resource}"
         x, y = _center(current)
         if 0 < x < w and 0 < y < h - 120:
-            tap_node(current)
-            wait_prompt(shown=False, timeout=4)
+            # A short stationary press sends distinct down and up events.
+            adb("shell", "input", "swipe", str(x), str(y), str(x), str(y), "100").check_returncode()
+            try:
+                wait_prompt(shown=False, timeout=4)
+            except AssertionError:
+                print(f"{resource} at {x},{y} on {w}x{h}, bounds {current.get('bounds')}")
+                for line in shell("dumpsys", "input").splitlines():
+                    if "touchableRegion" in line or "FocusedWindow" in line:
+                        print(line)
+                raise
             return
         shell("input", "swipe", str(w // 2), str(h * 2 // 3), str(w // 2), str(h // 3), "350")
     raise AssertionError(f"{resource} outside {w}x{h}: {current.get('bounds')}")
