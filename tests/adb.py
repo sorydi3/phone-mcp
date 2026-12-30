@@ -71,9 +71,10 @@ def locked():
 
 def install():
     adb("install", "-r", "-g", str(APK)).check_returncode()
-    # grant the optional draw-over permission so the approval prompt uses the
-    # application overlay, which uiautomator can dump and tap.
-    shell("appops", "set", PKG, "SYSTEM_ALERT_WINDOW", "allow")
+    # Settings can hide application overlays. On a clean emulator, exercise
+    # the default accessibility overlay through the read-only prompt provider.
+    if os.environ.get("MIMIC_ACCESSIBILITY_OVERLAY") != "1":
+        shell("appops", "set", PKG, "SYSTEM_ALERT_WINDOW", "allow")
 
 
 def enable_accessibility():
