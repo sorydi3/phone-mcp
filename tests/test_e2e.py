@@ -4721,11 +4721,12 @@ def _keyboard_bounds():
     deadline = time.monotonic() + 6
     previous = None
     while True:
-        bounds = next((v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
+        imes = [v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2]
+        bounds = imes[0] if len(imes) == 1 else None
         if bounds and bounds == previous and bounds[3] > bounds[1]:
             return bounds
         previous = bounds
-        assert time.monotonic() < deadline, "no stable visible keyboard"
+        assert time.monotonic() < deadline, ("no stable visible keyboard", imes)
         time.sleep(.25)
 
 
@@ -4765,6 +4766,60 @@ def _device_name_target(client):
     raise AssertionError(("missing Device name", screens))
 
 
+def _space_point(nodes, ime, display, method):
+    l, t, r, b = ime
+    if not (0 <= l < r and 0 <= t < b):
+        return None
+    keys = [n for n in nodes if any((n.get(k) or "").strip().casefold() == "space"
+                                    for k in ("desc", "text"))]
+    if keys:
+        if len(keys) == 1 and len(keys[0].get("bounds") or []) == 4:
+            x, y, right, bottom = keys[0]["bounds"]
+            if l <= x < right <= r and t <= y < bottom <= b:
+                return (x + right) // 2, (y + bottom) // 2
+        return None
+
+    # Pixel 6, API 34 Gboard, run 52804071067. The old 8/9 tap at
+    # (540,2302) hit DeadZone at local y=28: navigation starts at 2274.
+    # With bottom 2400, floor(height/9)=98 implies height 882..890.
+    # Aim halfway across, half a row above navigation (header + 4 rows).
+    if (display == (1080, 2400) and (l, r, b) == (0, 1080, 2400)
+            and 882 <= b - t <= 890 and method.startswith("com.google.android.inputmethod.latin/")):
+        key_bottom = b - 126  # 48 dp at 420 dpi, matching the logged dead zone
+        return (l + r) // 2, key_bottom - (key_bottom - t) // 10
+
+
+def _space_target(client, bounds, pill, pause):
+    display = adb.current_screen_size()
+    method = adb.shell("settings", "get", "secure", "default_input_method").strip()
+    deadline = time.monotonic() + 6
+    previous = None
+    while True:
+        nodes = _session_nodes(client)
+        editors = [n for n in nodes if n.get("class", "").endswith("EditText")]
+        editor = editors[0] if len(editors) == 1 else {}
+        # Flat dumps omit focus. Check the IME client's served view for
+        # android:id/edit and the View.toString() input-focus flag (.F...).
+        state = adb.shell("dumpsys", "input_method")
+        served = re.findall(r"mServedView=([^\n]+)", state)
+        focused = [v for v in served if re.search(
+            r"EditText\{\S+ V\S+ \SF\S* .*android:id/edit\b", v)]
+        imes = [v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2]
+        point = _space_point(nodes, bounds, display, method)
+        info = dict(tap=point, ime=imes, expected=bounds, editor=editor.get("bounds"),
+                    focused=focused, served=served, pill=pill, pause=pause,
+                    display=display, method=method, labels=_labels(nodes))
+        assert pill["bottom"] <= bounds[1] and pause["bottom"] <= bounds[1], info
+        snapshot = (info, editor.get("text"))
+        if (point and imes == [bounds] and len(focused) == 1 and "text" in editor
+                and editor.get("bounds") and editor["bounds"][3] <= bounds[1]
+                and snapshot == previous):
+            return point, editor["text"], info
+        previous = snapshot
+        assert time.monotonic() < deadline, ("unverified keyboard target", info)
+        time.sleep(.25)
+
+
 @pytest.mark.emulator_smoke
 def test_session_keyboard_and_user_controls(session_pair, token):
     client, identity = session_pair
@@ -4799,26 +4854,21 @@ def test_session_keyboard_and_user_controls(session_pair, token):
         l, t, r, b = editor["bounds"]
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
         bounds = _keyboard_bounds()
-        l, t, r, b = bounds
-        space = (str((l + r) // 2), str(b - (b - t) // 9))
         pill = _session_button("Session", click=False)
         assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
-        assert pill["bottom"] <= bounds[1]
+        assert pill["bottom"] <= bounds[1], (pill, bounds)
         _user_tap(pill)
         pause = _session_button("Pause", click=False)
-        assert pause["bottom"] <= bounds[1]
-        editor = field()
-        assert editor, ("Device name editor disappeared under controls", _labels(nodes))
-        before = editor.get("text", "")
-        adb.shell("input", "tap", *space)
+        space, before, info = _space_target(client, bounds, pill, pause)
+        adb.shell("input", "tap", *map(str, space))
         deadline = time.monotonic() + 4
         while True:
             editor = field()
-            assert editor, ("Device name editor disappeared after space", _labels(nodes))
+            assert editor, ("Device name editor disappeared after space", info, _labels(nodes))
             after = editor.get("text", "")
             if after.count(" ") == before.count(" ") + 1:
                 break
-            assert time.monotonic() < deadline, ("bottom-row space did not reach the editor", _labels(nodes))
+            assert time.monotonic() < deadline, ("bottom-row space did not reach the editor", info, _labels(nodes))
             time.sleep(.2)
         _user_tap(_session_button("Pause", click=False))
         assert "paused" in adb.http("POST", "/v1/dump", client, {})[1]["error"]

@@ -115,9 +115,21 @@ class SessionTargets(unittest.TestCase):
             adb.ui(require_fresh=True)
         self.assertEqual(sleep.call_count, 2)
 
-    def keyboard_session(self, after):
+    def keyboard_session(self, after, key=None, focus=".F......"):
         smoke.adb.ui.side_effect = AssertionError("unexpected hierarchy")
-        smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
+        ime = [0, 1515, 1080, 2400]
+        smoke._keyboard_bounds.return_value = ime
+        smoke.adb.current_screen_size.return_value = (1080, 2400)
+
+        def shell(*args):
+            if args == ("dumpsys", "input_method"):
+                return ("mServedView=android.widget.EditText{c35c1a2 VFED.VCL. "
+                        + focus + " 53,0-887,126 #1020003 android:id/edit aid=1073741826}")
+            if args[-1] == "default_input_method":
+                return "com.google.android.inputmethod.latin/.LatinIME"
+            return "null"
+
+        smoke.adb.shell.side_effect = shell
 
         def start(*args):
             args[-1]()
@@ -131,14 +143,16 @@ class SessionTargets(unittest.TestCase):
         moved = [dict(label="Device name / a b", bounds=[40, 710, 800, 910])]
         row = [dict(label="Device name / a b", bounds=[40, 600, 800, 800])]
         field = {"class": "android.widget.EditText", "text": "a b", "bounds": [30, 400, 900, 560]}
-        dumps = [missing, missing, moved, row, row, [field], [field], [field], [dict(field, text=after)]]
+        ready = [field, key] if key else [field]
+        dumps = [missing, missing, moved, row, row, [field], [field], ready, ready, [dict(field, text=after)]]
         smoke.adb.http.side_effect = [(200, dict(ok=True, data=d)) for d in dumps] + [(403, dict(error="paused"))]
         pill = dict(front=smoke.SETTINGS, description=" · Active · ", bottom=300)
         pause = dict(bottom=500)
         stop = dict(bottom=600)
         smoke._session_button.side_effect = [pill, pause, pause, dict(status="Paused"), stop]
         smoke.adb.rules.return_value = [f"false type {smoke.SETTINGS}"]
-        smoke.adb.hook.return_value = dict(mode="ask")
+        smoke.adb.hook.side_effect = lambda name, **kwargs: (
+            dict(windows=[dict(type=2, bounds=ime)]) if name == "input_windows" else dict(mode="ask"))
         smoke.test_session_keyboard_and_user_controls(("client", "id"), "token")
         return [pill, pause, stop]
 
@@ -151,7 +165,7 @@ class SessionTargets(unittest.TestCase):
             call("input", "swipe", "540", "1800", "540", "800", "500"),
             call("input", "tap", "420", "700"),
             call("input", "tap", "465", "480"),
-            call("input", "tap", "540", "2200"),
+            call("input", "tap", "540", "2199"),
         ])
         smoke.adb.shell.assert_called_with("am", "start", "-W", "-f", "0x10008000", "-a",
                                            "android.settings.SETTINGS")
@@ -159,9 +173,33 @@ class SessionTargets(unittest.TestCase):
     @patch.object(smoke.time, "sleep")
     @patch.object(smoke, "_user_tap")
     def test_space_requires_editor_change(self, tap, sleep):
-        with patch.object(smoke.time, "monotonic", side_effect=[0] * 8 + [10]):
+        with patch.object(smoke.time, "monotonic", side_effect=[0] * 10 + [10]):
             with self.assertRaisesRegex(AssertionError, "bottom-row space"):
                 self.keyboard_session("a b")
+
+        self.assertEqual(smoke.adb.shell.call_args_list.count(call("input", "tap", "540", "2199")), 1)
+
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_user_tap")
+    def test_space_node_preferred(self, tap, sleep):
+        self.keyboard_session("a  b", dict(desc="Space", bounds=[300, 2100, 700, 2200]))
+        self.assertIn(call("input", "tap", "500", "2150"), smoke.adb.shell.call_args_list)
+
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_user_tap")
+    def test_no_space_without_focus(self, tap, sleep):
+        with patch.object(smoke.time, "monotonic", side_effect=[0] * 9 + [10]):
+            with self.assertRaisesRegex(AssertionError, "unverified keyboard target.*focused"):
+                self.keyboard_session("a b", focus="........")
+        self.assertEqual(sum(c.args[:2] == ("input", "tap") for c in smoke.adb.shell.call_args_list), 2)
+
+    def test_unknown_space_geometry(self):
+        ime = [0, 1515, 1080, 2400]
+        method = "com.google.android.inputmethod.latin/.LatinIME"
+        self.assertIsNone(smoke._space_point([], ime, None, method))
+        self.assertIsNone(smoke._space_point([], ime, (1080, 2400), "other"))
+        outside = dict(text="Space", bounds=[10, 100, 100, 200])
+        self.assertIsNone(smoke._space_point([outside], ime, (1080, 2400), method))
 
 
 if __name__ == "__main__":
