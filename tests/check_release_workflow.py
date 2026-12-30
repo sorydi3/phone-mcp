@@ -198,7 +198,7 @@ class SmokeGateTest(unittest.TestCase):
         marked = [f.name for f in tree.body if isinstance(f, ast.FunctionDef)
                   and any(ast.unparse(d) == "pytest.mark.emulator_smoke" for d in f.decorator_list)]
         self.assertEqual(sorted(name.split("[", 1)[0] for name in self.names), sorted(marked))
-        self.assertEqual(len(self.names), 11)
+        self.assertEqual(len(self.names), 15)
 
     def run_gate(self, names, skipped=None):
         cases = "".join(f'<testcase name="{n}">{"<skipped/>" if n == skipped else ""}</testcase>' for n in names)
@@ -214,7 +214,7 @@ class SmokeGateTest(unittest.TestCase):
         for proc in (self.run_gate(self.names[1:]), self.run_gate(self.names, skipped=self.names[0]),
                      self.run_gate(self.names + ["test_other"]), self.run_gate(self.names + self.names[:1])):
             self.assertEqual(proc.returncode, 1)
-            self.assertIn("Expected all 11 smoke tests without skips", proc.stderr)
+            self.assertIn("Expected all 15 smoke tests without skips", proc.stderr)
 
 
 class IdentityTest(unittest.TestCase):

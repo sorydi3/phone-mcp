@@ -41,7 +41,7 @@ class SessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             jar = pathlib.Path(tmp) / "session.jar"
             fixture = pathlib.Path(__file__).with_name("SessionPolicyTest.kt")
-            subprocess.run(["kotlinc", SRC / "Protocol.kt", SRC / "SessionPolicy.kt",
+            subprocess.run(["kotlinc", SRC / "Protocol.kt", SRC / "SessionPolicy.kt", SRC / "WindowPolicy.kt",
                             SRC / "Sessions.kt", SRC / "AuditRefresh.kt",
                             *sorted(fixture.with_name("session_stubs").glob("*.kt")), fixture,
                             "-include-runtime", "-d", jar], check=True)
@@ -70,20 +70,20 @@ class SessionTest(unittest.TestCase):
     def test_talkback_controls_and_bounds(self):
         controls = source("SessionControls.kt")
         service = source("MimicService.kt")
-        for piece in ("indicator(window)", "TYPE_INPUT_METHOD", "TYPE_APPLICATION", "SessionPolicy.underlying", "it.isFocused"):
+        for piece in ("indicator(window)", "TYPE_INPUT_METHOD", "policy.underlying(shown)"):
             self.assertIn(piece, body(service, "appRoot"))
         for piece in ("host.resumeSession()", "Sessions.pause()", "Sessions.stop(host, it.client)",
                       "AppState.setAllSurfaces(host, false)", "front == displayed?.app", "GLOBAL_ACTION_BACK",
-                      "contentDescription", "getLocationOnScreen", "settled()?.contains(x, y)", "min left",
+                      "contentDescription", "getLocationOnScreen", "settled()?.let { Rect.intersects(it, path) }", "min left",
                       "setBackgroundColor(0xff982433", "if (state != null) schedule(state)"):
             self.assertIn(piece, controls)
-        # turning everything off is one tap away: in the row that is always shown, not in extra.
+        # turning everything off belongs in the first expanded row, not in extra.
         self.assertIn('button("Turn off", "Turn off all access for every assistant") {', controls)
         self.assertEqual(re.findall(r'button\("(\w+)", "[^"]*", extra\)', controls), ["Back"])
         # it says what was done, and not only of what class it was.
         self.assertIn("· ${state.action}\\n", controls)
         self.assertIn("SessionPolicy.actionName(it.lastAction)", body(source("Sessions.kt"), "badge"))
-        self.assertIn("controls.covers(x1, y1)", body(service, "requireGesture"))
+        self.assertIn("controls.overlaps(touched)", body(service, "requireGesture"))
         self.assertNotIn("heightPixels / 4", service)
         # the e2e hook refuses titles it does not know, so it has to know every button.
         hooks = (SRC.parents[4] / "debug/kotlin/com/khimaros/mimic/TestHooks.kt").read_text(encoding="utf-8")
@@ -107,18 +107,25 @@ class SessionTest(unittest.TestCase):
         self.assertIn("if (!reshape { extra.visibility = ", body(controls, "toggleExtra"))
         self.assertIn("if (!shown) draw() else if (!reshape(draw)) {", controls)
         self.assertEqual(controls.count("label.text = "), 1)
-        self.assertEqual(controls.count("extra.visibility = "), 2)  # toggleExtra, and hide once it is gone
+        self.assertEqual(controls.count("extra.visibility = "), 3)  # toggleExtra, expand and hide
         hide = body(controls, "hide")
         self.assertLess(hide.index("if (window.parent != null) return"), hide.index("laidOut(null)"))
         self.assertLess(hide.index("laidOut(null)"), hide.index("extra.visibility"))
         self.assertIn("settling?.await(", body(controls, "settled"))
         # nor does a gesture go by a list of windows that leaves them out.
         gesture = body(service, "requireGesture")
-        self.assertIn("all.any { isControls(it) && holds(it, x1, y1) }", gesture)
-        self.assertIn("return all.map { seen(it) }", gesture)
+        self.assertIn("snapshot.any { it.controls && Rect.intersects(it.bounds, touched) }", gesture)
+        self.assertIn("val snapshot = all.map { seen(it) }", gesture)
+        self.assertIn("policy.permits(window.input, window.bounds, touched)", gesture)
+        self.assertIn("return snapshot", gesture)
+        self.assertIn("windowPolicy().input(target,", body(service, "requireFresh"))
+        self.assertIn("WindowPolicy.Input.KNOWN -> Unit", body(service, "requireFresh"))
+        self.assertIn("if (!reshape {", body(controls, "expand"))
+        self.assertIn("handler.postDelayed(collapse", body(controls, "expand"))
+        self.assertIn("TYPE_INPUT_METHOD", body(controls, "run"))
         self.assertIn("if (touchWindows().map { seen(it) } == before) return", body(service, "requireSteady"))
         self.assertIn("isControls(it) || !indicator(it)", body(service, "touchWindows"))
-        # a scroll starts below them, and they cannot grow after it has looked where they end.
+        # a scroll stays below them, and they cannot grow after it has looked where they end.
         scroll = body(service, "scroll")
         steps = [scroll.index(s) for s in ("return withScreen(", "controls.bottom()", "dragHold(")]
         self.assertEqual(steps, sorted(steps))
@@ -704,7 +711,7 @@ class BlocklistTest(unittest.TestCase):
         # the very name that prompts and errors have in them, and then the screen.
         self.assertOrder(body(commands, "requireUnblocked"),
                          "if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)",
-                         "requireAllowed(target)")
+                         "requireTouchable(target)", "requireAllowed(target)")
         self.assertOrder(body(commands, "start"), "if (Blocklist.blocks(ctx, launch.target)) return fail(Blocklist.ERROR)",
                          "launch.problem", "startActivity(")
         self.assertIn('ERROR = "blocked"\n', source("Blocklist.kt"))
@@ -739,7 +746,7 @@ class BlocklistTest(unittest.TestCase):
             # and what these go by.
             ("requireGesture", "requireTouchable(app)", "Blocklist.PASSWORD_ERROR"),
             ("requireClick", "requireTouchable(app)", "Blocklist.PASSWORD_ERROR"),
-            ("requireTouchable", "allowedRoots(app)", "Blocklist.OWN_ERROR"),
+            ("requireTouchable", "allowedRoots(app, input = true)", "Blocklist.OWN_ERROR"),
             ("requireCapturable", "allowedRoots(app)", "Blocklist.PASSWORD_ERROR"),
         ):
             with self.subTest(function=name):
@@ -1002,11 +1009,19 @@ class KeepAwakeTest(unittest.TestCase):
         self.assertNotRegex(show, r"setOnClick|record|token|target|packageName")
         self.assertIn("removeViewImmediate", body(service, "hideBadge"))
         self.assertIn("indicator(it)", body(service, "appWindows"))
-        indicator = body(service, "indicator")
-        for piece in ("TYPE_ACCESSIBILITY_OVERLAY", "window.id >= 0", "window.id == badgeId", "window.id == controls.id"):
-            self.assertIn(piece, indicator)
-        # an overlay of ours that is neither may be a leftover approval: being ours is not enough.
-        self.assertNotRegex(indicator, r"isOwn|promptUp|packageName|root")
+        self.assertIn("windowPolicy().indicator(window)", body(service, "indicator"))
+        self.assertIn("WindowPolicy(badgeId, controls.id, promptId)", body(service, "windowPolicy"))
+        policy = source("WindowPolicy.kt")
+        for piece in ("TYPE_ACCESSIBILITY_OVERLAY", "id < 0", "controls -> Kind.CONTROLS",
+                      "badge -> Kind.BADGE", "id == prompt", "else -> Kind.UNKNOWN"):
+            self.assertIn(piece, body(policy, "kind"))
+        self.assertIn("Kind.BADGE, Kind.CONTROLS -> true", body(policy, "indicator"))
+        self.assertNotRegex(body(policy, "kind"), r"isOwn|promptUp|packageName|root")
+        self.assertIn("policy.input(window, owner, packageName)", body(service, "allowedRoots"))
+        self.assertIn("WindowPolicy.Kind.PROMPT", body(service, "overlaid"))
+        self.assertIn("return SessionPolicy.awaitClearance(", body(service, "awaitPromptGone"))
+        ask = body(source("Commands.kt"), "ask")
+        self.assertRegex(ask, r"if \(!cleared && \(cls == ActionClass.INTERACT \|\| cls == ActionClass.TYPE\)\) \{\s+entry.log\(AuditLog.REFUSED\)\s+return fail\(Blocklist.CLEARANCE_ERROR\)")
         self.assertIn("identify()", source("SessionControls.kt").split("override fun onAttachedToWindow()", 1)[1].split("}", 1)[0])
         self.assertIn("indicator(window)", body(service, "appRoot"))
         for name in ("allowedRoots", "awaitPromptGone", "requireCapturable"):

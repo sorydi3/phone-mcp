@@ -314,7 +314,8 @@ object Commands {
     // screen.
     private fun requireUnblocked(ctx: Context, cls: String, target: String) {
         if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)
-        if (onScreen(cls)) MimicService.instance?.requireAllowed(target)
+        if (cls == ActionClass.INTERACT || cls == ActionClass.TYPE) MimicService.instance?.requireTouchable(target)
+        else if (onScreen(cls)) MimicService.instance?.requireAllowed(target)
     }
 
     private fun ask(
@@ -371,7 +372,11 @@ object Commands {
             }
             val grant = if (shown == null && !capOnly && detail.eligible && outcome.scope == Permissions.Scope.SESSION)
                 SessionGrant(record.id, target, System.currentTimeMillis(), SystemClock.elapsedRealtime()) else null
-            permit.await { service.awaitPromptGone() }
+            val cleared = permit.await { service.awaitPromptGone() }
+            if (!cleared && (cls == ActionClass.INTERACT || cls == ActionClass.TYPE)) {
+                entry.log(AuditLog.REFUSED)
+                return fail(Blocklist.CLEARANCE_ERROR)
+            }
             if (!entry.log(AuditLog.APPROVED, outcome.scope)) return fail(AuditLog.ERROR)
             val inTime = permit.commit {
                 if (!stands() || !permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()

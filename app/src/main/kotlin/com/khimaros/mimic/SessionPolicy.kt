@@ -59,6 +59,15 @@ object SessionPolicy {
     internal fun <T> underlying(apps: List<T>, focused: (T) -> Boolean): T? =
         apps.singleOrNull(focused) ?: apps.singleOrNull()
 
+    fun awaitClearance(now: () -> Long, sleep: (Long) -> Unit, clear: () -> Boolean): Boolean {
+        val deadline = now() + Defaults.PROMPT_GONE_MS
+        while (now() < deadline) {
+            if (clear()) return true
+            sleep(Defaults.SCREEN_POLL_MS)
+        }
+        return false
+    }
+
     fun oversized(get: (String) -> String?) = arguments.any { (get(it)?.length ?: 0) > 2000 }
 
     // A scroll with a query answers with the nodes it found, like find does.
@@ -83,21 +92,18 @@ object SessionPolicy {
         else -> action.lowercase().replace('_', ' ')
     }
 
-    // Where a scroll's drag goes: x1, y1, x2, y2, or null for an unknown direction. Android
-    // gives a drag to the window it starts in, so it has to start below the session controls,
-    // which reserve the screen down to `reserved`. If they leave too little room, the path
-    // stays as it is, and the gesture check refuses it.
-    fun scrollPath(direction: String, w: Int, h: Int, reserved: Int): List<Int>? {
+    // Keep both ends below the top controls, including when expanded.
+    fun scrollPath(direction: String, w: Int, h: Int, controlsBottom: Int?): List<Int>? {
         val cx = w / 2
         val cy = h / 2
         val dx = (w * Defaults.SCROLL_FRACTION / 2).toInt()
         val dy = (h * Defaults.SCROLL_FRACTION / 2).toInt()
         val low = cy + dy
-        val clear = if (reserved > 0) reserved + h / 50 else 0
-        val high = maxOf(cy - dy, clear).takeIf { low - it >= h / 10 } ?: (cy - dy)
-        val row = maxOf(cy, clear).takeIf { it <= low } ?: cy
+        val high = maxOf(cy - dy, (controlsBottom ?: 0) + h / 50)
+        if (low - high < h / 10) return null
+        val row = maxOf(cy, high)
         return when (direction) {
-            "down" -> listOf(cx, low, cx, cy - dy)
+            "down" -> listOf(cx, low, cx, high)
             "up" -> listOf(cx, high, cx, low)
             "right" -> listOf(cx + dx, row, cx - dx, row)
             "left" -> listOf(cx - dx, row, cx + dx, row)

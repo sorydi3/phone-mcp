@@ -14,7 +14,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 // Separate from the non-interactive keep-awake indicator. Never move a
-// touchable window under an injected finger. The service reserves its strip.
+// touchable window under an injected finger. The service reserves its bounds.
 internal class SessionControls(private val host: MimicService) : Runnable {
     private fun dp(value: Int) = (value * host.resources.displayMetrics.density + 0.5f).toInt()
     private val handler = Handler(Looper.getMainLooper())
@@ -28,6 +28,22 @@ internal class SessionControls(private val host: MimicService) : Runnable {
     }
     private val actions = LinearLayout(host)
     private val extra = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+    private val panel = LinearLayout(host).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+        addView(actions)
+        addView(label)
+        addView(extra)
+    }
+    private val pill = Button(host).apply {
+        filterTouchesWhenObscured = true
+        setTextColor(Color.WHITE)
+        setBackgroundColor(0xff075F58.toInt())
+        setPadding(0, 0, 0, 0)
+        isAllCaps = false
+        setOnClickListener { expand(true) }
+    }
+    private var imeTop: Int? = null
     private val window = object : ScrollView(host) {
         // Before the window is first shown, so android never lists it unidentified.
         override fun onAttachedToWindow() {
@@ -36,7 +52,12 @@ internal class SessionControls(private val host: MimicService) : Runnable {
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val maxHeight = resources.displayMetrics.heightPixels / 2
+            val metrics = resources.displayMetrics
+            // Use the measured window origin once attached, allowing for
+            // the status bar and offset during the first layout.
+            val limit = imeTop?.minus(bounds?.top ?: dp(96)) ?: metrics.heightPixels
+            val maxHeight = minOf(metrics.heightPixels / 3, limit).coerceAtLeast(dp(58))
+            panel.layoutParams.width = minOf(dp(312), metrics.widthPixels - dp(16))
             super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
         }
     }.apply {
@@ -47,9 +68,8 @@ internal class SessionControls(private val host: MimicService) : Runnable {
         setPadding(dp(6), dp(4), dp(6), dp(6))
         addView(LinearLayout(host).apply {
             orientation = LinearLayout.VERTICAL
-            addView(actions)
-            addView(label)
-            addView(extra)
+            addView(pill, dp(72), dp(48))
+            addView(panel)
         })
     }
     // The window's accessibility id. Kept after removal, since android's list of windows may
@@ -72,10 +92,9 @@ internal class SessionControls(private val host: MimicService) : Runnable {
         return bounds
     }
 
-    fun covers(x: Int, y: Int): Boolean = settled()?.contains(x, y) == true
+    fun overlaps(path: Rect) = settled()?.let { Rect.intersects(it, path) } == true
 
-    // How far down the screen the controls reach, 0 if they are not shown.
-    fun bottom(): Int = settled()?.bottom ?: 0
+    fun bottom(): Int? = settled()?.bottom
 
     private fun unsettle() {
         if (settling == null) settling = java.util.concurrent.CountDownLatch(1)
@@ -90,15 +109,35 @@ internal class SessionControls(private val host: MimicService) : Runnable {
     // Any change that can resize the shown window. Never during a gesture, and the next one
     // waits for the new layout. False: a gesture is under way, and nothing was changed.
     private fun reshape(change: () -> Unit): Boolean = host.betweenGestures {
+        if (host.promptUp()) return@betweenGestures
         unsettle()
         change()
         window.requestLayout() // Also if nothing resized, so that the layout listener runs.
     }
 
+    private val openPanel = Runnable { expand(true) }
+    private val collapse = Runnable { expand(false) }
+    private val more = Runnable { toggleExtra() }
+
+    private fun expand(open: Boolean) {
+        if (window.parent == null || host.promptUp()) return
+        if (!reshape {
+            pill.visibility = if (open) View.GONE else View.VISIBLE
+            panel.visibility = if (open) View.VISIBLE else View.GONE
+            extra.visibility = View.GONE
+            window.scrollTo(0, 0)
+        }) {
+            handler.postDelayed(if (open) openPanel else collapse, RETRY_MS)
+            return
+        }
+        handler.removeCallbacks(collapse)
+        if (open) handler.postDelayed(collapse, 20000L)
+    }
+
     private fun toggleExtra() {
         if (window.parent == null) return
         if (!reshape { extra.visibility = if (extra.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
-            handler.postDelayed({ toggleExtra() }, RETRY_MS)
+            handler.postDelayed(more, RETRY_MS)
     }
 
     private fun updateBounds() {
@@ -137,7 +176,7 @@ internal class SessionControls(private val host: MimicService) : Runnable {
             displayed?.let { Sessions.stop(host, it.client) }
             refresh()
         }
-        // Always in sight and one tap away. The short title fits four buttons in a row.
+        // Keep all three safety actions together in the first row.
         button("Turn off", "Turn off all access for every assistant") {
             AppState.setAllSurfaces(host, false)
             refresh()
@@ -190,7 +229,12 @@ internal class SessionControls(private val host: MimicService) : Runnable {
             hide()
         } else {
             val shown = window.parent != null
-            if (displayed == state && displayedFront == front && shown) {
+            // Window changes refresh us on IME show, hide and resize. Keep the
+            // panel above a docked keyboard even on accessibility overlay layers.
+            val keyboard = host.windows.filter {
+                it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            }.minOfOrNull { Rect().also { rect -> it.getBoundsInScreen(rect) }.top }
+            if (displayed == state && displayedFront == front && shown && imeTop == keyboard) {
                 schedule(state)
                 return
             }
@@ -204,6 +248,9 @@ internal class SessionControls(private val host: MimicService) : Runnable {
             val client = if (state.name.isBlank() || state.name == state.client) state.client else "${state.name} (${state.client})"
             val app = host.appName(state.app).substringBefore(" (")
             val draw = {
+                imeTop = keyboard
+                pill.text = if (state.paused) "Paused" else "MCP ●"
+                pill.contentDescription = "Session controls · $status · $client"
                 displayedFront = front
                 displayed = state
                 label.text = "$status · $expiry · $app · ${state.action}\n$client"
@@ -216,10 +263,11 @@ internal class SessionControls(private val host: MimicService) : Runnable {
             }
             if (!shown) host.attachControls {
                 val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT,
-                ).apply { gravity = Gravity.TOP }
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM, PixelFormat.TRANSLUCENT,
+                ).apply { gravity = Gravity.TOP or Gravity.END; y = dp(32) }
                 try {
                     unsettle()
                     wm!!.addView(window, params)
@@ -242,6 +290,11 @@ internal class SessionControls(private val host: MimicService) : Runnable {
         displayed = null
         if (window.parent != null) return // Still there, so still reserved and identified.
         laidOut(null)
+        handler.removeCallbacks(openPanel)
+        handler.removeCallbacks(more)
+        handler.removeCallbacks(collapse)
+        pill.visibility = View.VISIBLE
+        panel.visibility = View.GONE
         extra.visibility = View.GONE
     }
 

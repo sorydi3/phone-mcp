@@ -66,15 +66,17 @@ class TestHooks : BroadcastReceiver() {
     // Exercise the overlay's accessibility actions without suspending the service
     // with uiautomator. Only the session buttons are eligible, never approvals.
     private fun sessionButton(title: String, inspect: Boolean): JSONObject {
-        check(title in setOf("Pause", "Resume", "Stop", "More", "Turn off", "Back"))
+        check(title in setOf("Session", "Pause", "Resume", "Stop", "More", "Turn off", "Back"))
         val task = FutureTask(Callable {
             if (android.os.Build.VERSION.SDK_INT < 29) throw IllegalStateException("Session button inspection requires API 29")
             val views = ArrayList<android.view.View>()
             for (root in android.view.inspector.WindowInspector.getGlobalWindowViews()) {
-                root.findViewsWithText(views, title, android.view.View.FIND_VIEWS_WITH_TEXT)
+                root.findViewsWithText(views, title, if (title == "Session")
+                    android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION else android.view.View.FIND_VIEWS_WITH_TEXT)
             }
             val button = views.filterIsInstance<android.widget.Button>().singleOrNull {
-                it.text.toString().substringBefore(" ·") == title && it.context is MimicService && it.isShown
+                it.context is MimicService && it.isShown && (if (title == "Session")
+                    it.contentDescription?.startsWith("Session controls · ") == true else it.text.toString() == title)
             }
             val response = JSONObject().put("found", button != null)
             if (button != null) {
@@ -83,6 +85,13 @@ class TestHooks : BroadcastReceiver() {
                 button.getDrawingRect(rect)
                 button.requestRectangleOnScreen(rect, true)
                 if (!button.getGlobalVisibleRect(rect)) return@Callable JSONObject().put("found", false)
+                val location = IntArray(2)
+                button.getLocationOnScreen(location)
+                response.put("button_x", location[0] + button.width / 2)
+                response.put("button_y", location[1] + button.height / 2)
+                response.put("width", button.rootView.width)
+                button.rootView.getLocationOnScreen(location)
+                response.put("bottom", location[1] + button.rootView.height)
                 val labels = ArrayList<android.view.View>()
                 button.rootView.findViewsWithText(labels, " · ", android.view.View.FIND_VIEWS_WITH_TEXT)
                 val status = labels.filterIsInstance<android.widget.TextView>().singleOrNull {
@@ -171,6 +180,15 @@ class TestHooks : BroadcastReceiver() {
             val fails = step(get("fails"))
             Storage.retry(if (fails == null) ctx else FaultyStorage(ctx, { step, _ -> step == fails }))
             JSONObject()
+        }
+        "input_windows" -> {
+            val result = JSONArray()
+            for (window in checkNotNull(MimicService.instance).windows) {
+                val rect = android.graphics.Rect().also { window.getBoundsInScreen(it) }
+                result.put(JSONObject().put("type", window.type).put("rootless", window.root == null)
+                    .put("bounds", JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom))))
+            }
+            JSONObject().put("windows", result)
         }
         "screen_ready" -> {
             val service = MimicService.instance

@@ -16,13 +16,13 @@ driving an Android device from a script or agent usually means slow screenshots,
 - **on-device approvals** let you allow one request, delegate limited navigation for ten minutes, or deny access. Pair with a one-time six-digit code and revoke tokens from the app.
 - **self-contained POSIX CLI and agent skill**: copy the zero-dependency `mimic` shell CLI ([cli/mimic](cli/mimic)) and [SKILL.md](SKILL.md) from this repo.
 
-## Session controls in 0.12.0
+## Session controls in 0.12.1
 
 Check the assistant ID, app, proposed change and what leaves the phone before approving. **Allow once** covers only this request. **Allow 10 minutes** appears on eligible reads, vertical scrolling and Back (which may discard unsaved changes). It covers only that client and app for ten minutes from approval. **Don't allow** refuses the request. Older allow rules, `allow_all` and the old approval switch cannot skip this check. Existing denials and password and blocked-app protections still apply.
 
 Typing, screenshots, launches, package listings, taps, clicks, long presses, swipes and other global actions need fresh approval. A point or selector can activate an unexpected control. Requests mentioning send, delete, pay, share, purchase, transfer, power or lock also require a decision. A prompt describes the requested change and flags unknown effects. Secret detection is heuristic. Avoid sending credentials. The preview masks likely secrets and refuses values longer than 2,000 characters.
 
-The overlay shows the state, remaining time, app, last action (tap, scroll and so on) and assistant. **Pause**, **Stop** and **Turn off** are always visible. **More** opens **Back**. The overlay wraps and scrolls at large font sizes. Assistants cannot start a gesture on it, scrolls start below it, and it changes size only between gestures. It does not count as the app in front.
+Tap the small **MCP ●** or **Paused** button near the top corner for **Pause** or **Resume**, **Stop** and **Turn off**. The panel closes automatically after 20 seconds. It shows the state, remaining time, app, last action (tap, scroll and so on) and assistant. **More** opens **Back**. The overlay wraps and scrolls at large font sizes. It leaves bottom navigation clear and limits its height above the keyboard. Assistant gestures cannot cross it, scrolls stay below it, and it changes size only between gestures. It does not count as the app in front.
 
 - **Pause** freezes requests. Screen-off, lock and a foreground change during a grant also pause access. Return to the app and tap **Resume**, or resume from **Activity** to ask again when the app differs. The timer keeps running. An Android action already dispatched can finish.
 - **Stop** ends the session and removes allow rules for the displayed client, keeps denials and resets its mode to ask. The token can still request approval.
@@ -83,7 +83,7 @@ This covers tap, click, long press, swipe, scroll, set text, global navigation a
 launch on all three surfaces. Wait only observes the screen. Like status, dump,
 find, packages and screenshot, it never starts or extends this time.
 
-The small keep-awake indicator at the bottom edge lets touches pass through. During
+The small keep-awake indicator at the top edge lets touches pass through. During
 approval, the phone's approval card takes its place. Screenshots may include
 the badge. Use the **General** master switch to stop access, or disable only
 keep-awake to let Android use its usual timeout. Turning off the screen ends

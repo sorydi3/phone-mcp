@@ -1,11 +1,86 @@
 package com.khimaros.mimic
 
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityWindowInfo as Window
+
 object BuildConfig {
     const val APPLICATION_ID = "fixture"
     const val VERSION_NAME = "fixture"
 }
 
+private fun mapsWindowStack() {
+    val own = "com.sorydi3.phonemcp"
+    val policy = WindowPolicy(badge = 7, controls = 8, prompt = 9)
+    val maps = Window(3, Window.TYPE_APPLICATION, "com.google.android.apps.maps", "android.widget.FrameLayout",
+        "Maps", layer = 1, isFocused = true)
+    val main = maps.copy(id = 4, owner = own, title = "Phone MCP", isFocused = false)
+    val active = Window(8, Window.TYPE_ACCESSIBILITY_OVERLAY, own, "android.widget.ScrollView", null, 5)
+    val paused = active.copy(title = "", layer = 6)
+    val badge = active.copy(id = 7, className = "android.widget.TextView", owner = null)
+    val prompt = active.copy(id = 9, type = Window.TYPE_SYSTEM, isFocused = true)
+    fun resolve(vararg stack: Window): String? {
+        val shown = stack.toList()
+        if (shown.filterNot(policy::indicator).any {
+                policy.input(it, it.owner, own) in setOf(WindowPolicy.Input.UNKNOWN, WindowPolicy.Input.OWN)
+            }) return null
+        return policy.underlying(shown)?.owner
+    }
+    for (controls in listOf(active, paused)) {
+        check(policy.indicator(controls))
+        check(resolve(controls, maps, badge) == maps.owner)
+        check(resolve(maps, controls, main) == null)
+        check(resolve(main, controls) == null)
+    }
+    check(policy.input(main, own, own) == WindowPolicy.Input.OWN)
+    check(!policy.indicator(main.copy(id = 8)))
+    val foreign = active.copy(id = 42, owner = "foreign.reader")
+    check(resolve(maps, foreign.copy(owner = null)) == null)
+    val system = foreign.copy(type = Window.TYPE_SYSTEM, owner = null)
+    for ((window, bounds) in listOf(
+        system to Rect(0, 0, 1080, 90), system to Rect(0, 2280, 1080, 2400),
+        system to Rect(1020, 400, 1080, 800),
+        system.copy(type = 5, owner = "android") to Rect(0, 1190, 1080, 1210),
+        foreign to Rect(0, 600, 80, 900),
+    )) {
+        val input = policy.input(window, window.owner, own)
+        check(resolve(maps, window, active, badge) == maps.owner)
+        check(policy.permits(input, bounds, Rect(419, 197, 420, 198)))
+        check(!policy.permits(input, bounds, Rect(bounds.left, bounds.top, bounds.left + 1, bounds.top + 1)))
+        check(!policy.permits(input, bounds, Rect(bounds.left - 1, bounds.top - 1, bounds.right + 1, bounds.bottom + 1)))
+        check(!policy.permits(input, Rect(0, 0, 0, 0), Rect(419, 197, 420, 198)))
+        check(resolve(maps, window.copy(owner = own)) == null)
+    }
+    check(policy.input(main, null, own) == WindowPolicy.Input.UNKNOWN)
+    val ime = active.copy(id = 10, type = Window.TYPE_INPUT_METHOD, owner = "com.android.inputmethod.latin")
+    check(resolve(ime, maps, active) == maps.owner)
+    check(resolve(maps, active.copy(id = 42)) == null)
+    check(resolve(maps, active.copy(id = -1, owner = null)) == null)
+    check(resolve(maps, main.copy(owner = null)) == null)
+    check(resolve(maps, main.copy(owner = " ")) == null)
+    check(resolve(maps, foreign.copy(owner = " ")) == null)
+    check(resolve(maps, system.copy(type = 5)) == maps.owner)
+    check(resolve(maps, maps.copy(id = 13, owner = "other.app")) == null)
+    check(resolve(maps.copy(owner = "other.app"), active) != maps.owner)
+    // Window lists can outlive the prompt view and its root during dismissal.
+    for (window in listOf(prompt, prompt.copy(owner = null), prompt.copy(type = Window.TYPE_ACCESSIBILITY_OVERLAY),
+            prompt.copy(type = Window.TYPE_APPLICATION, owner = null))) {
+        check(policy.kind(window) == WindowPolicy.Kind.PROMPT)
+        check(resolve(maps, window) == null)
+    }
+    check(resolve(maps, badge) == maps.owner)
+}
+
+private fun promptClearanceTimeout() {
+    var now = 0L
+    fun waitUntil(gone: Long) = SessionPolicy.awaitClearance({ now }, { now += it }) { now >= gone }
+    check(!waitUntil(Defaults.PROMPT_GONE_MS))
+    check(now == Defaults.PROMPT_GONE_MS)
+    check(waitUntil(now + Defaults.SCREEN_POLL_MS))
+}
+
 fun main() {
+    promptClearanceTimeout()
+    mapsWindowStack()
     check(SessionPolicy.underlying(listOf("maps")) { false } == "maps")
     check(SessionPolicy.underlying(listOf("maps", "phone")) { it == "phone" } == "phone")
     check(SessionPolicy.underlying(listOf("maps", "phone")) { false } == null)
@@ -162,22 +237,21 @@ fun main() {
     check(SessionPolicy.actionName(Cmd.TAP) == "tap" && SessionPolicy.actionName(Cmd.SCROLL) == "scroll")
     check(SessionPolicy.actionName(Cmd.LONG_PRESS) == "long press")
 
-    // Drags start below the session controls: portrait, landscape, and at their full height.
-    check(SessionPolicy.scrollPath("up", 1000, 2000, 0) == listOf(500, 500, 500, 1500))
+    // Drags stay below top controls in portrait and landscape.
+    check(SessionPolicy.scrollPath("up", 1000, 2000, null) == listOf(500, 500, 500, 1500))
     check(SessionPolicy.scrollPath("up", 1000, 2000, 300) == listOf(500, 500, 500, 1500))
-    check(SessionPolicy.scrollPath("down", 1000, 2000, 1100) == listOf(500, 1500, 500, 500))
-    check(SessionPolicy.scrollPath("diagonal", 1000, 2000, 0) == null)
+    check(SessionPolicy.scrollPath("down", 1000, 2000, 900) == listOf(500, 1500, 500, 940))
+    check(SessionPolicy.scrollPath("diagonal", 1000, 2000, null) == null)
     for ((w, h) in listOf(1080 to 2400, 2400 to 1080, 480 to 320)) {
-        val reserved = h / 2 + h / 15 // half the screen, below a status bar
+        val bottom = h / 2 + h / 15
         for (direction in listOf("up", "down", "left", "right")) {
-            val (x1, y1, x2, y2) = SessionPolicy.scrollPath(direction, w, h, reserved)!!
-            check(y1 > reserved && y1 < h && x1 in 1 until w) { "$direction starts on the controls" }
+            val (x1, y1, x2, y2) = SessionPolicy.scrollPath(direction, w, h, bottom)!!
+            check(y1 in bottom until h && y2 in bottom until h && x1 in 1 until w && x2 in 1 until w)
             check(maxOf(kotlin.math.abs(x2 - x1), kotlin.math.abs(y2 - y1)) >= h / 10)
         }
-        val up = SessionPolicy.scrollPath("up", w, h, reserved)!!
-        check(up[3] > up[1]) { "never turned around" }
-        // No room: left to be refused, not reversed.
-        check(SessionPolicy.scrollPath("up", w, h, h * 3 / 4)!!.let { it[1] < it[3] && it[1] <= h / 4 })
+        val up = SessionPolicy.scrollPath("up", w, h, bottom)!!
+        check(up[3] > up[1])
+        check(SessionPolicy.scrollPath("up", w, h, 3 * h / 4) == null)
     }
 
     val receipt = Receipt("friend", 100)

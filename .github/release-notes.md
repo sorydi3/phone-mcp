@@ -1,8 +1,10 @@
-## 0.12.0
+## 0.12.1
 
-Home shows who has access and lets you pause or stop a session. Activity updates live with receipts and expandable details. Settings brings together safety, assistants, blocked apps and connections.
+On a moto g77, the session controls strip covered an upper-screen tap target at (419, 197). Phone MCP refused the tap because it landed on its own controls. The strip is now a compact button in the top-right corner. Tap it to show **Pause** or **Resume**, **Stop** and **Turn off**.
 
-Approvals explain what leaves the phone and which actions may be irreversible. The session controls now distinguish accessibility overlays from the app beneath them, so a visible pill should no longer cause false own-screen refusals. Phone MCP's own screens stay off limits to assistants, and a request is refused when the app in front cannot be identified.
+Gestures can now pass outside the bounds of system windows without an accessibility root, split-screen dividers and accessibility overlays belonging to other identified apps. Phone MCP refuses gestures that intersect those windows or when their bounds are unavailable.
+
+If Phone MCP times out waiting for an approval prompt to close, it refuses the interaction or typing request with "could not confirm the approval screen closed; try again".
 
 ## install
 

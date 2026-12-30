@@ -4069,32 +4069,53 @@ def _session_button(title, *, click=True):
         if response["found"]:
             assert response["clicked"] == click and title.lower() in response["description"].lower(), response
             return response
+        if title != "Session":
+            pill = adb.hook("session_button", title="Session", inspect="true")
+            if pill["found"]:
+                _user_tap(pill)
         assert time.monotonic() < deadline, title
         time.sleep(0.25)
+
+
+def _user_tap(button):
+    adb.shell("input", "tap", str(button["button_x"]), str(button["button_y"]))
+    time.sleep(0.4)
+
+
+MAPS = "com.google.android.apps.maps"
+
+
+def _maps_main():
+    adb.shell("am", "start", "-W", "-a", "android.intent.action.MAIN",
+              "-c", "android.intent.category.LAUNCHER", "-p", MAPS)
+    assert adb.top_activity().startswith(MAPS + "/")
 
 
 @pytest.fixture
 def session_client(token, request):
     if int(adb.shell("getprop", "ro.build.version.sdk")) < 29:
         pytest.skip("overlay inspection requires Android 10")
+    toolbar = getattr(request, "param", None) == "toolbar"
+    maps = toolbar and adb.shell("pm", "path", MAPS).startswith("package:")
+    target, launch = (MAPS, _maps_main) if maps else (SETTINGS, _settings_main)
     client, identity = _ask_client("sessionchecks")
     try:
         adb.hook("set_mode", id=identity, mode="allow_all")
-        adb.hook("grant", id=identity, **{"class": "launch"}, target=SETTINGS, allow="true")
+        adb.hook("grant", id=identity, **{"class": "launch"}, target=target, allow="true")
         # A saved denial would prevent the edit preview from appearing.
         if getattr(request, "param", None) != "ask_type":
-            adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
+            adb.hook("grant", id=identity, **{"class": "type"}, target=target, allow="false")
         _wait_for_service(token)
-        _settings_main()
+        launch()
         # UIAutomator can leave the reconnected service without window roots.
         # Rebind once during setup, before issuing any approval request.
-        if not adb.hook("screen_ready", target=SETTINGS)["ready"]:
+        if not adb.hook("screen_ready", target=target)["ready"]:
             adb.disable_accessibility()
             adb.enable_accessibility()
             _wait_for_service(token)
-            _settings_main()
-            assert adb.hook("screen_ready", target=SETTINGS)["ready"], (
-                "accessibility could not verify Settings windows after rebind"
+            launch()
+            assert adb.hook("screen_ready", target=target)["ready"], (
+                "accessibility could not verify target windows after rebind"
             )
         conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
         try:
@@ -4111,6 +4132,7 @@ def session_client(token, request):
         assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
         yield client, identity
     finally:
+        adb.hook("session_button", title="Session")
         adb.hook("session_button", title="Stop")
         adb.hook("revoke", id=identity)
         adb.hook_then_die("audit")
@@ -4159,7 +4181,7 @@ def test_talkback_kill_disables_all_surfaces(session_client):
 
 
 @pytest.mark.emulator_smoke
-def test_scroll_up_starts_below_expanded_controls(session_client):
+def test_scroll_stays_below_expanded_controls(session_client):
     client, _ = session_client
     rotation = [adb.shell("settings", "get", "system", key).strip() for key in ("accelerometer_rotation", "user_rotation")]
     try:
@@ -4167,7 +4189,7 @@ def test_scroll_up_starts_below_expanded_controls(session_client):
         adb.shell("settings", "put", "system", "accelerometer_rotation", "0")
         adb.shell("settings", "put", "system", "user_rotation", "1")
         time.sleep(2)
-        if _session_button("Pause", click=False)["status"].startswith("Paused"):
+        if "Paused" in _session_button("Session", click=False)["description"]:
             _session_button("Resume")
         _session_button("More")
         _session_button("Back", click=False)
@@ -4423,3 +4445,221 @@ def test_overlay_tap_and_own_screen_refusal(session_client):
     _, result = adb.http("POST", "/v1/tap", client, point)
     assert not result["ok"] and result["error"] == OWN_SCREEN, result
     assert adb.prompt_allow() is None
+
+
+@pytest.mark.emulator_smoke
+@pytest.mark.parametrize("session_client", ["toolbar"], indirect=True)
+def test_session_toolbar_tap(session_client):
+    client, _ = session_client
+    front = _session_button("Session", click=False)["front"]
+    assert front in (SETTINGS, MAPS)
+    if front == SETTINGS:
+        # The Google APIs image need not ship Maps. Use a real upper toolbar
+        # target with a verifiable effect, without toggling any setting.
+        adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
+    before = adb.top_activity()
+    assert before.startswith(front + "/")
+
+    _, h = adb.screen_size()
+    point = None
+    deadline = time.monotonic() + 8
+    while point is None:
+        screen = _session_nodes(client)
+        if front == MAPS:
+            labels = {(n.get("text") or n.get("desc") or "").lower() for n in screen}
+            assert not labels.intersection({"accept & continue", "accept and continue", "skip", "sign in",
+                                            "welcome to google maps", "agree & continue"}), (
+                "Maps onboarding detected, refusing to tap through setup", before)
+        for node in screen:
+            label = (node.get("desc") or node.get("text") or "").lower()
+            match = label in ("navigate up", "back") if front == SETTINGS else "search here" in label
+            if match:
+                l, t, r, b = node["bounds"]
+                if 0 < (t + b) // 2 < h // 6:
+                    point = {"x": (l + r) // 2, "y": (t + b) // 2}
+                    if front == MAPS and l <= 419 < r and t <= 197 < b:
+                        point = {"x": 419, "y": 197}
+                    break
+        assert time.monotonic() < deadline, ("missing upper toolbar", before)
+        time.sleep(0.2)
+    if front == MAPS:
+        assert not any(n.get("class", "").endswith("EditText") for n in screen)
+    assert _session_button("Session", click=False)["front"] == front
+    with ThreadPoolExecutor(1) as pool:
+        tap = pool.submit(adb.http, "POST", "/v1/tap", client, point, timeout=30)
+        allow = adb.wait_prompt()
+        assert adb.node_with(adb.prompt_ui(), front) is not None
+        adb.tap_prompt_button(allow)
+        _, result = tap.result()
+        assert result["ok"] and result["data"]["performed"], result
+    deadline = time.monotonic() + 6
+    while True:
+        if front == SETTINGS:
+            after = adb.top_activity()
+            if after.startswith(SETTINGS + "/") and after != before:
+                break
+        elif any(n.get("class", "").endswith("EditText") for n in _session_nodes(client)):
+            break
+        assert time.monotonic() < deadline, ("toolbar tap had no effect", before, point)
+        time.sleep(0.25)
+
+
+@pytest.mark.emulator_smoke
+def test_session_rejects_control_and_prompt_input(session_client, token):
+    client, _ = session_client
+    pill = _session_button("Session", click=False)
+    _, result = adb.http("POST", "/v1/tap", client, {"x": pill["button_x"], "y": pill["button_y"]})
+    assert result == {"ok": False, "error": OWN_SCREEN}, result
+    active = _session_button("Pause", click=False)
+    x, y = active["button_x"], active["button_y"]
+    for action, args in (("tap", {"x": x, "y": y}),
+                         ("swipe", {"x": x, "y": y // 2, "x2": x, "y2": y})):
+        _, result = adb.http("POST", "/v1/" + action, client, args)
+        assert result == {"ok": False, "error": OWN_SCREEN}, result
+        assert adb.prompt_allow() is None
+
+    # The expanded panel can cover the toolbar until it collapses.
+    w, h = adb.screen_size()
+    point = {"x": w // 2, "y": h // 2}
+    _session_button("Pause")
+    assert _session_button("Resume", click=False)["status"].startswith("Paused")
+    _, result = adb.http("POST", "/v1/tap", client, point)
+    assert not result["ok"] and "paused" in result["error"] and result["error"] != OWN_SCREEN, result
+    _session_button("Resume")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(adb.http, "POST", "/v1/tap", client, point, timeout=30)
+        adb.wait_prompt()
+        for name in ("allow", "deny"):
+            x, y = adb._center(_prompt_button(name))
+            _, result = adb.http("POST", "/v1/tap", token, {"x": x, "y": y})
+            assert result == {"ok": False, "error": OWN_SCREEN}, result
+            assert adb.prompt_allow() is not None and not pending.done()
+        adb.tap_prompt_button(_prompt_button("deny"))
+        _, result = pending.result()
+        assert not result["ok"] and "permission_denied" in result["error"], result
+
+
+def _session_nodes(client, filters="visible"):
+    _, result = adb.http("POST", "/v1/dump", client, {
+        "format": "flat", "fields": "text,label,desc,bounds,class", "filter": filters,
+    })
+    assert result["ok"], result
+    return result["data"]
+
+
+@pytest.mark.emulator_smoke
+def test_session_bottom_navigation(session_client):
+    client, _ = session_client
+    w, h = adb.screen_size()
+    pill = _session_button("Session", click=False)
+    assert pill["width"] < w // 3 and pill["bottom"] < h // 3
+    # Use a Settings navigation row in the old strip's footprint. Stay clear
+    # of switches and the OS navigation area. Never approve a system-bar tap.
+    windows = adb.hook("input_windows")["windows"]
+    bars = [v for v in windows if v["type"] == 3 and v["bounds"][2] - v["bounds"][0] >= w // 2]
+    assert bars, windows
+    for bar in bars:
+        l, t, r, b = bar["bounds"]
+        if bar["rootless"] and b > t:
+            _, result = adb.http("POST", "/v1/tap", client, {"x": (l + r) // 2, "y": (t + b) // 2})
+            assert not result["ok"] and "try again" in result["error"], result
+            assert adb.prompt_allow() is None
+    bottom = min([v["bounds"][1] for v in bars if v["bounds"][1] > h * .8] + [int(h * .96)])
+    # Request the Settings wizard's bottom button bar where supported.
+    adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS",
+              "--ez", "extra_prefs_show_button_bar", "true",
+              "--es", "extra_prefs_set_back_text", "Go back")
+    time.sleep(.5)
+    point = None
+    for node in _session_nodes(client, "interactive,visible"):
+        l, t, r, b = node["bounds"]
+        if node.get("text", "").lower() in ("go back", "back", "next") and .86 * h < (t + b) // 2 < bottom:
+            point = {"x": (l + r) // 2, "y": (t + b) // 2}
+            break
+    if point is None:
+        # Some builds omit the wizard bar. Exercise a bottom navigation
+        # row on the Settings home screen in the same footprint.
+        adb.shell("input", "keyevent", "KEYCODE_BACK")
+        time.sleep(.6)
+        rows = _session_nodes(client, "interactive,visible")
+        candidates = []
+        for row in rows:
+            l, t, r, b = row["bounds"]
+            if r - l > .8 * w and 0 < b - t < .16 * h and t < bottom:
+                y = (t + min(bottom, b)) // 2
+                if .86 * h < y < bottom - 10:
+                    candidates.append(y)
+        assert candidates, ("no bottom navigation row", rows)
+        point = {"x": w // 2, "y": max(candidates)}
+    before = adb.top_activity()
+    assert before.startswith(SETTINGS + "/")
+    _, result = _approved_http("POST", "/v1/tap", client, point, timeout=30)
+    assert result["ok"] and result["data"]["performed"], result
+    deadline = time.monotonic() + 6
+    while adb.top_activity() == before:
+        assert time.monotonic() < deadline, "bottom navigation tap had no effect"
+        time.sleep(.2)
+    assert adb.top_activity().startswith(SETTINGS + "/")
+
+
+@pytest.mark.emulator_smoke
+def test_session_keyboard_and_user_controls(session_client):
+    client, identity = session_client
+    # Edit the emulator name locally, then cancel without saving.
+    key = "show_ime_with_hard_keyboard"
+    original = adb.shell("settings", "get", "secure", key).strip()
+    try:
+        adb.shell("settings", "put", "secure", key, "1")
+        adb.shell("am", "start", "-W", "-a", "android.settings.DEVICE_INFO_SETTINGS")
+        deadline = time.monotonic() + 8
+        while True:
+            name = next((n for n in _session_nodes(client) if n.get("text") == "Device name"), None)
+            if name:
+                break
+            assert time.monotonic() < deadline, "missing Device name"
+            time.sleep(.25)
+        l, t, r, b = name["bounds"]
+        adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
+        time.sleep(.6)
+
+        def field():
+            return next(n for n in _session_nodes(client) if n.get("class", "").endswith("EditText"))
+
+        l, t, r, b = field()["bounds"]
+        adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
+        deadline = time.monotonic() + 6
+        while True:
+            ime = next((v for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
+            if ime:
+                break
+            assert time.monotonic() < deadline, "no visible keyboard"
+            time.sleep(.25)
+        l, t, r, b = ime["bounds"]
+        pill = _session_button("Session", click=False)
+        assert pill["bottom"] <= t
+        _user_tap(pill)
+        pause = _session_button("Pause", click=False)
+        assert pause["bottom"] <= t
+        # The center of the bottom key row on the clean API 34 Latin IME is space.
+        before = field().get("text", "")
+        adb.shell("input", "tap", str((l + r) // 2), str(b - (b - t) // 9))
+        deadline = time.monotonic() + 4
+        while True:
+            after = field().get("text", "")
+            if after.count(" ") > before.count(" "):
+                break
+            assert time.monotonic() < deadline, "bottom-row space did not reach the editor"
+            time.sleep(.2)
+        _user_tap(_session_button("Pause", click=False))
+        assert "paused" in adb.http("POST", "/v1/dump", client, {})[1]["error"]
+        assert _session_button("Resume", click=False)["status"].startswith("Paused")
+        _user_tap(_session_button("Stop", click=False))
+        assert adb.rules(identity) == [f"false type {SETTINGS}"]
+        assert adb.hook("mode", id=identity) == {"mode": "ask"}
+    finally:
+        if original == "null":
+            adb.shell("settings", "delete", "secure", key)
+        else:
+            adb.shell("settings", "put", "secure", key, original)
+        adb.shell("input", "keyevent", "KEYCODE_BACK")
+        adb.shell("input", "keyevent", "KEYCODE_BACK")

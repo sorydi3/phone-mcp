@@ -258,6 +258,9 @@ class MimicService : AccessibilityService() {
         mainHandler.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
     }
 
+    // Keep the last ID through removal until accessibility catches up.
+    @Volatile private var promptId = -1
+
     private fun showPrompt(
         label: String, id: String, cls: String, target: String, intent: String?, capOnly: Boolean, preview: SessionPolicy.Preview?, onResult: (PromptOutcome) -> Unit,
     ) {
@@ -265,6 +268,12 @@ class MimicService : AccessibilityService() {
             ?: return onResult(PromptOutcome(false, Permissions.Scope.ONCE))
         val themed = ContextThemeWrapper(this, R.style.AppTheme)
         val view = LayoutInflater.from(themed).inflate(R.layout.permission_prompt, null)
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                promptId = runCatching { v.createAccessibilityNodeInfo().windowId }.getOrDefault(-1)
+            }
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
         Palette.of(themed).stylePrompt(view)
         val targetLabel = if (target == Permissions.TARGET_ANY) "any app" else appName(target)
         view.findViewById<TextView>(R.id.prompt_text).text =
@@ -430,7 +439,7 @@ class MimicService : AccessibilityService() {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.BOTTOM or Gravity.END }
+        ).apply { gravity = Gravity.TOP or Gravity.END }
         return try {
             badge = view
             wm.addView(view, lp)
@@ -447,18 +456,14 @@ class MimicService : AccessibilityService() {
         val active = rootInActiveWindow ?: return null
         val shown = windows
         val window = shown.singleOrNull { it.id == active.windowId } ?: return null
-        if (!indicator(window) && window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return active
-        // The IME and accessibility controls can take accessibility focus without
-        // changing input focus. Never guess between split-screen applications.
-        val apps = shown.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        return SessionPolicy.underlying(apps) { it.isFocused }?.root
+        val policy = windowPolicy()
+        if (!policy.indicator(window) && window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return active
+        return policy.underlying(shown)?.root
     }
 
-    // only by the id that android gave the badge or the controls. any other overlay of ours may be
-    // an approval, also when no prompt counts as up, so it is never looked past.
-    private fun indicator(window: AccessibilityWindowInfo): Boolean =
-        window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-            window.id >= 0 && (window.id == badgeId || window.id == controls.id)
+    private fun windowPolicy() = WindowPolicy(badgeId, controls.id, promptId)
+
+    private fun indicator(window: AccessibilityWindowInfo) = windowPolicy().indicator(window)
 
     private fun appWindows() = windows.filterNot { indicator(it) }
 
@@ -466,7 +471,7 @@ class MimicService : AccessibilityService() {
     // touches and can grow. the badge takes none.
     private fun touchWindows() = windows.filter { isControls(it) || !indicator(it) }.sortedByDescending { it.layer }
 
-    private fun isControls(window: AccessibilityWindowInfo) = window.id >= 0 && window.id == controls.id
+    private fun isControls(window: AccessibilityWindowInfo) = windowPolicy().kind(window) == WindowPolicy.Kind.CONTROLS
 
     // ---- what may be read and acted on ----
     // each read and act below checks for itself, right before it, since the screen can change
@@ -484,8 +489,8 @@ class MimicService : AccessibilityService() {
     // refused if any of them is blocked, if app is not in front, or if android does not tell
     // all of it: no windows, an app's window with nothing known about it, or an active window
     // that is not among them. other windows without a root (some system overlays never have
-    // one) are let through here, but may not be touched (see requireGesture).
-    private fun allowedRoots(app: String): List<AccessibilityNodeInfo> {
+    // one) are excluded from gesture paths.
+    private fun allowedRoots(app: String, input: Boolean = false): List<AccessibilityNodeInfo> {
         val deadline = System.currentTimeMillis() + Defaults.SCREEN_KNOWN_MS
         while (true) {
             Sessions.checkExecution()
@@ -495,10 +500,22 @@ class MimicService : AccessibilityService() {
             val byWindow = shown.map { it.type to it.root }
             val roots = (listOfNotNull(active) + byWindow.mapNotNull { it.second }).distinct()
             if (roots.any { Blocklist.blocks(this, it.packageName?.toString()) }) throw Blocklist.Refused(Blocklist.ERROR)
+            var unidentified = false
+            if (input) {
+                val policy = windowPolicy()
+                shown.forEachIndexed { index, window ->
+                    val owner = byWindow[index].second?.packageName?.toString()
+                    when (policy.input(window, owner, packageName)) {
+                        WindowPolicy.Input.OWN -> throw Blocklist.Refused(Blocklist.OWN_ERROR)
+                        WindowPolicy.Input.UNKNOWN -> unidentified = true
+                        WindowPolicy.Input.AVOID, WindowPolicy.Input.KNOWN -> Unit
+                    }
+                }
+            }
             val front = active?.packageName?.toString()
             val unknown = front == null || shown.none { it.id == active?.windowId } ||
                 byWindow.any { (type, root) -> type == AccessibilityWindowInfo.TYPE_APPLICATION && root?.packageName == null }
-            if (!unknown) {
+            if (!unknown && !unidentified) {
                 if (front != app) throw Blocklist.Refused(Blocklist.FRONT_ERROR)
                 // whoever may read mimic's own screen may still not read a prompt.
                 val activity = shown.any { it.id == active?.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
@@ -553,10 +570,12 @@ class MimicService : AccessibilityService() {
     private fun isPrompt(root: AccessibilityNodeInfo): Boolean =
         isOwn(root) && root.window?.type != AccessibilityWindowInfo.TYPE_APPLICATION
 
+    // Node actions go directly to the authorized foreground tree and global
+    // navigation has no hit target. Both still require the global checks below.
     // for input. mimic's own screen is for the user alone, or a client could take apps off the
     // blocklist there, or answer a prompt.
-    private fun requireTouchable(app: String): List<AccessibilityNodeInfo> {
-        val roots = allowedRoots(app)
+    internal fun requireTouchable(app: String): List<AccessibilityNodeInfo> {
+        val roots = allowedRoots(app, input = true)
         if (promptUp() || roots.any { isOwn(it) }) throw Blocklist.Refused(Blocklist.OWN_ERROR)
         return roots
     }
@@ -570,8 +589,19 @@ class MimicService : AccessibilityService() {
         val roots = requireTouchable(app)
         // where the controls are by their own layout, and by what android has on screen.
         val all = touchWindows()
-        if (controls.covers(x1, y1) || all.any { isControls(it) && holds(it, x1, y1) })
+        // span uses exclusive right/bottom edges. Reject overflow before adding one.
+        if (maxOf(x1, x2) == Int.MAX_VALUE || maxOf(y1, y2) == Int.MAX_VALUE)
+            throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        val touched = span(x1, y1, x2, y2)
+        val snapshot = all.map { seen(it) }
+        if (controls.overlaps(touched) || snapshot.any { it.controls && Rect.intersects(it.bounds, touched) })
             throw Blocklist.Refused(Blocklist.OWN_ERROR)
+        val policy = windowPolicy()
+        for (window in snapshot) {
+            if (window.controls) continue
+            if (window.input == WindowPolicy.Input.OWN) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+            if (!policy.permits(window.input, window.bounds, touched)) throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        }
         val shown = all.filterNot { isControls(it) }
         val first = shown.firstOrNull { holds(it, x1, y1) } ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
         val root = first.root
@@ -592,20 +622,23 @@ class MimicService : AccessibilityService() {
         val last = shown.firstOrNull { holds(it, x2, y2) }?.root
         if (press && ((root != null && NodeTree.secretAt(root, x1, y1)) || (last != null && NodeTree.secretAt(last, x2, y2))))
             throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
-        val touched = span(x1, y1, x2, y2)
         val onKeyboard = shown.any { w ->
             w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
                 Rect.intersects(Rect().also { w.getBoundsInScreen(it) }, touched)
         }
         if ((onKeyboard || pastes) && typesPassword(roots)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
-        return all.map { seen(it) }
+        return snapshot
     }
 
-    // a window as far as it matters for where a gesture goes.
-    private data class Shown(val id: Int, val layer: Int, val bounds: Rect)
+    // A window can lose its root without moving. Compare the decision too.
+    private data class Shown(
+        val id: Int, val layer: Int, val bounds: Rect, val controls: Boolean, val input: WindowPolicy.Input,
+    )
 
-    private fun seen(window: AccessibilityWindowInfo) =
-        Shown(window.id, window.layer, Rect().also { window.getBoundsInScreen(it) })
+    private fun seen(window: AccessibilityWindowInfo) = Shown(
+        window.id, window.layer, Rect().also { window.getBoundsInScreen(it) }, isControls(window),
+        windowPolicy().input(window, window.root?.packageName?.toString(), packageName),
+    )
 
     // the last step before a gesture is dispatched, with screen held until it has ended. the
     // checks in requireGesture take a while, so what they went by is looked at once more: the
@@ -641,6 +674,14 @@ class MimicService : AccessibilityService() {
     private fun requireFresh(node: AccessibilityNodeInfo) {
         if (!node.refresh()) throw Blocklist.Refused(Blocklist.GONE_ERROR)
         if (NodeTree.secret(node)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
+        // Direct node actions cannot hit an intervening overlay. The target
+        // itself must belong to a known window, never an excluded overlay.
+        val target = windows.singleOrNull { it.id == node.windowId } ?: throw Blocklist.Refused(Blocklist.GONE_ERROR)
+        when (windowPolicy().input(target, target.root?.packageName?.toString(), packageName)) {
+            WindowPolicy.Input.OWN -> throw Blocklist.Refused(Blocklist.OWN_ERROR)
+            WindowPolicy.Input.KNOWN -> Unit
+            else -> throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
+        }
     }
 
     // whether what is typed or pasted now may go into a password field. if no text field says
@@ -680,18 +721,17 @@ class MimicService : AccessibilityService() {
 
     // an answered prompt stays on screen for a moment, and would count as our own screen. then
     // it takes android another moment to say which app is in front again. that may be mimic.
-    fun awaitPromptGone() {
-        val deadline = System.currentTimeMillis() + Defaults.PROMPT_GONE_MS
-        while (System.currentTimeMillis() < deadline) {
+    fun awaitPromptGone(): Boolean {
+        return SessionPolicy.awaitClearance(SystemClock::uptimeMillis, Thread::sleep) {
             forgetScreen()
             val front = appRoot()
-            if (!promptUp() && front?.packageName != null && !isPrompt(front) && appWindows().none { overlaid(it) }) return
-            Thread.sleep(Defaults.SCREEN_POLL_MS)
+            !promptUp() && front?.packageName != null && !isPrompt(front) && appWindows().none { overlaid(it) }
         }
     }
 
     private fun overlaid(window: AccessibilityWindowInfo): Boolean =
-        window.type != AccessibilityWindowInfo.TYPE_APPLICATION && window.root?.let { isOwn(it) } == true
+        windowPolicy().kind(window) == WindowPolicy.Kind.PROMPT ||
+            window.type != AccessibilityWindowInfo.TYPE_APPLICATION && window.root?.let { isOwn(it) } == true
 
     // ---- view ----
 
@@ -784,7 +824,7 @@ class MimicService : AccessibilityService() {
     // stays under one viewport (consecutive scrolls overlap, no row is skipped).
     // `direction` names the content reveal: "down" reveals lower content (the
     // finger moves up), "right" reveals content further right (the finger moves
-    // left). a drag that would start on the session controls starts below them, and is shorter
+    // left). the entire drag stays below the session controls
     // (see SessionPolicy.scrollPath). it ends with a brief hold so the finger lifts at ~zero velocity and
     // the list does not fling past content. returns false for an unknown direction.
     // lift is for tests: it dispatches the hold, which lifts the finger.
@@ -794,7 +834,7 @@ class MimicService : AccessibilityService() {
     ): Boolean {
         val (w, h) = screenSize()
         // with screen held (dragHold takes it again), so that the session controls, which the
-        // drag has to start below, stay as they are from here on.
+        // drag must avoid, stay as they are from here on.
         return withScreen(durationMs.coerceAtLeast(1) + Defaults.SCROLL_HOLD_MS, endBy) {
             val path = SessionPolicy.scrollPath(direction, w, h, controls.bottom())
             if (path == null) false
