@@ -4074,7 +4074,7 @@ def session_client(token, request):
         adb.wait_prompt()
         button = adb.node_with(adb.prompt_ui(), "Allow session")
         assert "unsaved" in button.get("text").lower()
-        adb.tap_node(button)
+        adb.tap_prompt_button(button)
         assert b'"ok":true' in adb.drain(conn)
         assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
         yield client, identity
@@ -4224,7 +4224,7 @@ def _deny_preview(client, action, args, *, eligible=False):
         assert adb.wait_prompt().get("text") == "Allow once"
         shown = adb.prompt_ui()
         assert (adb.node_with(shown, "Allow session") is not None) == eligible
-        adb.tap_node(_button("Deny"))
+        adb.tap_prompt_button(_button("Deny"))
         assert b"permission_denied" in adb.drain(conn)
     return "\n".join(node.get("text", "") for node in shown.iter("node"))
 

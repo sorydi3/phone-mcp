@@ -589,6 +589,26 @@ def prompt_ui():
     return root
 
 
+def tap_prompt_button(button):
+    """The debug provider also reports buttons below the ScrollView viewport."""
+    resource = button.get("resource-id")
+    label = button.get("text")
+    w, h = screen_size()
+    for _ in range(4):
+        # Wait for the overlay to settle and use its current screen coordinates.
+        time.sleep(0.5)
+        current = next((n for n in prompt_ui().iter("node")
+                        if n.get("resource-id") == resource and n.get("text") == label), None)
+        assert current is not None, f"prompt button changed: {resource}"
+        x, y = _center(current)
+        if 0 < x < w and 0 < y < h - 120:
+            tap_node(current)
+            wait_prompt(shown=False, timeout=4)
+            return
+        shell("input", "swipe", str(w // 2), str(h * 2 // 3), str(w // 2), str(h // 3), "350")
+    raise AssertionError(f"{resource} outside {w}x{h}: {current.get('bounds')}")
+
+
 def prompt_allow():
     """the prompt's allow or acknowledge button, or None if no prompt is showing."""
     return next((node for node in prompt_ui().iter("node")
