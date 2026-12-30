@@ -4091,6 +4091,39 @@ def _maps_main():
     assert adb.top_activity().startswith(MAPS + "/")
 
 
+def _start_session(token, client, identity, target, launch, *, ask_type=False):
+    adb.hook("set_mode", id=identity, mode="allow_all")
+    adb.hook("grant", id=identity, **{"class": "launch"}, target=target, allow="true")
+    # A saved denial would prevent the edit preview from appearing.
+    if not ask_type:
+        adb.hook("grant", id=identity, **{"class": "type"}, target=target, allow="false")
+    _wait_for_service(token)
+    launch()
+    # UIAutomator can leave the reconnected service without window roots.
+    # Rebind once during setup, before issuing any approval request.
+    if not adb.hook("screen_ready", target=target)["ready"]:
+        adb.disable_accessibility()
+        adb.enable_accessibility()
+        _wait_for_service(token)
+        launch()
+        assert adb.hook("screen_ready", target=target)["ready"], (
+            "accessibility could not verify target windows after rebind"
+        )
+    conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
+    try:
+        adb.wait_prompt()
+    except AssertionError:
+        conn.settimeout(1)
+        raw = adb.drain(conn)
+        body = json.loads(raw.partition(b"\r\n\r\n")[2])
+        raise AssertionError(f"session request without prompt: {body.get('error')}")
+    button = adb.node_with(adb.prompt_ui(), "Allow 10 minutes")
+    assert "unsaved" in button.get("text").lower()
+    adb.tap_prompt_button(button)
+    assert b'"ok":true' in adb.drain(conn)
+    assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
+
+
 @pytest.fixture
 def session_client(token, request):
     if int(adb.shell("getprop", "ro.build.version.sdk")) < 29:
@@ -4100,36 +4133,8 @@ def session_client(token, request):
     target, launch = (MAPS, _maps_main) if maps else (SETTINGS, _settings_main)
     client, identity = _ask_client("sessionchecks")
     try:
-        adb.hook("set_mode", id=identity, mode="allow_all")
-        adb.hook("grant", id=identity, **{"class": "launch"}, target=target, allow="true")
-        # A saved denial would prevent the edit preview from appearing.
-        if getattr(request, "param", None) != "ask_type":
-            adb.hook("grant", id=identity, **{"class": "type"}, target=target, allow="false")
-        _wait_for_service(token)
-        launch()
-        # UIAutomator can leave the reconnected service without window roots.
-        # Rebind once during setup, before issuing any approval request.
-        if not adb.hook("screen_ready", target=target)["ready"]:
-            adb.disable_accessibility()
-            adb.enable_accessibility()
-            _wait_for_service(token)
-            launch()
-            assert adb.hook("screen_ready", target=target)["ready"], (
-                "accessibility could not verify target windows after rebind"
-            )
-        conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
-        try:
-            adb.wait_prompt()
-        except AssertionError:
-            conn.settimeout(1)
-            raw = adb.drain(conn)
-            body = json.loads(raw.partition(b"\r\n\r\n")[2])
-            raise AssertionError(f"session request without prompt: {body.get('error')}")
-        button = adb.node_with(adb.prompt_ui(), "Allow 10 minutes")
-        assert "unsaved" in button.get("text").lower()
-        adb.tap_prompt_button(button)
-        assert b'"ok":true' in adb.drain(conn)
-        assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
+        _start_session(token, client, identity, target, launch,
+                       ask_type=getattr(request, "param", None) == "ask_type")
         yield client, identity
     finally:
         adb.hook("session_button", title="Session")
@@ -4447,44 +4452,67 @@ def test_overlay_tap_and_own_screen_refusal(session_client):
     assert adb.prompt_allow() is None
 
 
-@pytest.mark.emulator_smoke
-@pytest.mark.parametrize("session_client", ["toolbar"], indirect=True)
-def test_session_toolbar_tap(session_client):
-    client, _ = session_client
-    front = _session_button("Session", click=False)["front"]
-    assert front in (SETTINGS, MAPS)
-    if front == SETTINGS:
-        # The Google APIs image need not ship Maps. Use a real upper toolbar
-        # target with a verifiable effect, without toggling any setting.
-        adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
-    before = adb.top_activity()
-    assert before.startswith(front + "/")
-
-    _, h = adb.screen_size()
-    point = None
+def _toolbar_point(client, front, h):
     deadline = time.monotonic() + 8
-    while point is None:
+    while True:
         screen = _session_nodes(client)
         if front == MAPS:
-            labels = {(n.get("text") or n.get("desc") or "").lower() for n in screen}
-            assert not labels.intersection({"accept & continue", "accept and continue", "skip", "sign in",
-                                            "welcome to google maps", "agree & continue"}), (
-                "Maps onboarding detected, refusing to tap through setup", before)
+            labels = {(n.get(key) or "").strip().lower() for n in screen for key in ("text", "desc")}
+            if labels.intersection({"accept & continue", "accept and continue", "skip",
+                                    "welcome to google maps", "agree & continue"}):
+                return None
         for node in screen:
             label = (node.get("desc") or node.get("text") or "").lower()
             match = label in ("navigate up", "back") if front == SETTINGS else "search here" in label
             if match:
                 l, t, r, b = node["bounds"]
                 if 0 < (t + b) // 2 < h // 6:
-                    point = {"x": (l + r) // 2, "y": (t + b) // 2}
-                    if front == MAPS and l <= 419 < r and t <= 197 < b:
-                        point = {"x": 419, "y": 197}
-                    break
-        assert time.monotonic() < deadline, ("missing upper toolbar", before)
+                    if front == MAPS:
+                        assert not any(n.get("class", "").endswith("EditText") for n in screen)
+                        if l <= 419 < r and t <= 197 < b:
+                            return {"x": 419, "y": 197}
+                    return {"x": (l + r) // 2, "y": (t + b) // 2}
+        # A signed-out Maps toolbar can still have a usable search target.
+        if front == MAPS and "sign in" in labels:
+            return None
+        assert time.monotonic() < deadline, ("missing upper toolbar", front)
         time.sleep(0.2)
+
+
+@pytest.mark.emulator_smoke
+@pytest.mark.parametrize("session_client", ["toolbar"], indirect=True)
+def test_session_toolbar_tap(session_client, token, capsys):
+    client, identity = session_client
+    front = _session_button("Session", click=False)["front"]
+    assert front in (SETTINGS, MAPS)
+    target = "Maps" if front == MAPS else "Settings-fallback-no-Maps"
+    w, h = adb.screen_size()
     if front == MAPS:
-        assert not any(n.get("class", "").endswith("EditText") for n in screen)
-    assert _session_button("Session", click=False)["front"] == front
+        point = _toolbar_point(client, front, h)
+        if point is None:
+            # Switching apps pauses the Maps grant. Stop it and approve a new
+            # Settings session without interacting with any Maps setup UI.
+            _session_button("Stop")
+            _start_session(token, client, identity, SETTINGS, _settings_main)
+            front = SETTINGS
+            target = "Settings-fallback-onboarding"
+    if front == SETTINGS:
+        adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
+        point = _toolbar_point(client, front, h)
+    before = adb.top_activity()
+    assert before.startswith(front + "/")
+
+    pill = _session_button("Session", click=False)
+    assert pill["front"] == front and " · Active · " in pill["description"], pill
+    # In 0c79a46 the full-width TOP window had at least 70dp of
+    # controls (48dp buttons + 10dp outer and 12dp label padding).
+    # The current pill center is 32dp offset + 4dp padding + 24dp.
+    density = int(adb.shell("wm", "density").split()[-1]) / 160
+    old_top = pill["button_y"] - round(60 * density)
+    assert 0 <= point["x"] < w and old_top <= point["y"] < old_top + int(70 * density), (
+        point, old_top, density)
+    with capsys.disabled():
+        print(f"Toolbar tap target={target} point={point} activity={before}", flush=True)
     with ThreadPoolExecutor(1) as pool:
         tap = pool.submit(adb.http, "POST", "/v1/tap", client, point, timeout=30)
         allow = adb.wait_prompt()
