@@ -13,8 +13,25 @@ driving an Android device from a script or agent usually means slow screenshots,
 - **on-device tree filtering and naming**: dump the active window as JSON or compact tab-separated rows, combine `interactive`, `visible`, and `text` filters or regex queries on-device, and inherit labels from child `TextView`s so clickable rows stay named.
 - **stateless UI interaction**: tap, long-press, swipe, click by text or resource-id, set text, scroll until a node appears, wait for elements, list and launch apps, or capture a fallback screenshot.
 - **three independent surfaces**: reach the same command core over Android broadcast intents (`am` / `termux-am` / `adb`), a local HTTP REST API (`/v1/<cmd>`), or a built-in streamable HTTP MCP server (`/mcp`).
-- **per-client tokens and fine-grained prompts**: pair clients with one-time 6-digit codes, revoke individual tokens from the app, and approve on-device per `(client, action class, app)` with remember scopes (on by default).
+- **on-device approvals** let you allow one request, delegate limited navigation for ten minutes, or deny access. Pair with a one-time six-digit code and revoke tokens from the app.
 - **self-contained POSIX CLI and agent skill**: copy the zero-dependency `mimic` shell CLI ([cli/mimic](cli/mimic)) and [SKILL.md](SKILL.md) from this repo.
+
+## Session controls in 0.11.0
+
+Check the client ID, app and proposed change before approving. **Allow once** covers only this request. **Allow session** appears on eligible reads, vertical scrolling and Back (which may discard unsaved changes). It covers only that client and app for ten minutes from approval. **Deny** refuses the request. Older allow rules, `allow_all` and the old approval switch cannot skip this check. Existing denials and password and blocked-app protections still apply.
+
+Typing, screenshots, launches, package listings, taps, clicks, long presses, swipes and other global actions need fresh approval. A point or selector can activate an unexpected control. Requests mentioning send, delete, pay, share, purchase, transfer, power or lock also require a decision. A prompt describes the requested change and flags unknown effects. Secret detection is heuristic. Avoid sending credentials. The preview masks likely secrets and refuses values longer than 2,000 characters.
+
+The top strip shows the client, app, action class and remaining time. Scroll the strip for more space at large font sizes. Gesture starts inside the visible controls are reserved.
+
+- **Pause** freezes requests. Screen-off, lock and a foreground change during a grant also pause access. Return to the app and tap **Resume**, or resume from **Audit** to ask again when the app differs. The timer keeps running. An Android action already dispatched can finish.
+- **Stop** ends the session and removes allow rules for the displayed client, keeps denials and resets its mode to ask. The token can still request approval.
+- **Kill** switches off all surfaces. Re-enable deliberately in **General**.
+- **Back** pauses and sends Android Back to the displayed app. **Audit** can reopen the previously foreground app after a launch when known. Neither reverses edits, transmissions or copies.
+
+**Audit** shows current and last receipts for this service run. Receipts count admitted requests and track failures and denials separately. A different client starts a receipt only after approval. The private snapshot contains a client ID, package and deadlines. Approval also needs a live matching grant. Restart, revocation, clock failure or expiry prevents reuse. The audit log remains the durable history.
+
+Thanks to Muse for the critique that shaped the approval preview, separate controls and receipts.
 
 ## quick start
 
@@ -66,7 +83,7 @@ This covers tap, click, long press, swipe, scroll, set text, global navigation a
 launch on all three surfaces. Wait only observes the screen. Like status, dump,
 find, packages and screenshot, it never starts or extends this time.
 
-The small **Phone MCP** badge at the top edge lets touches pass through. During
+The small keep-awake indicator at the bottom edge lets touches pass through. During
 approval, the phone's approval card takes its place. Screenshots may include
 the badge. Use the **General** master switch to stop access, or disable only
 keep-awake to let Android use its usual timeout. Turning off the screen ends
@@ -74,7 +91,7 @@ the current lease. Phone MCP never wakes or unlocks the phone.
 
 After 15 minutes of continuous keep-awake use, the next eligible interactive
 command waits for phone approval before it runs. This can block unattended
-clients even with `allow_all` or approvals off for up to 120 seconds over
+clients for up to 120 seconds over
 HTTP or MCP (8 seconds for intents).
 At 15% battery or lower without charging, only an action already running can
 finish with the screen held on. Authenticated status includes your own
@@ -89,11 +106,11 @@ CLI / curl / MCP / am  ->  token + permission gate  ->  MimicService (Accessibil
                               or exported broadcast)       scroll, launch, screenshot)
 ```
 
-three gates protect the device: Android's system accessibility toggle, per-client secret tokens, encrypted at rest with an Android Keystore key, that expire after 30 days unless you **renew** them on the **clients** tab (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is one in `100.64.0.0/10` (the range Tailscale uses) on a VPN tunnel interface (`tunN` or `tailscaleN`); LAN, cellular, and all-interface binds are refused. if the VPN goes away, or another interface has the same address, the server falls back to `127.0.0.1` until that clears; the app and `status` show the address in use. **this is not proof of Tailscale**: mobile carriers and other VPNs use that range too, and Android does not tell mimic which VPN owns a tunnel. the interface check rules out carrier addresses, not other VPNs, so confirm the address in your Tailscale app before choosing it. traffic is plain HTTP, encrypted only by the VPN itself. **enable fine-grained permissions**, on by default, shows per-`(token, action class, target app)` approval overlays over the foreground app.
+three gates protect the device: Android's system accessibility toggle, per-client secret tokens, encrypted at rest with an Android Keystore key, that expire after 30 days unless you **renew** them on the **clients** tab (always required, sent only in the `x-mimic-token` header), and on-device approval. token minting (one-time pairing code or legacy reveal) and revocation are GUI-only, every surface has its own toggle alongside a global kill switch, and the HTTP/MCP server binds `127.0.0.1` by default. the only other address it accepts is one in `100.64.0.0/10` (the range Tailscale uses) on a VPN tunnel interface (`tunN` or `tailscaleN`); LAN, cellular, and all-interface binds are refused. if the VPN goes away, or another interface has the same address, the server falls back to `127.0.0.1` until that clears; the app and `status` show the address in use. **this is not proof of Tailscale**: mobile carriers and other VPNs use that range too, and Android does not tell mimic which VPN owns a tunnel. the interface check rules out carrier addresses, not other VPNs, so confirm the address in your Tailscale app before choosing it. traffic is plain HTTP, encrypted only by the VPN itself. Session approvals are required on all three surfaces.
 
 on top of that, no client can reach the apps on the **blocked** tab, whatever it is allowed otherwise. authenticators, password managers, and major Spanish and EU banking apps are there by default; **check that yours are, and add those that are not**. detected password fields are masked and block typing into them and screenshots. [WebView label checks](DESIGN.md#password-fields) can also mask a nearby username field, blocking typing into it and screenshots. unlabelled fields, codes displayed in separate static text cells and custom PIN pads can still expose secrets, so block apps that use them. none of the default package IDs have been verified against the Play Store ([DESIGN.md](DESIGN.md) says how sure each one is).
 
-a client can start an app the way a launcher does, within its grants. opening any other activity, action, or link asks you every time, and shows exactly what would be started. a tap on an icon or a notification is opened by Android, not by mimic: mimic refuses it if it carries the name of a blocked app, but cannot always tell. a blocked app opened that way still cannot be read or controlled.
+Every launch asks for approval, including launcher entries, other activities, actions and links. a tap on an icon or a notification is opened by Android, not by mimic: mimic refuses it if it carries the name of a blocked app, but cannot always tell. a blocked app opened that way still cannot be read or controlled.
 
 the **audit** tab shows what each client asked for and what was decided, and every change to clients, grants, blocked apps, surfaces, the server address, and the approval switch, without tokens, typed text, or screen content (a client does choose its own label, and what app it asks for). the same refusal over and over is counted, not listed each time. entries are chained by hashes, so changed or missing ones show; [DESIGN.md](DESIGN.md) says what that does not prove. you can export or clear the log, clients can do neither. the log is limited in size, so a busy client can push old entries out: export it if you need them. **if the log cannot be written, every command but `status` is refused**. requests are limited in size, time, number, and rate, so that a slow or eager client leaves room for others; a hostile app on the device, or several VPN peers together, can still slow the server down.
 

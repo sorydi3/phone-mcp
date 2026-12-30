@@ -66,10 +66,9 @@ object Commands {
         fail(e.message ?: "bad arguments")
     }
 
-    // authorization wrapper around run(). with approval enforcement off (it is on by
-    // default) or for an exempt command, only the permit is checked. otherwise it
-    // resolves the per-token grant for this (class, target app), prompting the user
-    // when unknown and waiting until promptBy (SystemClock.uptimeMillis), which counts the
+    // Authorization wrapper around run(). Only status is exempt. For other commands it
+    // checks saved denials and the live client/app session, asking for anything
+    // outside that scope and waiting until promptBy (SystemClock.uptimeMillis), which counts the
     // time in line behind other requests too. a command is admitted in a
     // commit right before it runs, after any wait for approval. that commit goes by the
     // client's token, mode, and grants as they are then, not as they were when the
@@ -78,9 +77,7 @@ object Commands {
     // permit must be the client's own (see Access.Permit.forClient).
     //
     // a launch is resolved once, here. the app it resolves to is the one that is
-    // authorized, shown in the prompt, remembered, and started. one that is not simply an
-    // app's launcher entry (launch.shown) is always put to the user, who sees all of it: no
-    // mode or grant allows it, nor does turning approval off.
+    // authorized, shown in the prompt and started. Every launch requires one-time approval.
     //
     // what is decided goes into the audit log. a command that needs permission and is let
     // through is on disk there before it runs, and does not run if that fails (AuditLog.ERROR).
@@ -100,6 +97,9 @@ object Commands {
         endBy: Long = Defaults.NO_DEADLINE,
     ): Result {
         val entry = AuditLog.Command(ctx, record, permit.via(), action, endBy)
+        var receipt: Receipt? = null
+        var succeeded = false
+        var deniedRequest = false
         val inTime = { start: () -> Result ->
             if (SystemClock.uptimeMillis() < endBy) {
                 start().also { if (it.late) entry.expired() }
@@ -120,6 +120,16 @@ object Commands {
                 // with when the client's own token expires, so that it can tell its user in time.
                 return inTime { run(ctx, action, get).also { (it.data as? JSONObject)?.put("token_expires", record.expires)?.put("keep_awake", KeepAwake.status(record.id)) } }
             }
+            if (MimicService.instance == null && cls == ActionClass.PACKAGES) {
+                entry.log(AuditLog.NOT_ASKED)
+                return fail("permission_required: enable the Phone MCP accessibility service to approve")
+            }
+            if (permit.commit { Sessions.paused() || !permit.sessionCurrent() }) {
+                entry.log(AuditLog.DENIED)
+                return fail("paused: session interrupted")
+            }
+            val selector = action == Cmd.SET_TEXT || action == Cmd.CLICK && (get(Extras.BY) ?: "coords") != "coords"
+            var control: NodeTree.Control? = null
             // both ask android, so before the commit.
             val launch = try {
                 if (action == Cmd.LAUNCH) resolveLaunch(ctx, get) else null
@@ -128,25 +138,95 @@ object Commands {
                 entry.refused(e)
                 return fail(e.message ?: "bad arguments")
             }
+            if (SessionPolicy.oversized(get)) {
+                entry.log(AuditLog.DENIED)
+                return fail("Value too long for approval (maximum 2000 characters)")
+            }
             // before anything the user has allowed counts, and before they are asked. what runs
             // checks again (see start and MimicService): waiting for an answer takes a while.
             val target = try {
-                (launch?.target ?: targetOf(cls)).also { entry.target = it; requireUnblocked(ctx, cls, it) }
+                (launch?.target ?: targetOf(cls)).also {
+                    entry.target = it
+                    requireUnblocked(ctx, cls, it)
+                    if (selector && it == ctx.packageName) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+                }
             } catch (e: Blocklist.Refused) {
                 permit.check()
                 entry.refused(e)
-                return fail(e.message ?: Blocklist.ERROR)
+                return fail(if (e.message == Blocklist.PASSWORD_ERROR) Blocklist.VERIFY_ERROR else e.message ?: Blocklist.ERROR)
+            } catch (_: RuntimeException) {
+                entry.log(AuditLog.DENIED)
+                return fail("cannot verify target")
             }
+            val preview = SessionPolicy.preview(action, target, get)
+            val unlockedAtRequest = KeepAwake.unlocked()
+            val attempt = permit.commit {
+                val scope = Sessions.grant()
+                if (!unlockedAtRequest || !KeepAwake.interactive() ||
+                    (onScreen(cls) && scope?.client == record.id && target != scope.app)) {
+                    Sessions.pause()
+                    return@commit null
+                }
+                if (!permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()
+                Sessions.pending(record.id, record.label)
+            }
+            if (attempt == null) {
+                entry.log(AuditLog.DENIED)
+                return fail("paused: unlock and resume on the phone")
+            }
+            receipt = attempt
+            var approved = false
             var barrier: Any? = null
+            val stillAllowed = {
+                val unlocked = KeepAwake.unlocked()
+                permit.commit {
+                    if (!Sessions.owns(attempt) || SystemClock.uptimeMillis() >= endBy) return@commit false
+                    if (!permit.sessionCurrent() || Sessions.paused() || !unlocked || !KeepAwake.interactive()) {
+                        if (permit.sessionCurrent()) Sessions.pause()
+                        false
+                    } else if (approved) {
+                        val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
+                        permit.approvalStanding()() &&
+                            Permissions.decision(ctx, client.id, client.mode, cls, target) != Permissions.Decision.DENY
+                    } else Sessions.grant()?.covers(record.id, target, preview.eligible,
+                        System.currentTimeMillis(), SystemClock.elapsedRealtime()) == true
+                }
+            }
             val command = {
-                val ticket = KeepAwake.begin(record.id, permit, cls, action, barrier)
-                var success = false
-                try {
-                    val result = if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy)
-                    success = result.ok
-                    result
-                } finally {
-                    KeepAwake.finish(ticket, success)
+                permit.commit {
+                    if (!permit.sessionCurrent() || Sessions.paused() ||
+                        (!approved && !Sessions.owns(attempt))) throw Access.Revoked()
+                    Sessions.admit(attempt, target, cls, action)
+                }
+                MimicService.instance?.refreshControls()
+                val foreground = MimicService.instance?.settledForeground()
+                if (onScreen(cls) && foreground != target) Sessions.pause()
+                val previous = foreground?.takeIf {
+                    launch != null && it != target && it != ctx.packageName && !Blocklist.blocks(ctx, it)
+                }
+                if (!stillAllowed()) fail("paused or approval expired") else {
+                    val ticket = KeepAwake.begin(record.id, permit, cls, action, barrier)
+                    try {
+                        Sessions.guarded(stillAllowed) {
+                            Sessions.expect(control)
+                            val result = if (launch != null) start(ctx, launch, get) else run(ctx, action, get, target, endBy)
+                            if (result.ok && (cls in setOf(ActionClass.READ, ActionClass.SCREENSHOT, ActionClass.PACKAGES) ||
+                                    action == Cmd.SCROLL)) {
+                                if (!stillAllowed()) return@guarded fail(Blocklist.PAUSED_ERROR)
+                                permit.guardResponse {
+                                    permit.sessionCurrent() && !Sessions.paused() && Sessions.owns(attempt) &&
+                                        KeepAwake.interactive() && (approved || Sessions.grant()?.covers(
+                                            record.id, target, preview.eligible, System.currentTimeMillis(),
+                                            SystemClock.elapsedRealtime()) == true)
+                                }
+                            }
+                            if (result.ok && launch != null) Access.exclusive { attempt.previousApp = previous }
+                            succeeded = result.ok
+                            result
+                        }
+                    } finally {
+                        KeepAwake.finish(ticket, succeeded)
+                    }
                 }
             }
             val admitted = { inTime(command) }
@@ -154,15 +234,45 @@ object Commands {
             val decide = {
                 val unlocked = AwakeLease.interactive(cls) && KeepAwake.unlocked()
                 permit.commit {
+                    if (!permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()
                     val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
-                    val decided = if (!AppState.requireApproval(ctx)) Permissions.Decision.ALLOW
-                    else Permissions.decision(ctx, client.id, client.mode, cls, target)
-                    // with nothing to start there is nothing to ask: start only says why.
+                    val rule = Permissions.decision(ctx, client.id, client.mode, cls, target)
+                    val scope = Sessions.grant()
+                    val decided = when {
+                        rule == Permissions.Decision.DENY -> rule
+                        scope?.covers(client.id, target, preview.eligible, System.currentTimeMillis(),
+                            SystemClock.elapsedRealtime()) == true -> Permissions.Decision.ALLOW
+                        else -> Permissions.Decision.ASK
+                    }
+                    // A keep-awake cap requires fresh one-time consent even inside a session.
                     barrier = KeepAwake.barrier(cls, unlocked)
-                    capOnly = barrier != null && decided == Permissions.Decision.ALLOW
+                    capOnly = barrier != null
                     val mustAsk = capOnly ||
                         (launch != null && launch.intent != null && launch.shown != null)
                     if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided
+                }
+            }
+            fun resolvePreview(service: MimicService): SessionPolicy.Preview {
+                if (!selector) return preview
+                val matched = try {
+                    service.preflight(target, action, get)
+                } catch (_: RuntimeException) { null } ?: return preview.missingTarget()
+                val details = matched.details()
+                if (action == Cmd.CLICK && (matched.label.length > 2000 || details.any { it.length > 2000 })) return preview.missingTarget()
+                control = matched
+                return SessionPolicy.preview(action, target, matched.label, get, details)
+            }
+            val initial = decide()
+            if (initial != Permissions.Decision.DENY && !selector && onScreen(cls)) {
+                try {
+                    MimicService.instance?.preflight(target, action, get)
+                } catch (e: Blocklist.Refused) {
+                    permit.check()
+                    entry.refused(e)
+                    return fail(if (e.message == Blocklist.PASSWORD_ERROR) Blocklist.VERIFY_ERROR else e.message ?: Blocklist.ERROR)
+                } catch (_: RuntimeException) {
+                    entry.log(AuditLog.DENIED)
+                    return fail(Blocklist.VERIFY_ERROR)
                 }
             }
             // no else: a decision that is not named here must not compile, let alone run.
@@ -170,18 +280,22 @@ object Commands {
                 Permissions.Decision.ALLOW -> allowed()
                 Permissions.Decision.DENY -> {
                     entry.log(AuditLog.DENIED)
+                    deniedRequest = true
                     denied(ctx, cls, target)
                 }
                 Permissions.Decision.ASK -> {
-                    ask(ctx, record, cls, target, launch?.shown, promptBy, permit, entry, endBy, capOnly, command)
+                    ask(ctx, record, cls, target, launch?.shown, promptBy, permit, entry, endBy, capOnly,
+                        attempt, { deniedRequest = true }, ::resolvePreview) { approved = true; command() }
                 }
             }
-            return follow(decide()) {
+            return follow(initial) {
                 if (entry.log(AuditLog.ALLOWED)) follow(decide(), admitted) else fail(AuditLog.ERROR)
             }
         } catch (e: Access.Revoked) {
             entry.log(AuditLog.REVOKED)
             throw e
+        } finally {
+            if (!succeeded) Access.exclusive { receipt?.let { if (deniedRequest) it.denials++ else it.failures++ } }
         }
     }
 
@@ -197,7 +311,9 @@ object Commands {
 
     private fun ask(
         ctx: Context, record: TokenStore.Record, cls: String, target: String, shown: String?, promptBy: Long,
-        permit: Access.Permit, entry: AuditLog.Command, endBy: Long, capOnly: Boolean, command: () -> Result,
+        permit: Access.Permit, entry: AuditLog.Command, endBy: Long, capOnly: Boolean,
+        receipt: Receipt, onDenied: () -> Unit,
+        resolve: (MimicService) -> SessionPolicy.Preview, command: () -> Result,
     ): Result {
         val service = MimicService.instance
         if (service == null) {
@@ -205,7 +321,7 @@ object Commands {
             return fail("permission_required: enable the Phone MCP accessibility service to approve")
         }
         val stands = permit.approvalStanding()
-        var approval: Permissions.Answer? = null
+        val epoch = permit.commit { Sessions.epoch() }
         // kept until the approved command has ended, or the next request's prompt would come
         // up over the app that it is for.
         if (!permit.await { service.takePromptTurn(promptBy) }) {
@@ -213,9 +329,20 @@ object Commands {
             return fail(Blocklist.BUSY_ERROR)
         }
         try {
+            val deniedNow = permit.commit {
+                val client = TokenStore.current(ctx, record) ?: throw Access.Revoked()
+                if (!permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()
+                Permissions.decision(ctx, client.id, client.mode, cls, target) == Permissions.Decision.DENY
+            }
+            if (deniedNow) {
+                onDenied()
+                entry.log(AuditLog.DENIED)
+                return denied(ctx, cls, target)
+            }
+            val detail = resolve(service)
             // blocks until the user answers the on-device prompt or the window closes.
             val outcome = try {
-                permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly) }
+                permit.await { service.promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly, detail) }
             } catch (e: Blocklist.Refused) {
                 permit.check()
                 entry.refused(e)
@@ -223,71 +350,44 @@ object Commands {
             }
             if (outcome == null) {
                 entry.log(AuditLog.NO_ANSWER)
-                return fail("permission_required: approval prompt is showing on the device -- approve it, then run this again")
+                return fail("permission_required: approval timed out or was cancelled. Retry the request to ask again.")
             }
-            // only in a commit.
-            val remember = {
-                if (capOnly || outcome.scope == Permissions.Scope.ONCE) {
-                    null
-                } else {
-                    val t = if (outcome.scope == Permissions.Scope.ALL_APPS) Permissions.TARGET_ANY else target
-                    Permissions.remember(ctx, record.id, cls, t, outcome.allowed, stands)
-                }
-            }
-            // a denial is in force, and saved, before anything waits for the log: that may take
-            // seconds, in which the old rules would count, and the request could be revoked, or
-            // the app die, and the answer be lost.
             if (!outcome.allowed) {
-                permit.commit { remember() }?.let { Permissions.saveAnswer(ctx, it) }
+                onDenied()
                 entry.log(AuditLog.USER_DENIED, outcome.scope)
                 return denied(ctx, cls, target)
             }
-            if (onScreen(cls)) permit.await { service.awaitPromptGone() }
-            // nothing that could not be logged is approved, or remembered as that.
+            if (detail.unavailable) {
+                entry.log(AuditLog.REFUSED)
+                return fail(Blocklist.VERIFY_ERROR)
+            }
+            val grant = if (shown == null && !capOnly && detail.eligible && outcome.scope == Permissions.Scope.SESSION)
+                SessionGrant(record.id, target, System.currentTimeMillis(), SystemClock.elapsedRealtime()) else null
+            permit.await { service.awaitPromptGone() }
             if (!entry.log(AuditLog.APPROVED, outcome.scope)) return fail(AuditLog.ERROR)
-            // remembering the answer and admitting the command are one step, so a revoked
-            // request or client gets neither: no grant is left behind for a command that was
-            // refused. an approval admits only this command until it is saved: others that
-            // it would cover still ask, since the save may fail.
-            //
-            // logging took a while, and so may the lock, so the clock is looked at in here: a
-            // command that is too late leaves no grant.
             val inTime = permit.commit {
-                (SystemClock.uptimeMillis() < endBy).also { if (it) approval = remember() }
+                if (!stands() || !permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()
+                receipt.approvals++
+                SystemClock.uptimeMillis() < endBy
             }
             if (!inTime) {
                 entry.expired()
                 return fail(LATE_ERROR)
             }
             val result = command()
-            // it could start, but there was too little time for its first gesture, so nothing was
-            // done. the approval is not in force yet, and now never will be. a command that did
-            // something, or failed for another reason, keeps it.
-            if (result.late) {
-                approval?.let { Permissions.withdraw(it) }
-                approval = null
-                entry.expired()
-            }
-            // the token may have run out, or the request been revoked, while the command ran. it was
-            // admitted, and the log says so, but no approval may be left behind: renewing the token
-            // would bring that into force. nor does an answer go out (see Access.Permit.deliver).
-            if (approval != null) try {
+            if (result.late) entry.expired()
+            if (result.ok && !result.late && grant != null) {
+                if (service.settledForeground() != target) {
+                    Sessions.pause()
+                    return result
+                }
                 permit.check()
-            } catch (_: Access.Revoked) {
-                approval?.let { Permissions.withdraw(it) }
-                approval = null
+                Sessions.save(grant, receipt, epoch, stands)
+                service.refreshControls()
             }
             return result
-        } catch (e: Access.Revoked) {
-            approval?.let { Permissions.withdraw(it) }
-            approval = null
-            throw e
         } finally {
             service.endPromptTurn()
-            // saved after the command, so that the disk does not come between admitting it
-            // and starting it, but before the client hears anything. the token may still run out
-            // until the approval is in place: the approval itself sees to that (see remember).
-            approval?.let { Permissions.saveAnswer(ctx, it) }
         }
     }
 
@@ -591,8 +691,7 @@ object Commands {
     // what a launch will start, and the package to authorize it as. the intent can only
     // start an activity of that package. without an intent there is nothing to start, and
     // problem says why; that is reported only once authorized, since it can tell which
-    // apps are installed. shown is all of the intent, for the prompt, unless it is just an
-    // app's launcher entry, which is what the user would tap.
+    // apps are installed. shown describes the resolved intent, including launcher entries.
     private class Launch(val target: String, val intent: Intent?, val problem: String? = null, val shown: String? = null)
 
     // work out a launch from its arguments: a package (its launcher), an explicit
@@ -615,7 +714,7 @@ object Commands {
         return when {
             component != null -> {
                 if (component in launcherEntries(ctx, component.packageName))
-                    Launch(component.packageName, launcherEntry(component))
+                    asked(ctx, component.packageName, launcherEntry(component))
                 else asked(ctx, component.packageName, Intent().setComponent(component))
             }
             action != null || uri != null -> {
@@ -625,7 +724,7 @@ object Commands {
             }
             // not getLaunchIntentForPackage: that prefers an activity of CATEGORY_INFO, which
             // is not what the user would tap.
-            pkg != null -> launcherEntries(ctx, pkg).firstOrNull()?.let { Launch(pkg, launcherEntry(it)) }
+            pkg != null -> launcherEntries(ctx, pkg).firstOrNull()?.let { asked(ctx, pkg, launcherEntry(it)) }
                 ?: Launch(pkg, null, "no launch intent for package: $pkg")
             else -> throw IllegalArgumentException("launch needs one of: package, component, action, uri")
         }
@@ -695,6 +794,7 @@ object Commands {
         val intent = launch.intent ?: return fail(launch.problem ?: "nothing to launch")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
+            Sessions.checkExecution()
             (MimicService.instance ?: ctx).startActivity(intent)
             val launched = JSONObject().put("launched", true)
             // --wait: block until the launched app owns the active window.

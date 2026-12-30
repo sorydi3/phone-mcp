@@ -44,8 +44,8 @@ object AuditLog {
     // what became of a command. it is about whether the command was let through, not about how
     // it went. if there are several entries with one request id, the last one counts.
     const val EXEMPT = "exempt"            // needs no permission: status
-    const val ALLOWED = "allowed"          // by a rule, by the client's mode, or as approval is off
-    const val DENIED = "denied"            // by a rule
+    const val ALLOWED = "allowed"          // by a live session for this client and app
+    const val DENIED = "denied"            // by policy or a saved denial
     const val APPROVED = "approved"        // by the user, when asked
     const val USER_DENIED = "user_denied"  // by the user, when asked
     const val NO_ANSWER = "no_answer"      // the user was asked, and has not answered

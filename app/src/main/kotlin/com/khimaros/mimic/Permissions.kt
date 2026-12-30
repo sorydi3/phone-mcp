@@ -24,8 +24,8 @@ object Permissions {
 
     enum class Decision { ALLOW, DENY, ASK }
 
-    // how long a remembered prompt answer applies.
-    enum class Scope { ONCE, THIS_APP, ALL_APPS }
+    // The prompt can approve one request or a short live session.
+    enum class Scope { ONCE, SESSION }
 
     data class Rule(val id: String, val cls: String, val target: String, val allow: Boolean) {
         // what the rule is about: a client has at most one rule for each.
@@ -93,6 +93,16 @@ object Permissions {
     // denial is, and stays.
     fun withdraw(answer: Answer) {
         answer.approval?.let { Storage.withdraw(it) }
+    }
+
+    // Stop withdraws positive authority and preserves all denials.
+    internal fun beginStop(ctx: Context, id: String): () -> Unit {
+        Storage.take(ctx, { it.client == id }) { s ->
+            edit(s.copy(clients = s.clients.map {
+                if (it.id == id) it.copy(mode = Defaults.MODE_ASK) else it
+            }), id) { rules -> rules.filterNot { it.allow } }
+        }
+        return { Storage.save(ctx) }
     }
 
     // gui-only: drop one rule. call off the main thread; throws Storage.NotSaved. dropping

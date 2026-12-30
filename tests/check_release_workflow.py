@@ -348,39 +348,43 @@ class ListenerWiringTest(unittest.TestCase):
             r"\s+Permissions\.Decision\.ALLOW -> allowed\(\)\n"
             r"\s+Permissions\.Decision\.DENY -> \{\n"
             r"\s+entry\.log\(AuditLog\.DENIED\)\n"
-            r"\s+denied\(ctx, cls, target\)\n"
+            r"\s+deniedRequest = true\n\s+denied\(ctx, cls, target\)\n"
             r"\s+\}\n"
             r"\s+Permissions\.Decision\.ASK -> \{\n"
-            r"\s+ask\(ctx, record, cls, target, launch\?\.shown, promptBy, permit, entry, endBy, capOnly, command\)\n\s+\}\n"
+            r"\s+ask\(ctx, record, cls, target, launch\?\.shown, promptBy, permit, entry, endBy, capOnly,\n\s+attempt, \{ deniedRequest = true \}, ::resolvePreview\) \{ approved = true; command\(\) \}\n\s+\}\n"
             r"\s+\}\n"
             # decided, logged, and decided again, and only an ALLOW of the second time runs it.
-            r"\s+return follow\(decide\(\)\) \{\n"
+            r"\s+return follow\(initial\) \{\n"
             r"\s+if \(entry\.log\(AuditLog\.ALLOWED\)\) follow\(decide\(\), admitted\) else fail\(AuditLog\.ERROR\)\n"
             r"\s+\}\n")
         self.assertIn("enum class Decision { ALLOW, DENY, ASK }", kotlin("Permissions.kt"))
         self.assertEqual(len(re.findall(r"\bfollow\(", guarded)), 3)
         self.assertEqual(len(re.findall(r"\bdecide\b", guarded)), 3)
-        self.assertEqual(guarded.count("permit.commit {"), 1)
+        self.assertEqual(guarded.count("permit.commit {"), 5)
         decide = guarded.split("val decide = {", 1)[1].split("\n            }\n", 1)[0]
         self.assertIn("permit.commit {", decide)
         for step in ("TokenStore.current(ctx, record) ?: throw Access.Revoked()",
-                     "AppState.requireApproval(ctx)", "client.mode"):
+                     "rule == Permissions.Decision.DENY", "scope?.covers(", "client.mode", "else -> Permissions.Decision.ASK"):
             self.assertIn(step, decide)
         self.assertNotIn("record.mode", core)  # as old as the token check
         ask = member(core, "private fun ask(")
         self.assertEqual(len(re.findall(r"\bcommand\b", ask)), 2)  # the parameter and its use
-        # an answer is remembered only in a commit. a denial ends there, and only an approval runs.
+        # Only a successful command can publish the session. A denial never reaches it.
+        checks = ["takePromptTurn(", "if (deniedNow)", "resolve(service)", "service.promptPermission(",
+                  "if (!outcome.allowed)", "if (detail.unavailable)", "val result = command()"]
+        positions = [ask.index(step) for step in checks]
+        self.assertEqual(positions, sorted(positions))
+        ask = ask[ask.index("val outcome = try"):]
         order = [ask.index(s) for s in (
-            "permit.await {", "val remember = {", "Permissions.remember(", "if (!outcome.allowed) {",
-            "permit.commit { remember() }?.let { Permissions.saveAnswer(ctx, it) }",
-            "return denied(ctx, cls, target)", "val inTime = permit.commit {", "if (it) approval = remember()",
-            "if (!inTime) {", "val result = command()", "if (result.late) {",
-            "approval?.let { Permissions.withdraw(it) }", "approval?.let { Permissions.saveAnswer(ctx, it) }")]
+            "permit.await {", "if (!outcome.allowed) {", "return denied(ctx, cls, target)",
+            "val grant = if", "val inTime = permit.commit {", "!stands()", "!permit.sessionCurrent()",
+            "if (!inTime) {", "val result = command()", "if (result.ok && !result.late && grant != null)",
+            "Sessions.save(grant, receipt, epoch, stands)")]
         self.assertEqual(order, sorted(order))
-        self.assertEqual(ask.count("Permissions.remember("), 1)
-        self.assertRegex(ask, r"permit\.commit \{\n[^\n]*\bapproval = remember\(\) \}\n\s+\}\n")
-        self.assertEqual(ask.count("permit.commit { remember() }"), 1)
-        self.assertEqual(ask.count("remember()"), 2)
+        self.assertEqual(ask.count("Sessions.save("), 1)
+        self.assertNotIn("Permissions.remember(", ask)
+        self.assertIn("Sessions.guarded(stillAllowed)", guarded)
+        self.assertIn("Sessions.grant()?.covers(", guarded)
         # a code is redeemed only inside a commit, and a surface changes only in set().
         tokens = (KOTLIN / "TokenStore.kt").read_text(encoding="utf-8")
         self.assertIn("permit.commit { redeemNow(ctx, code, nowMs, label) }", tokens)
@@ -400,7 +404,7 @@ class ListenerWiringTest(unittest.TestCase):
         self.assertRegex(member(tokens, "internal fun beginClear("),
                          r"\A[^{]*\(\) -> Unit \{\n"
                          r"\s+Access\.revoking \{\n"
-                         r"\s+Storage\.take\(ctx, \{ true \}\) \{ it\.copy\(clients = emptyList\(\), rules = emptyMap\(\)\) \}\n"
+                         r"\s+Sessions\.kill\(\)\n\s+Storage\.take\(ctx, \{ true \}\) \{ it\.copy\(clients = emptyList\(\), rules = emptyMap\(\)\) \}\n"
                          r"\s+\}\n"
                          r"\s+return \{ Storage\.save\(ctx\) \}\n"
                          r"    \}\n\Z")
@@ -462,18 +466,23 @@ class ListenerWiringTest(unittest.TestCase):
         # sending, and cancelling, happen outside the lock.
         access = (KOTLIN / "Access.kt").read_text(encoding="utf-8")
         deliver = access.split("fun deliver(", 1)[1]
-        self.assertIn("commit { delivering.add(delivery) }\n            try {\n                send()\n", deliver)
+        self.assertIn("commit {\n                if (responseAllowed?.invoke() == false) throw Revoked()\n                delivering.add(delivery)\n            }\n            try {\n                send()\n", deliver)
         self.assertIn("\n        for (delivery in cancelled) delivery.cancel()\n", access)
 
     def test_test_hooks_are_debug_only_and_need_a_shell_permission(self):
         for path in (ROOT / "app/src/main").rglob("*"):
             if path.suffix in (".kt", ".xml"):
                 text = path.read_text(encoding="utf-8")
-                for name in ("TestHooks", "TestChoice", "TestInfo", "FaultyStorage"):
+                for name in ("TestHooks", "PromptProvider", "TestChoice", "TestInfo", "FaultyStorage"):
                     self.assertNotIn(name, text, path)
         self.assertTrue((DEBUG / "kotlin/com/khimaros/mimic/TestHooks.kt").is_file())
         android = "{http://schemas.android.com/apk/res/android}"
-        receivers = list(ET.parse(DEBUG / "AndroidManifest.xml").getroot().iter("receiver"))
+        manifest = ET.parse(DEBUG / "AndroidManifest.xml").getroot()
+        provider, = manifest.iter("provider")
+        self.assertEqual(provider.get(android + "name"), ".PromptProvider")
+        self.assertEqual(provider.get(android + "authorities"), "${applicationId}.prompt")
+        self.assertEqual(provider.get(android + "permission"), "android.permission.DUMP")
+        receivers = list(manifest.iter("receiver"))
         self.assertEqual([r.get(android + "name") for r in receivers], [".TestHooks"])
         self.assertEqual(receivers[0].get(android + "permission"), "android.permission.DUMP")
 

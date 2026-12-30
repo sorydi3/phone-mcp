@@ -63,6 +63,31 @@ class TestHooks : BroadcastReceiver() {
         }.start()
     }
 
+    // Exercise the overlay's accessibility actions without suspending the service
+    // with uiautomator. Only the session buttons are eligible, never approvals.
+    private fun sessionButton(title: String): JSONObject {
+        check(android.os.Build.VERSION.SDK_INT >= 29)
+        check(title in setOf("Pause", "Resume", "Stop", "Kill", "Back"))
+        val task = FutureTask(Callable {
+            val views = ArrayList<android.view.View>()
+            for (root in android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                root.findViewsWithText(views, title, android.view.View.FIND_VIEWS_WITH_TEXT)
+            }
+            val button = views.filterIsInstance<android.widget.Button>().singleOrNull {
+                it.text.toString().substringBefore(" ·") == title && it.context is MimicService && it.isShown
+            }
+            val response = JSONObject().put("found", button != null)
+            if (button != null) {
+                response.put("description", button.contentDescription.toString())
+                response.put("front", MimicService.instance?.foregroundPackage())
+                response.put("clicked", button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            }
+            response
+        })
+        Handler(Looper.getMainLooper()).post(task)
+        return task.get(3, TimeUnit.SECONDS)
+    }
+
     private fun run(ctx: Context, get: (String) -> String): JSONObject = when (val op = get("op")) {
         "surface" -> {
             set(ctx, get("surface"), get("value") == "true")
@@ -107,6 +132,7 @@ class TestHooks : BroadcastReceiver() {
             Storage.retry(if (fails == null) ctx else FaultyStorage(ctx, { step, _ -> step == fails }))
             JSONObject()
         }
+        "session_button" -> sessionButton(get("title"))
         "set_mode" -> JSONObject().put("found", TokenStore.setMode(ctx, get("id"), get("mode")))
         "mode" -> JSONObject().put("mode", TokenStore.list(ctx).first { it.id == get("id") }.mode)
         "mint" -> JSONObject().put("id", mint(ctx, "minted").id)
@@ -217,7 +243,7 @@ class TestHooks : BroadcastReceiver() {
                 .put("paired", TokenStore.redeem(permit, ctx, code, now, "old-era") != null)
         }
         "pair_while_behind" -> pairWhileBehind(ctx)
-        "expired_approval" -> expiredApproval(ctx, get("id"), get("how"))
+        "delivery" -> delivery(ctx, get("id"), get("how"), get("command"))
         "file" -> JSONObject().put("text", stateFile(ctx).readText())
         "expire" -> {
             expire(ctx, get("id"), get("ms").toLong())
@@ -1157,59 +1183,30 @@ class TestHooks : BroadcastReceiver() {
         }
     }
 
-    // a client asks for the list of apps, and the user approves that for good (the test has to do it).
-    // the token is good until the command was admitted, and runs out before the command does anything:
-    // its arguments are first read then. how: "expired", just that; "renewed", and the user renews it
-    // before the command goes on; "unsaved", the approval cannot be saved, and only then the token runs
-    // out, is renewed, and all that failed is tried again; "control", it does not run out. "in_time":
-    // the command was admitted before that. "failed": how much could not be saved, and "failures": how
-    // much of that is left in the end.
-    private fun expiredApproval(ctx: Context, id: String, how: String): JSONObject {
-        check(how in listOf(
-            "expired", "renewed", "unsaved", "control", "surface", "listener", "policy", "retry_surface", "early_renew",
-        )) { "unknown way: $how" }
-        expire(ctx, id, ADMITTED_BY_MS)
+    // Interrupt a real response between execution and transport admission.
+    private fun delivery(ctx: Context, id: String, how: String, command: String): JSONObject {
+        check(command in setOf(Cmd.DUMP, Cmd.SCREENSHOT, Cmd.PACKAGES))
         val record = TokenStore.list(ctx).first { it.id == id }
-        val generation = Access.Generation()
-        val permit = checkNotNull(Access.Arrival(generation).permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, record)
-        val runOut = {
-            Thread.sleep(maxOf(0L, record.expires - System.currentTimeMillis()) + 1)
-            if (how != "expired") check(TokenStore.renew(ctx, id)) { "not renewed" }
+        val permit = checkNotNull(Access.Arrival(Access.Generation()).permit(ctx, Surface.HTTP)).forClient(ctx, record)
+        val result = Commands.runGuarded(ctx, command, { null }, record,
+            SystemClock.uptimeMillis() + APPROVAL_MS, permit)
+        when (how) {
+            "pause" -> Sessions.pause()
+            "stop" -> Sessions.stop(ctx, id)
+            "surface" -> offAndOn(ctx, "http")
+            "control" -> Unit
+            else -> error("unknown interruption")
         }
-        var inTime: Boolean? = null
-        val get: (String) -> String? = {
-            if (inTime == null) {
-                inTime = System.currentTimeMillis() < record.expires
-                if (how == "expired" || how == "renewed") runOut()
-            }
-            null
+        var sent = false
+        try {
+            permit.deliver({}) { sent = true }
+        } catch (_: Access.Revoked) {
+            // Expected for every interruption.
+        } finally {
+            if (how == "pause") Sessions.stop(ctx, id)
+            MimicService.instance?.refreshControls()
         }
-        // PREPARE follows the final command check, before the locked rename.
-        var prepared = false
-        val disk = FaultyStorage(ctx, { step, _ ->
-            step == Step.PREPARE && how in listOf("unsaved", "retry_surface", "early_renew")
-        }, then = { step ->
-            if (step == Step.PREPARE && !prepared) {
-                prepared = true
-                when (how) {
-                    "surface" -> offAndOn(ctx, "http")
-                    "listener" -> generation.retire()
-                    "policy" -> {
-                        AppState.setRequireApproval(ctx, false)
-                        AppState.setRequireApproval(ctx, true)
-                    }
-                }
-            }
-        })
-        val result = Commands.runGuarded(disk, Cmd.PACKAGES, get, record, SystemClock.uptimeMillis() + APPROVAL_MS, permit)
-        val failed = Storage.failures().size
-        if (how in listOf("surface", "listener", "policy")) check(prepared)
-        if (how == "unsaved") runOut()
-        if (how == "retry_surface") offAndOn(ctx, "http")
-        if (how == "early_renew") check(TokenStore.renew(ctx, id))
-        Storage.retry(ctx)
-        return JSONObject().put("in_time", inTime == true).put("ok", result.ok).put("failed", failed)
-            .put("failures", Storage.failures().size)
+        return JSONObject().put("ok", result.ok).put("sent", sent)
     }
 
     // the app can still read its file, but not replace it, also after a restart.
@@ -1740,7 +1737,7 @@ class TestHooks : BroadcastReceiver() {
         val get = { k: String -> if (k == Extras.PACKAGE) pkg else null }
         val out = JSONObject()
         return try {
-            val result = Commands.runGuarded(ctx, Cmd.LAUNCH, get, record, 0, permit)
+            val result = Commands.runGuarded(ctx, Cmd.LAUNCH, get, record, SystemClock.uptimeMillis() + APPROVAL_MS, permit)
             out.put("revoked", false).put("ran", result.ok)
         } catch (_: Access.Revoked) {
             out.put("revoked", true).put("ran", false)
@@ -1760,13 +1757,13 @@ class TestHooks : BroadcastReceiver() {
     }
 
     // run a command on the screen, and change something after the command was admitted: its
-    // arguments are first read then. "admitted": whether it got that far.
+    // preview and preflight can also read arguments, so wait for the execution guard.
     private fun late(ctx: Context, command: String, id: String, change: () -> Unit): JSONObject {
         val record = TokenStore.list(ctx).first { it.id == id }
         val permit = checkNotNull(Access.Arrival().permit(ctx, Surface.HTTP)) { "http is off" }.forClient(ctx, record)
         var admitted = false
         val get = { k: String ->
-            if (!admitted) {
+            if (!admitted && Sessions.executing()) {
                 admitted = true
                 change()
             }
@@ -1777,7 +1774,7 @@ class TestHooks : BroadcastReceiver() {
                 else -> null
             }
         }
-        val result = Commands.runGuarded(ctx, command, get, record, 0, permit)
+        val result = Commands.runGuarded(ctx, command, get, record, SystemClock.uptimeMillis() + APPROVAL_MS, permit)
         return JSONObject().put("admitted", admitted).put("ok", result.ok).put("error", result.error ?: "")
     }
 
@@ -2112,7 +2109,6 @@ class TestHooks : BroadcastReceiver() {
     private companion object {
         const val HOUR_MS = 60 * 60_000L
         const val DAY_MS = 24 * HOUR_MS
-        const val ADMITTED_BY_MS = 15_000L  // the prompt has to be found and answered in that time
         const val HOLD_MAX_S = 30L
         const val BLOCK_MAX_S = 180L  // the suite goes through the ui meanwhile, which is slow
         const val WAIT_S = 5L

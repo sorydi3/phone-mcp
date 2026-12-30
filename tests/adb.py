@@ -4,6 +4,7 @@ drives the device over `adb`: install, enable accessibility, reveal the token an
 toggle surfaces through the ui, then exercise the intents, http, and mcp surfaces.
 """
 
+import base64
 import http.client as http_client
 import json
 import os
@@ -229,9 +230,6 @@ def reveal_token():
     text = _await_creds_change(before)
     m = _TOKEN_RE.search(text)
     assert m, f"token not found in ui: {text!r}"
-    # tokens default to 'ask'; flip this (now lone) client to allow-all so the
-    # suite never triggers an on-device prompt that would need a manual tap.
-    _make_lone_client_allow_all()
     return m.group(1)
 
 
@@ -268,15 +266,6 @@ def _await_creds_change(before, timeout=5.0):
         time.sleep(0.3)
 
 
-def _make_lone_client_allow_all():
-    for _ in range(3):
-        btn = find_scrolling("mode:")  # the single client's mode button
-        if btn is None or "allow_all" in (btn.get("text") or "").lower():
-            return
-        tap_node(btn)
-        time.sleep(0.3)
-
-
 def start_pairing():
     """open a pairing window in the ui and return the one-time code."""
     select_tab("clients")
@@ -307,9 +296,8 @@ def screen_size():
 
 
 def set_approval(value):
-    """toggle the 'enable fine-grained permissions' switch (general tab)."""
-    select_tab("general")
-    ensure_switch("fine-grained permissions", value)
+    """Exercise the legacy preference without relying on a removed UI toggle."""
+    hook("switch", name="approval", value=str(value).lower())
 
 
 def set_master(value):
@@ -500,7 +488,6 @@ def _am_broadcast(target, extras):
     m = _DATA_RE.search(out)
     if not m:
         return None
-    import base64
     return json.loads(base64.b64decode(m.group(1)).decode())
 
 
@@ -586,13 +573,29 @@ def wait_http(timeout=15):
         time.sleep(0.5)
 
 
+def prompt_ui():
+    """uiautomator may unbind the service, cancelling the pending prompt."""
+    root = ET.Element("hierarchy")
+    result = subprocess.run(
+        ["adb", "shell", "content", "query", "--uri", f"content://{PKG}.prompt"],
+        capture_output=True, text=True, check=True, timeout=5)
+    match = re.fullmatch(r"Row: 0 snapshot=([A-Za-z0-9+/=]+)", result.stdout.strip())
+    if not match:
+        raise AssertionError(f"prompt provider query failed: {result.stderr.strip()}")
+    for attrs in json.loads(base64.b64decode(match[1], validate=True))["nodes"]:
+        ET.SubElement(root, "node", attrs)
+    return root
+
+
 def prompt_allow():
-    """the approval prompt's allow button, or None if no prompt is showing."""
-    return node_with(ui(), "Phone MCP allow action")
+    """the prompt's allow or acknowledge button, or None if no prompt is showing."""
+    return next((node for node in prompt_ui().iter("node")
+                 if node.get("resource-id") == f"{PKG}:id/prompt_allow"
+                 and node.get("text", "").lower() in ("allow once", "acknowledge")), None)
 
 
 def wait_prompt(shown=True, timeout=10):
-    """wait until the approval prompt shows (and return its allow button) or is gone."""
+    """wait until the approval prompt shows (and return its primary button) or is gone."""
     deadline = time.monotonic() + timeout
     while ((node := prompt_allow()) is not None) != shown:
         assert time.monotonic() < deadline, "no approval prompt" if shown else "the approval prompt stayed up"

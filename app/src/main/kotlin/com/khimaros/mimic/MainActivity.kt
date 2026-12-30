@@ -157,8 +157,8 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> AppState.setKeepAwake(this@MainActivity, on) }
         }
         findViewById<Switch>(R.id.sw_approval).apply {
-            isChecked = AppState.requireApproval(this@MainActivity)
-            setOnCheckedChangeListener { _, checked -> AppState.setRequireApproval(this@MainActivity, checked) }
+            isChecked = true
+            isEnabled = false
         }
         findViewById<Button>(R.id.grant_overlay).setOnClickListener {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -201,6 +201,28 @@ class MainActivity : Activity() {
         val list = findViewById<TextView>(R.id.audit_list)
         list.text = ""
         if (!auditShown) return
+        findViewById<TextView>(R.id.session_receipt).text =
+            "Session receipts\n" + Sessions.summary() + "\nBack in the overlay only navigates. Copies and edits cannot be undone here."
+        val previous = Sessions.previousApp()?.takeUnless { Blocklist.blocks(this, it) }
+        findViewById<Button>(R.id.session_undo).apply {
+            visibility = if (previous != null) View.VISIBLE else View.GONE
+            text = "Reopen previous app · $previous"
+            setOnClickListener {
+                if (previous != null && previous == Sessions.previousApp() &&
+                    !Blocklist.blocks(this@MainActivity, previous)) {
+                    Sessions.pause()
+                    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setPackage(previous).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try { startActivity(intent) } catch (_: RuntimeException) {
+                        Toast.makeText(this@MainActivity, "Could not reopen the previous app", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        findViewById<Button>(R.id.session_resume).apply {
+            visibility = if (Access.exclusive { Sessions.paused() }) View.VISIBLE else View.GONE
+            setOnClickListener { MimicService.instance?.resumeSession(); refreshAudit() }
+        }
         state.text = getString(R.string.audit_loading)
         val app = applicationContext
         AUDITOR.execute {
@@ -599,7 +621,7 @@ class MainActivity : Activity() {
         })
     }
 
-    // one client: a neutral card (label/id/kind, mode toggle, revoke) followed by
+    // one client: a neutral card (label/id/kind, revoke) followed by
     // its authorization grants, each individually revocable.
     private fun clientRow(r: TokenStore.Record): View {
         val pad = dp(16)
@@ -621,20 +643,6 @@ class MainActivity : Activity() {
             text = getString(R.string.client_row_fmt, r.label, r.id, r.kind)
             setTextColor(palette.fg)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(Button(this).apply {
-            text = getString(R.string.mode_fmt, r.mode)
-            contentDescription = getString(R.string.mode_desc, r.id)
-            palette.styleButton(this, compact = true)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(6) }
-            setOnClickListener {
-                val next = if (r.mode == Defaults.MODE_ALLOW_ALL) Defaults.MODE_ASK else Defaults.MODE_ALLOW_ALL
-                isEnabled = false
-                change({ TokenStore.beginSetMode(applicationContext, r.id, next) })
-            }
         })
         header.addView(Button(this).apply {
             text = getString(R.string.revoke)
@@ -698,7 +706,7 @@ class MainActivity : Activity() {
         }
         val target = if (g.target == Permissions.TARGET_ANY) "any app" else g.target
         row.addView(TextView(this).apply {
-            text = getString(R.string.grant_row_fmt, if (g.allow) "allow" else "deny", g.cls, target)
+            text = getString(R.string.grant_row_fmt, if (g.allow) "inactive legacy allow" else "deny", g.cls, target)
             setTextColor(palette.muted)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })

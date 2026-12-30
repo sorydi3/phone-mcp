@@ -105,7 +105,8 @@ mimic tap 504 439                           # or just the coordinates
 ```
 
 `click` walks up from the matched node to the nearest clickable ancestor, so
-clicking the title hits the row.
+clicking the title hits the row. If that control changes or fails, the click stops.
+It never retries on a parent or taps the coordinates.
 
 ## commands
 
@@ -155,8 +156,7 @@ discover and launch apps:
   mimic launch --component PKG/.ACT     launch an explicit activity (e.g. from packages)
   mimic launch --action ACTION [--uri URI] [--package PKG]
   mimic launch --uri URI                open a uri (ACTION_VIEW)
-                  (an action, a uri, or a component that is not from packages asks the
-                  user every time, even if the client may do anything)
+                  (every launch requires one-time approval, including packages and listed components)
                   (launch --wait [--timeout S] returns {"launched":true,"foreground":bool})
                   (--package with --component must name the same app; an --action/--uri
                   that several apps handle, with no default, needs --package)
@@ -247,7 +247,11 @@ app's **http** surface and the cli will use it.
   `mimic find`.
 - `permission_required` means the request needs on-device approval. If it timed
   out, retry when the user can answer. After 15 minutes of continuous keep-awake use, the next eligible interactive
-  action requires phone approval even under `allow_all` or with approvals off.
+  action requires fresh approval even during a session.
+  A ten-minute session covers eligible reads, vertical scrolling and Back for one client
+  and app. Back may discard unsaved edits. Other gated actions need approval each time.
+  Legacy allows cannot bypass approval. Stop clears allows and keeps denials.
+  Pause suspends access until the user resumes. Kill disables every surface.
   The cap survives restart. A cap-only answer applies once and saves no rule.
   HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
   Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
@@ -263,6 +267,12 @@ app's **http** surface and the cli will use it.
   command. N were done: run it again for the rest, or use http. if N is 0, an approval just given for
   it is not remembered.
 - `refused: another gesture is still going on`: try again.
+- `paused: session interrupted` or `paused or approval expired` means access stopped.
+  Ask the user to check the foreground app and resume or start a new session.
+- `cannot verify target` or `Control changed since approval` means the target was
+  unavailable or changed. Inspect a fresh dump before requesting approval again.
+- `Value too long for approval` means an argument exceeded 2000 characters.
+  Shorten it with the user's agreement. Existing field contents may be abbreviated.
 - `blocked`: the app to launch, or one on screen, is off limits to every client (banks,
   password managers, and the like). no approval changes that; do not try to get around it.
 - `refused: password field`: password fields read as `[password]`, and cannot be tapped, typed

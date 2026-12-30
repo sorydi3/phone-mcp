@@ -57,7 +57,10 @@ object AppState {
         if (changed) record(ctx, "surface", "surface" to surface.name.lowercase(), "on" to value) {
             putBoolean(key(surface), value)
         }
-        if (changed && !value && !anySurface(ctx)) KeepAwake.clear("kill")
+        if (changed && !value && !anySurface(ctx)) {
+            Sessions.kill()
+            KeepAwake.clear("kill")
+        }
         changed
     }
 
@@ -170,13 +173,12 @@ object AppState {
         KeepAwake.setting(value)
     }
 
-    // on by default: the per-token authorization rules apply (see Permissions), so
-    // a token alone cannot drive the device. turning this off skips per-token rules.
-    // the keep-awake cap can still block unattended commands for up to 120 seconds.
-    fun requireApproval(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_APPROVAL, true)
+    // Status and audit report the effective policy. The legacy preference
+    // survives for debug migration fixtures only and cannot relax admission.
+    fun requireApproval(ctx: Context): Boolean = true
 
     fun setRequireApproval(ctx: Context, value: Boolean) = Access.exclusive {
-        if (requireApproval(ctx) != value) record(ctx, "require_approval", "on" to value) { putBoolean(KEY_APPROVAL, value) }
+        if (prefs(ctx).getBoolean(KEY_APPROVAL, true) != value) record(ctx, "require_approval", "on" to value) { putBoolean(KEY_APPROVAL, value) }
     }
 
     // always on: every command must carry a valid token and nothing can turn that

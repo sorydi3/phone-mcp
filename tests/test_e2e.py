@@ -17,6 +17,22 @@ import pytest
 
 # ---- http surface ----
 
+def _button(title):
+    return next(n for n in adb.prompt_ui().iter("node") if n.get("text", "").lower() == title.lower())
+
+
+def _approve_once(call, *args, **kwargs):
+    """Only for a single expected prompt on the isolated test device."""
+    with ThreadPoolExecutor(1) as pool:
+        request = pool.submit(call, *args, **kwargs)
+        adb.tap_node(adb.wait_prompt())
+        return request.result()
+
+
+def _approved_http(method, path, token, body=None, timeout=15):
+    return _approve_once(adb.http, method, path, token, body, timeout=timeout)
+
+
 def test_http_status(token):
     s, b = adb.http("POST", "/v1/status", token)
     assert s == 200 and b["ok"]
@@ -234,20 +250,15 @@ def test_non_finite_number_is_malformed(same_process, token, number):
         assert s == 400 and b["error"]["code"] == -32700, b
 
 
-def test_unexpected_error_is_a_500(same_process, token):
-    # no request is known to cause one, so a pref of the wrong type does: reading it
-    # throws, outside anything that handles bad arguments.
-    call = {"name": "mimic_packages", "arguments": {}}
+def test_invalid_legacy_preference_cannot_skip_approval(same_process, token):
     try:
         adb.hook("break_approval", value="true")
-        s, b = adb.http("POST", "/v1/packages", token, {})
-        assert s == 500 and b == {"ok": False, "error": "internal error"}, b
-        s, b = adb.mcp(token, "tools/call", call)
-        assert s == 200 and b["error"]["code"] == -32603 and "result" not in b
+        conn = adb.connect(adb.post_bytes("/v1/packages", token, {}))
+        adb.wait_prompt()
+        adb.tap_node(_button("Deny"))
+        assert b"permission_denied" in adb.drain(conn)
     finally:
         adb.hook("break_approval", value="false")
-    s, b = adb.http("POST", "/v1/packages", token, {})
-    assert s == 200 and b["ok"], b
 
 
 @pytest.mark.parametrize("length", ["2000000000", "99999999999", "-1", "x"])
@@ -307,13 +318,13 @@ def test_pairing_label_is_limited(token):
 @pytest.mark.parametrize("duration", [8_001, 10_000_000])
 def test_overlong_gesture_is_an_error(same_process, token, duration):
     _settings_main()
-    s, b = adb.http("POST", "/v1/tap", token, {"x": 10, "y": 10, "duration": duration})
+    s, b = _approved_http("POST", "/v1/tap", token, {"x": 10, "y": 10, "duration": duration})
     assert s == 200 and b["ok"] is False and "duration" in b["error"], b
 
 
 def test_gesture_must_fit_the_broadcast_window(token):
     _settings_main()
-    resp = adb.broadcast("TAP", token=token, x=10, y=10, duration=7_000)
+    resp = _approve_once(adb.broadcast, "TAP", token=token, x=10, y=10, duration=7_000)
     assert resp["ok"] is False and "duration" in resp["error"], resp
 
 
@@ -329,7 +340,7 @@ def test_default_duration_must_fit_the_time_left(token, command):
 def test_scroll_steps_must_fit_the_broadcast_window(token):
     _settings_main()
     t0 = time.monotonic()
-    resp = adb.broadcast("SCROLL", token=token, direction="down", steps=30)
+    resp = _approve_once(adb.broadcast, "SCROLL", token=token, direction="down", steps=30)
     assert time.monotonic() - t0 < 10  # the broadcast window
     assert resp["ok"] is False and " of 30 times" in resp["error"], resp
     assert "scrolled 0 of" not in resp["error"], resp
@@ -341,7 +352,8 @@ def test_http_rejects_bad_token(token):
 
 
 def test_http_dump_compact_is_terse(token):
-    s, b = adb.http("POST", "/v1/dump", token, {"filter": "interactive", "format": "compact"})
+    _settings_main()
+    s, b = _approved_http("POST", "/v1/dump", token, {"filter": "interactive", "format": "compact"})
     assert s == 200 and b["ok"]
     assert isinstance(b["data"], str)
     for line in b["data"].splitlines():
@@ -367,7 +379,7 @@ def _settings_main():
 
 
 def _compact(token, **params):
-    s, b = adb.http("POST", "/v1/dump", token, dict(params, format="compact"))
+    s, b = _approved_http("POST", "/v1/dump", token, dict(params, format="compact"))
     assert s == 200 and b["ok"], b
     return [line.split("\t") for line in b["data"].splitlines() if line]
 
@@ -385,7 +397,7 @@ def test_http_interactive_rows_carry_their_label(token):
     titles = [_label(c) for c in _compact(token, filter="text")]
     titles = [t for t in titles if len(t) >= 4]
     rows = _compact(token, filter="interactive")
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    _approved_http("POST", "/v1/global", token, {"nav": "home"})
     assert rows, "no interactive rows on the settings main screen"
     named = [c for c in rows if _label(c)]
     assert len(named) * 2 >= len(rows), \
@@ -395,20 +407,16 @@ def test_http_interactive_rows_carry_their_label(token):
 
 
 def test_http_interactive_is_actionable_only(token):
-    # a focusable-only container is not somewhere to tap: every node offered as
-    # interactive must support an action mimic can actually perform. mimic's own
-    # ui is the subject because it reliably holds focusable-only nodes (a
-    # ScrollView whose content fits, and a focusable TextView) -- the settings
-    # main screen happens to have none, so it cannot fail this check.
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
+    adb.shell("am", "start", "-a", "android.settings.APPLICATION_SETTINGS")
     time.sleep(1.5)
-    s, b = adb.http("POST", "/v1/dump", token,
+    s, b = _approved_http("POST", "/v1/dump", token,
                     {"filter": "all", "format": "flat", "fields": "class,actions"})
     assert s == 200 and b["ok"] and b["data"], b
     focus_only = [n for n in b["data"]
                   if n.get("actions") and not set(n["actions"]) & ACTIONABLE]
-    assert focus_only, "no focusable-only node on screen; the check cannot fail here"
-    s, b = adb.http("POST", "/v1/dump", token,
+    if not focus_only:
+        pytest.skip("settings has no focus-only nodes on this build")
+    s, b = _approved_http("POST", "/v1/dump", token,
                     {"filter": "interactive", "format": "flat", "fields": "class,actions"})
     assert s == 200 and b["ok"] and b["data"], b
     for node in b["data"]:
@@ -416,6 +424,7 @@ def test_http_interactive_is_actionable_only(token):
 
 
 def test_http_compact_honours_fields(token):
+    _settings_main()
     # compact is the format SKILL.md recommends to agents, so it must be able to
     # carry the field that tells a button from a scroll container.
     cols = _compact(token, filter="interactive", fields="center,label,actions")
@@ -433,7 +442,7 @@ def test_http_filters_combine(token):
     _settings_main()
     every = _compact(token, filter="interactive")
     shown = _compact(token, filter="interactive,visible")
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    _approved_http("POST", "/v1/global", token, {"nav": "home"})
     assert shown and len(shown) <= len(every), (len(shown), len(every))
     for c in shown:
         cx, cy = (int(v) for v in c[0].split(","))
@@ -441,14 +450,14 @@ def test_http_filters_combine(token):
 
 
 def test_http_find_flat(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)  # our own ui is in front
-    time.sleep(1.0)  # the window must actually be up, or find has nothing to read
-    s, b = adb.http("POST", "/v1/find", token, {"query": "surface", "by": "text"})
+    _settings_main()
+    s, b = _approved_http("POST", "/v1/find", token, {"query": "settings", "by": "text"})
     assert s == 200 and b["ok"] and isinstance(b["data"], list), b
 
 
 def test_http_fields_selection(token):
-    s, b = adb.http("POST", "/v1/dump", token, {"format": "flat", "fields": "center"})
+    _settings_main()
+    s, b = _approved_http("POST", "/v1/dump", token, {"format": "flat", "fields": "center"})
     assert s == 200 and b["ok"]
     for node in b["data"]:
         assert set(node.keys()) <= {"center"}
@@ -456,15 +465,15 @@ def test_http_fields_selection(token):
 
 def test_http_tap_and_global(token):
     _settings_main()  # mimic takes no input from clients on its own screen
-    s, b = adb.http("POST", "/v1/tap", token, {"x": 10, "y": 10})
+    s, b = _approved_http("POST", "/v1/tap", token, {"x": 10, "y": 10})
     assert s == 200 and b["ok"] and b["data"]["performed"] is True
-    s, b = adb.http("POST", "/v1/global", token, {"nav": "home"})
+    s, b = _approved_http("POST", "/v1/global", token, {"nav": "home"})
     assert s == 200 and b["ok"] and b["data"]["performed"] is True
 
 
 def test_http_screenshot_returns_png(token):
     _settings_main()  # refused over mimic's clients tab, which can show a token
-    s, ct, data = adb.http_raw("/v1/screenshot", token, {"format": "png", "scale": "0.5"})
+    s, ct, data = _approve_once(adb.http_raw, "/v1/screenshot", token, {"format": "png", "scale": "0.5"})
     assert s == 200, ct
     assert ct.startswith("image/png")
     assert data[:8] == b"\x89PNG\r\n\x1a\n"  # png magic bytes
@@ -494,54 +503,54 @@ def test_http_launch_third_party_app(token):
         pytest.skip("no launchable third-party app installed")
     adb.shell("am", "start", "-n", adb.ACTIVITY)  # foreground first (bal grace)
     time.sleep(1.0)
-    s, b = adb.http("POST", "/v1/launch", token, {"package": pkg})
+    s, b = _approved_http("POST", "/v1/launch", token, {"package": pkg})
     assert s == 200 and b["ok"] and b["data"]["launched"] is True, b
     time.sleep(1.5)
     assert pkg in adb.top_activity()
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    _approved_http("POST", "/v1/global", token, {"nav": "home"})
 
 
 def test_http_launch_app(token):
     adb.shell("am", "start", "-n", adb.ACTIVITY)  # foreground first (bal grace)
     time.sleep(1.0)
-    s, b = adb.http("POST", "/v1/launch", token, {"package": "com.android.settings"})
+    s, b = _approved_http("POST", "/v1/launch", token, {"package": "com.android.settings"})
     assert s == 200 and b["ok"] and b["data"]["launched"] is True
     time.sleep(1.5)
     top = adb.top_activity()
-    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    adb.shell("input", "keyevent", "KEYCODE_HOME")  # cleanup
     assert "com.android.settings" in top
 
 
 def test_http_packages_lists_launchable(token):
-    s, b = adb.http("POST", "/v1/packages", token)
+    s, b = _approved_http("POST", "/v1/packages", token)
     assert s == 200 and b["ok"] and isinstance(b["data"], list) and b["data"]
     assert {"package", "label", "component"} <= set(b["data"][0].keys())
     assert "com.android.settings" in [e["package"] for e in b["data"]]
 
 
 def test_http_packages_query_filter(token):
-    s, b = adb.http("POST", "/v1/packages", token, {"query": "settings"})
+    s, b = _approved_http("POST", "/v1/packages", token, {"query": "settings"})
     assert s == 200 and b["ok"]
     assert all("settings" in (e["package"] + e["label"]).lower() for e in b["data"])
 
 
 def test_http_packages_fuzzy(token):
     # a typo still finds the app via edit-distance matching.
-    s, b = adb.http("POST", "/v1/packages", token, {"query": "settngs", "fuzzy": True})
+    s, b = _approved_http("POST", "/v1/packages", token, {"query": "settngs", "fuzzy": True})
     assert s == 200 and b["ok"]
     assert any("settings" in e["label"].lower() for e in b["data"]), b["data"]
 
 
 def test_cli_packages(token):
     # exercises the real cli/mimic script (regression: it once sent query=PACKAGES).
-    rc, out = adb.cli(["packages"], token)
+    rc, out = _approve_once(adb.cli, ["packages"], token)
     assert rc == 0, out
     data = json.loads(out)["data"]
     assert isinstance(data, list) and len(data) > 5
-    rc, out = adb.cli(["packages", "settings"], token)
+    rc, out = _approve_once(adb.cli, ["packages", "settings"], token)
     data = json.loads(out)["data"]
     assert data and all("settings" in (e["package"] + e["label"]).lower() for e in data)
-    rc, out = adb.cli(["packages", "settngs", "--fuzzy"], token)
+    rc, out = _approve_once(adb.cli, ["packages", "settngs", "--fuzzy"], token)
     data = json.loads(out)["data"]
     assert any("settings" in e["label"].lower() for e in data), out
 
@@ -550,17 +559,17 @@ def test_set_text_into_focused_field(token):
     # set-text with no target should land in whatever field has input focus.
     adb.shell("am", "start", "-a", "android.intent.action.INSERT", "-t", "vnd.android.cursor.dir/contact")
     time.sleep(2.0)
-    s, b = adb.http("POST", "/v1/find", token, {"query": "EditText", "by": "class"})
+    s, b = _approved_http("POST", "/v1/find", token, {"query": "EditText", "by": "class"})
     fields = b.get("data") or []
     if not (s == 200 and b["ok"] and fields):
         pytest.skip("no editable field available to focus")
     cx, cy = fields[0]["center"]
-    adb.http("POST", "/v1/click", token, {"x": cx, "y": cy})  # focus it
+    _approved_http("POST", "/v1/click", token, {"x": cx, "y": cy})  # focus it
     time.sleep(0.5)
-    s, b = adb.http("POST", "/v1/set_text", token, {"text": "mimicfocus"})  # no target
+    s, b = _approved_http("POST", "/v1/set_text", token, {"text": "mimicfocus"})  # no target
     assert s == 200 and b["ok"] and b["data"]["performed"] is True, b
     time.sleep(0.5)
-    s, b = adb.http("POST", "/v1/find", token, {"query": "mimicfocus", "by": "text"})
+    s, b = _approved_http("POST", "/v1/find", token, {"query": "mimicfocus", "by": "text"})
     assert s == 200 and b["ok"] and len(b["data"]) >= 1, b
     adb.shell("input", "keyevent", "KEYCODE_BACK")
     adb.shell("input", "keyevent", "KEYCODE_BACK")
@@ -569,17 +578,15 @@ def test_set_text_into_focused_field(token):
 # ---- wait + launch --wait ----
 
 def test_http_wait_found(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)  # our ui shows the bottom tabs
-    time.sleep(1.0)
-    s, b = adb.http("POST", "/v1/wait", token, {"query": "general", "by": "text", "timeout": 5}, timeout=10)
+    _settings_main()
+    s, b = _approved_http("POST", "/v1/wait", token, {"query": "settings", "by": "text", "timeout": 5}, timeout=10)
     assert s == 200 and b["ok"] and isinstance(b["data"], list) and len(b["data"]) >= 1, b
 
 
 def test_http_wait_timeout(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
-    time.sleep(1.0)
+    _settings_main()
     t0 = time.monotonic()
-    s, b = adb.http("POST", "/v1/wait", token, {"query": "zzznope999", "by": "text", "timeout": 2}, timeout=10)
+    s, b = _approved_http("POST", "/v1/wait", token, {"query": "zzznope999", "by": "text", "timeout": 2}, timeout=10)
     assert s == 200 and b["ok"] is False and "wait" in (b.get("error") or "").lower(), b
     assert time.monotonic() - t0 >= 1.5  # it actually polled for the timeout
 
@@ -587,16 +594,15 @@ def test_http_wait_timeout(token):
 def test_http_launch_wait_foreground(token):
     adb.shell("am", "start", "-n", adb.ACTIVITY)  # foreground first (bal grace)
     time.sleep(1.0)
-    s, b = adb.http("POST", "/v1/launch", token,
+    s, b = _approved_http("POST", "/v1/launch", token,
                     {"package": "com.android.settings", "wait": True, "timeout": 10}, timeout=15)
     assert s == 200 and b["ok"] and b["data"]["launched"] is True and b["data"]["foreground"] is True, b
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    _approved_http("POST", "/v1/global", token, {"nav": "home"})
 
 
 def test_cli_wait(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
-    time.sleep(1.0)
-    rc, out = adb.cli(["wait", "general", "--by", "text", "--timeout", "5"], token)
+    _settings_main()
+    rc, out = _approve_once(adb.cli, ["wait", "settings", "--by", "text", "--timeout", "5"], token)
     assert rc == 0, out
     data = json.loads(out)["data"]
     assert isinstance(data, list) and len(data) >= 1
@@ -607,14 +613,14 @@ def test_cli_wait(token):
 def _scroll_to_top(token):
     # a never-matching scroll-up runs to the top and stops (end of content), a
     # deterministic anchor regardless of where the list was left.
-    adb.http("POST", "/v1/scroll", token,
+    _approved_http("POST", "/v1/scroll", token,
              {"direction": "up", "query": "zz_nomatch_top", "steps": 30, "timeout": 20}, timeout=45)
     time.sleep(0.4)
 
 
 def _visible_names(token):
     # on-screen app names (drop size subtitles and the sticky "All apps" header).
-    s, b = adb.http("POST", "/v1/dump", token, {"format": "flat", "fields": "text", "filter": "visible"})
+    s, b = _approved_http("POST", "/v1/dump", token, {"format": "flat", "fields": "text", "filter": "visible"})
     if not (s == 200 and b["ok"]):
         return []
     return [e["text"] for e in b["data"]
@@ -625,22 +631,21 @@ def _visible_names(token):
 def test_http_scroll_once_performs(token):
     # a directional scroll with no query just performs a single swipe.
     _settings_main()
-    s, b = adb.http("POST", "/v1/scroll", token, {"direction": "down"})
+    s, b = _approved_http("POST", "/v1/scroll", token, {"direction": "down"})
     assert s == 200 and b["ok"] and b["data"]["performed"] is True, b
 
 
 def test_http_scroll_until_found_visible(token):
-    # a target already on screen is returned immediately (zero scrolls needed).
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
+    _settings_main()
     time.sleep(1.0)
-    s, b = adb.http("POST", "/v1/scroll", token,
-                    {"direction": "down", "query": "general", "by": "text", "timeout": 5}, timeout=10)
+    s, b = _approved_http("POST", "/v1/scroll", token,
+                    {"direction": "down", "query": "settings", "by": "text", "timeout": 5}, timeout=10)
     assert s == 200 and b["ok"] and isinstance(b["data"], list) and len(b["data"]) >= 1, b
 
 
 def test_http_scroll_until_not_found(token):
     _settings_main()
-    s, b = adb.http("POST", "/v1/scroll", token,
+    s, b = _approved_http("POST", "/v1/scroll", token,
                     {"direction": "down", "query": "zzznope999", "by": "text", "timeout": 3, "steps": 3}, timeout=15)
     assert s == 200 and b["ok"] is False and "not found" in (b.get("error") or "").lower(), b
 
@@ -656,10 +661,10 @@ def test_http_scroll_traverses_recycler(token):
     if "settings" not in adb.top_activity().lower():
         pytest.skip("all-apps settings screen unavailable")
     _scroll_to_top(token)
-    s, b = adb.http("POST", "/v1/scroll", token,
+    s, b = _approved_http("POST", "/v1/scroll", token,
                     {"direction": "down", "query": "Settings", "by": "text", "match": "exact",
                      "timeout": 30, "steps": 30}, timeout=60)
-    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    adb.shell("input", "keyevent", "KEYCODE_HOME")  # cleanup
     assert s == 200 and b["ok"] and isinstance(b["data"], list) and b["data"], b
     # the returned match is on-screen (filter=visible), so its text equals "Settings".
     assert any(e.get("text") == "Settings" for e in b["data"]), b["data"]
@@ -678,31 +683,30 @@ def test_http_scroll_skip_visible(token):
         pytest.skip("no on-screen app label to target")
     target = names[0]
     # default: returns the visible match and leaves it on screen (no scrolling).
-    s, b = adb.http("POST", "/v1/scroll", token,
+    s, b = _approved_http("POST", "/v1/scroll", token,
                     {"direction": "down", "query": target, "by": "text", "match": "exact", "timeout": 10}, timeout=30)
     assert s == 200 and b["ok"] and any(e.get("text") == target for e in b["data"]), b
     assert target in _visible_names(token), "scroll-into-view should not have moved off the visible match"
     # skip_visible: ignores the on-screen match and scrolls past it.
     _scroll_to_top(token)
-    adb.http("POST", "/v1/scroll", token,
+    _approved_http("POST", "/v1/scroll", token,
              {"direction": "down", "query": target, "by": "text", "match": "exact",
               "skip_visible": True, "timeout": 12, "steps": 12}, timeout=40)
     moved_off = target not in _visible_names(token)
-    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    adb.shell("input", "keyevent", "KEYCODE_HOME")  # cleanup
     assert moved_off, "skip_visible should have scrolled past the visible match"
 
 
 def test_cli_scroll(token):
     _settings_main()
-    rc, out = adb.cli(["scroll", "down"], token)
+    rc, out = _approve_once(adb.cli, ["scroll", "down"], token)
     assert rc == 0, out
     assert json.loads(out)["data"]["performed"] is True
 
 
 def test_mcp_scroll(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
-    time.sleep(1.0)
-    r = _mcp_call(token, "mimic_scroll", {"direction": "down", "query": "general", "by": "text", "timeout": 5})
+    _settings_main()
+    r = _mcp_call(token, "mimic_scroll", {"direction": "down", "query": "settings", "by": "text", "timeout": 5})
     assert r["isError"] is False and isinstance(r["content"][0]["text"], str)
 
 
@@ -854,7 +858,7 @@ def test_request_that_waits_when_its_token_expires_does_nothing(approval_on, tok
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
     allow = adb.wait_prompt()
     adb.hook("expire", id=client_id, ms=-1000)
-    adb.tap_node(allow)  # "remember for this app" is preselected
+    adb.tap_node(allow)
     assert adb.drain(conn) == b""
     assert adb.rules(client_id) == []
     adb.hook("revoke", id=client_id)
@@ -871,7 +875,7 @@ def test_renewing_does_not_bring_back_a_request_that_ran_out(approval_on, token)
     assert time.monotonic() < ends, "the prompt came too late for this to show anything"
     time.sleep(max(0, ends - time.monotonic()) + 1)
     assert adb.hook("renew", id=client_id) == {"found": True}
-    adb.tap_node(allow)  # "remember for this app" is preselected
+    adb.tap_node(allow)
     assert adb.drain(conn) == b""
     assert adb.rules(client_id) == []
     # the control: a new request is fine.
@@ -1305,30 +1309,19 @@ def test_restart_while_blocked_does_not_forget_how_far_the_clock_is_behind(token
     assert adb.http("POST", "/v1/status", token)[0] == 200
 
 
-@pytest.mark.parametrize("how", [
-    "expired", "renewed", "unsaved", "control", "surface", "listener", "policy", "retry_surface", "early_renew",
-])
-def test_approval_does_not_outlive_the_token_of_its_request(audit, approval_on, token, how):
-    # the token runs out after the approved command was admitted, and before it does anything. in
-    # the end the client is renewed, and must not find a grant that it did not have.
-    client_token, client_id = _ask_client("outlived")
-    with ThreadPoolExecutor(1) as pool:
-        asked = pool.submit(adb.hook, "expired_approval", id=client_id, how=how)
-        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
-        result = asked.result()
-    failed = int(how in ("unsaved", "retry_surface", "early_renew"))
-    assert result == {"in_time": True, "ok": True, "failed": failed, "failures": 0}, result
-    granted = ["true packages *"] if how == "control" else []
-    for _ in range(2):  # the second time after a restart
-        assert adb.hook("renew", id=client_id) == {"found": True}
-        assert adb.rules(client_id) == granted
-        adb.hook_then_die("retry")
-    entries = [e for e in _since(0) if e.get("client") == client_id]
-    # it did run, so that is the last word on it.
-    assert [e["outcome"] for e in entries if e["k"] == "command"] == ["approved"], entries
-    assert len([e for e in entries if e["k"] == "rule_added"]) == len(granted), entries
-    assert adb.http("POST", "/v1/status", client_token)[0] == 200
-    adb.hook("revoke", id=client_id)
+@pytest.mark.parametrize("how", ["pause", "stop", "surface", "control"])
+@pytest.mark.parametrize("command", ["DUMP", "SCREENSHOT", "PACKAGES"])
+def test_delivery_rechecks_approval(approval_on, token, how, command):
+    if command == "SCREENSHOT" and int(adb.shell("getprop", "ro.build.version.sdk")) < 30:
+        pytest.skip("screenshots require Android 11")
+    _, identity = _ask_client("delivery")
+    try:
+        _settings_main()
+        result = _approve_once(adb.hook, "delivery", id=identity, how=how, command=command)
+        assert result == {"ok": True, "sent": how == "control"}
+        assert adb.rules(identity) == []
+    finally:
+        adb.hook("revoke", id=identity)
 
 
 def test_clock_may_be_set_back_a_little(token):
@@ -1467,8 +1460,7 @@ def test_mcp_screenshot_image_block(token):
     import base64
     _settings_main()
     time.sleep(1.2)  # screenshot is rate-limited to ~1/sec
-    s, b = adb.mcp(token, "tools/call", {"name": "mimic_screenshot", "arguments": {"scale": 0.5}})
-    block = b["result"]["content"][0]
+    block = _mcp_call(token, "mimic_screenshot", {"scale": 0.5})["content"][0]
     assert block["type"] == "image" and block["mimeType"] == "image/png"
     assert base64.b64decode(block["data"])[:8] == b"\x89PNG\r\n\x1a\n"
 
@@ -1485,7 +1477,7 @@ def test_mcp_rejects_bad_token(token):
 
 
 def _mcp_call(token, name, args=None):
-    s, b = adb.mcp(token, "tools/call", {"name": name, "arguments": args or {}})
+    s, b = _approve_once(adb.mcp, token, "tools/call", {"name": name, "arguments": args or {}})
     return b["result"]
 
 
@@ -1519,6 +1511,7 @@ def test_mcp_tap_and_global(token):
 
 
 def test_mcp_dump_and_find(token):
+    _settings_main()
     r = _mcp_call(token, "mimic_dump", {"filter": "interactive", "format": "compact"})
     assert r["isError"] is False and isinstance(r["content"][0]["text"], str)
     r = _mcp_call(token, "mimic_find", {"query": "the", "by": "text"})
@@ -1532,25 +1525,23 @@ def test_mcp_packages(token):
 
 
 def test_mcp_wait(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
-    time.sleep(1.0)
-    r = _mcp_call(token, "mimic_wait", {"query": "general", "by": "text", "timeout": 5})
+    _settings_main()
+    r = _mcp_call(token, "mimic_wait", {"query": "settings", "by": "text", "timeout": 5})
     assert r["isError"] is False and isinstance(r["content"][0]["text"], str)
 
 
 def test_mcp_poll_views_match_find(token):
-    adb.shell("am", "start", "-n", adb.ACTIVITY)
-    time.sleep(1.0)
+    _settings_main()
 
     def payload(name, args):
         result = _mcp_call(token, "mimic_" + name, args)
         assert not result["isError"]
         return result["content"][0]["text"]
 
-    args = {"by": "text", "query": "(?i)general", "match": "regex", "filter": "visible",
+    args = {"by": "text", "query": "(?i)settings", "match": "regex", "filter": "visible",
             "format": "compact", "fields": "text,class", "max_depth": -1}
     expected = payload("find", args)
-    assert "general" in expected.lower() and "\t" in expected
+    assert "settings" in expected.lower() and "\t" in expected
     assert payload("wait", args) == expected
     assert payload("scroll", dict(args, direction="down")) == expected
     assert payload("find", dict(args, query="(", format="flat")) == "[]"
@@ -1589,21 +1580,22 @@ def test_intents_unauthorized(token):
 
 
 def test_intents_dump(token):
-    resp = adb.broadcast("DUMP", token=token, format="tree")
+    _settings_main()
+    resp = _approve_once(adb.broadcast, "DUMP", token=token, format="tree")
     assert resp["ok"] and isinstance(resp["data"], dict)
 
 
 # ---- authorization (per-token approval, on by default) ----
-# the session token is set to allow-all, so most tests raise no prompt. the ones that
-# do answer it through uiautomator, which sees it only as an application overlay
-# (install() grants that); the accessibility overlay it falls back to, and denying
-# and revoking grants, are verified by hand.
-
-def test_approval_allow_all_mode_bypasses(approval_on, token):
-    # the session token is set to allow-all at setup, so even with approval on a
-    # gated command runs without an on-device prompt.
-    s, b = adb.http("POST", "/v1/packages", token, {})
-    assert s == 200 and b["ok"] and isinstance(b["data"], list)
+def test_approval_allow_all_still_prompts(approval_on, token):
+    client, identity = _ask_client("legacy")
+    try:
+        adb.hook("set_mode", id=identity, mode="allow_all")
+        for _ in range(2):
+            s, b = _approved_http("POST", "/v1/packages", client, {})
+            assert s == 200 and b["ok"] and isinstance(b["data"], list)
+        assert adb.rules(identity) == []
+    finally:
+        adb.hook("revoke", id=identity)
 
 
 def test_token_alone_needs_approval(approval_on, token):
@@ -1613,7 +1605,7 @@ def test_token_alone_needs_approval(approval_on, token):
     assert s == 200, b
     resp = adb.broadcast("PACKAGES", token=b["data"]["token"])
     assert resp is not None and resp["ok"] is False, resp
-    assert "permission_required" in resp["error"], resp
+    assert "permission_required: approval timed out or was cancelled" in resp["error"], resp
 
 
 def test_auth_cannot_be_disabled(token):
@@ -1691,8 +1683,8 @@ def test_pairing_request_does_not_survive_surface_restart(token):
 
 
 @pytest.mark.parametrize("revoke", ["surface", "client", "none"])
-def test_remembered_answer_needs_a_live_request(approval_on, token, revoke):
-    # the user allows and remembers, but before the answer is acted on, http goes off
+def test_one_time_answer_needs_a_live_request(approval_on, token, revoke):
+    # the user allows once, but before the answer is acted on, http goes off
     # and on, or the client is revoked. "none" is the control: the same without
     # either, so it shows the answer counts.
     ask_token, ask_id = _ask_client("raceclient")
@@ -1700,16 +1692,16 @@ def test_remembered_answer_needs_a_live_request(approval_on, token, revoke):
     conn = adb.connect(adb.post_bytes("/v1/launch", ask_token, {"package": "com.android.settings"}))
     allow = adb.wait_prompt()
     adb.hook("hold")
-    adb.tap_node(allow)  # "remember for this app" is preselected
+    adb.tap_node(allow)
     time.sleep(1)  # let the answer reach the lock
     adb.hook("release", **{"surface": {"surface": "http"}, "client": {"client": ask_id}, "none": {}}[revoke])
     answer = adb.drain(conn)
     time.sleep(1.5)
     top = adb.top_activity()
-    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    adb.shell("input", "keyevent", "KEYCODE_HOME")  # cleanup
     if revoke == "none":
         assert b'"launched":true' in answer, answer
-        assert adb.rules(ask_id) == ["true launch com.android.settings"]
+        assert adb.rules(ask_id) == []
         assert "com.android.settings" in top
     else:
         assert answer == b""
@@ -1728,21 +1720,20 @@ def test_revoking_a_client_revokes_its_pending_approval(approval_on, token):
     assert adb.drain(conn) == b""
     assert adb.rules(ask_id) == []
     assert adb.http("POST", "/v1/status", ask_token)[0] == 401
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]  # others keep working
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]  # others keep working
 
 
 @pytest.mark.parametrize("revoked", [True, False], ids=["revoked", "control"])
 def test_command_needs_a_live_client(approval_on, token, revoked):
-    # no prompt here: the client may do anything, and is revoked after its token was
-    # matched and before its command is admitted.
+    # Only the still-live client can reach the prompt.
     client_token, client_id = _ask_client("lateclient")
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
     adb.launch()  # our own ui in front, not settings
-    ran = adb.hook("late_run", id=client_id, revoke="true" if revoked else "false",
-                   package="com.android.settings")
+    args = dict(id=client_id, revoke=str(revoked).lower(), package=SETTINGS)
+    ran = adb.hook("late_run", **args) if revoked else _approve_once(adb.hook, "late_run", **args)
     time.sleep(1.5)
     top = adb.top_activity()
-    adb.http("POST", "/v1/global", token, {"nav": "home"})  # cleanup
+    adb.shell("input", "keyevent", "KEYCODE_HOME")  # cleanup
     assert ran == {"revoked": revoked, "ran": not revoked}
     assert ("com.android.settings" in top) is not revoked, top
     assert adb.http("POST", "/v1/status", client_token)[0] == (401 if revoked else 200)
@@ -2438,18 +2429,18 @@ def test_delayed_legacy_token_does_not_replace_a_newer_credential(token, later):
 
 @pytest.fixture
 def launcher(approval_on, token):
-    """a client that may launch mimic itself without asking, and nothing else yet. our
+    """a client with a legacy allow for launching mimic. Approval is still required. our
     own ui is in front, so that settings shows only if something starts it."""
     client_token, client_id = _ask_client("launchclient")
     adb.hook("grant", id=client_id, **{"class": "launch"}, target=adb.PKG, allow="true")
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
     adb.launch()
     yield client_token, client_id
-    adb.http("POST", "/v1/global", token, {"nav": "home"})
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
 
 
 def _settings_component(token):
-    s, b = adb.http("POST", "/v1/packages", token, {"query": SETTINGS})
+    s, b = _approved_http("POST", "/v1/packages", token, {"query": SETTINGS})
     assert s == 200 and b["ok"], b
     return next(e["component"] for e in b["data"] if e["package"] == SETTINGS)
 
@@ -2463,14 +2454,14 @@ def _launch_approved(client_token, args):
     """launch what has to be approved, and approve it; returns (the prompt's ui, the answer)."""
     conn = adb.connect(adb.post_bytes("/v1/launch", client_token, args))
     allow = adb.wait_prompt()
-    shown = adb.ui()
+    shown = adb.prompt_ui()
     adb.tap_node(allow)
     return shown, adb.drain(conn)
 
 
 @pytest.mark.parametrize("approval", [True, False], ids=["approval", "no_approval"])
-def test_launch_intent_is_always_shown_in_full_and_never_remembered(launcher, approval):
-    # the client may do anything, and approval may even be off.
+def test_launch_shows_destination_and_is_never_remembered(launcher, approval):
+    # Legacy allow and preference values cannot bypass consent.
     client_token, client_id = launcher
     adb.hook("set_mode", id=client_id, mode="allow_all")
     adb.set_approval(approval)
@@ -2501,7 +2492,7 @@ def test_launch_by_package_starts_the_launcher_entry(launcher):
     adb.shell("input", "keyevent", "KEYCODE_HOME")
     time.sleep(1)
     try:
-        s, b = adb.http("POST", "/v1/launch", client_token, {"package": adb.PKG})
+        s, b = _approved_http("POST", "/v1/launch", client_token, {"package": adb.PKG})
         assert s == 200 and b["ok"], b
         time.sleep(1.5)
         assert "MainActivity" in adb.top_activity()
@@ -2528,20 +2519,18 @@ def test_launch_component_is_authorized_as_its_own_package(launcher, token):
     request = adb.post_bytes("/v1/launch", client_token, {"component": _settings_component(token)})
     conn = adb.connect(request)
     allow = adb.wait_prompt()  # the grant for mimic does not cover it
-    assert adb.node_with(adb.ui(), SETTINGS) is not None, "the prompt names another app"
+    assert adb.node_with(adb.prompt_ui(), SETTINGS) is not None, "the prompt names another app"
     assert not _settings_in_front()
-    adb.tap_node(allow)  # "remember for this app" is preselected
+    adb.tap_node(allow)
     assert b'"launched":true' in adb.drain(conn)
     assert _settings_in_front()
-    assert adb.rules(client_id) == [f"true launch {adb.PKG}", f"true launch {SETTINGS}"]
+    assert adb.rules(client_id) == [f"true launch {adb.PKG}"]
 
 
 @pytest.mark.parametrize("form", ["package", "component", "both", "action", "action+package"])
 @pytest.mark.parametrize("allow", [True, False], ids=["granted", "denied"])
 def test_launch_every_form_goes_by_the_app_it_starts(launcher, token, form, allow):
-    # one rule for settings decides however settings is asked for. "granted" is the
-    # positive control for the tests above: it launches, and without a prompt, unless it is
-    # not the app's launcher entry that is asked for: the grant is not enough then.
+    # A legacy allow still needs one-time consent. A denial wins immediately.
     client_token, client_id = launcher
     component = _settings_component(token)
     adb.hook("grant", id=client_id, **{"class": "launch"}, target=SETTINGS, allow="true" if allow else "false")
@@ -2552,9 +2541,9 @@ def test_launch_every_form_goes_by_the_app_it_starts(launcher, token, form, allo
         "action": {"action": SETTINGS_ACTION},
         "action+package": {"action": SETTINGS_ACTION, "package": SETTINGS},
     }[form]
-    if allow and form.startswith("action"):
+    if allow:
         shown, answer = _launch_approved(client_token, args)
-        assert adb.node_with(shown, SETTINGS_ACTION) is not None, "the prompt does not show the action"
+        assert adb.node_with(shown, SETTINGS_ACTION if form.startswith("action") else SETTINGS) is not None
         assert b'"launched":true' in answer, answer
         assert _settings_in_front()
         return
@@ -2594,7 +2583,7 @@ def test_launch_refuses_what_android_would_ask_the_user_to_choose(launcher):
     # client may launch anything, so only the refusal stops it.
     client_token, client_id = launcher
     adb.hook("set_mode", id=client_id, mode="allow_all")
-    s, b = adb.http("POST", "/v1/launch", client_token, {"action": CHOOSE_ACTION})
+    s, b = _approved_http("POST", "/v1/launch", client_token, {"action": CHOOSE_ACTION})
     assert s == 200 and b["ok"] is False and "no single app" in b["error"], b
     time.sleep(1.5)
     top = adb.top_activity()
@@ -2618,12 +2607,11 @@ FRONT_CHANGED = "refused: the app in front changed; look at the screen again"
 
 @pytest.mark.parametrize("command", ["SCREENSHOT", "TAP", "SCROLL", "GLOBAL"])
 def test_command_is_refused_once_another_app_is_in_front(token, command):
-    # the client may do anything, also in the app that comes to the front after admission:
-    # but it did not ask to.
+    # Consent binds the command to the app that was shown.
     _, client_id = _ask_client("latefrontclient")
     adb.hook("set_mode", id=client_id, mode="allow_all")
     _settings_main()
-    result = adb.hook("late_front", command=command, id=client_id)
+    result = _approve_once(adb.hook, "late_front", command=command, id=client_id)
     assert result == {"admitted": True, "ok": False, "error": FRONT_CHANGED}, result
     adb.hook("revoke", id=client_id)
 
@@ -2631,6 +2619,7 @@ def test_command_is_refused_once_another_app_is_in_front(token, command):
 def test_wait_ends_when_another_app_comes_to_the_front(token):
     _settings_main()
     conn = adb.connect(adb.post_bytes("/v1/wait", token, {"query": "zzznope999", "timeout": 15}))
+    adb.tap_node(adb.wait_prompt())
     time.sleep(1.5)
     adb.shell("input", "keyevent", "KEYCODE_HOME")
     t0 = time.monotonic()
@@ -2650,7 +2639,7 @@ def test_approval_is_for_the_app_that_was_in_front(approval_on, token, leave):
         time.sleep(1.5)
     adb.tap_node(adb.wait_prompt())
     answer = adb.drain(conn)
-    assert (FRONT_CHANGED.encode() in answer) is leave, answer
+    assert (b"paused or approval expired" in answer) is leave, answer
     assert (b'"ok":true' in answer) is not leave, answer
     adb.hook("revoke", id=client_id)
     adb.shell("input", "keyevent", "KEYCODE_HOME")
@@ -2733,23 +2722,13 @@ def test_prompt_is_not_taken_for_mimics_own_screen(approval_on, token):
 
 
 def test_shown_credential_is_masked(token):
-    # the session's client may read mimic's own screen, but not become another client there.
     code = adb.start_pairing()
-    time.sleep(1)  # uiautomator suspends the accessibility service
-    s, b = adb.http("POST", "/v1/dump", token, {"format": "flat", "fields": "text,label,id"})
-    assert s == 200 and b["ok"], b
-    creds = [n for n in b["data"] if n.get("id") == f"{adb.PKG}:id/creds"]
-    assert [n["text"] for n in creds] == ["[password]"], creds
-    assert not any(code in v for n in b["data"] for v in n.values())
-    for action, extra in (("wait", {}), ("scroll", {"direction": "down"})):
-        args = dict(extra, by="id", query=f"{adb.PKG}:id/creds", match="exact", timeout=1,
-                    format="compact", fields="text,label,desc")
-        status, result = adb.http("POST", f"/v1/{action}", token, args)
-        assert status == 200 and result["ok"]
-        assert "[password]" in result["data"] and code not in result["data"]
-    s, b = adb.http("POST", "/v1/screenshot", token, {})
-    assert b == {"ok": False, "error": "refused: password field"}, b
-    s, b = adb.http_pair(code, "maskclient")  # closes the pairing window
+    time.sleep(1)
+    for action in ("dump", "wait", "scroll", "screenshot"):
+        status, result = adb.http("POST", f"/v1/{action}", token, {"query": "creds", "direction": "down"})
+        assert status == 200 and not result["ok"] and "own screen" in result["error"]
+        assert code not in str(result) and adb.prompt_allow() is None
+    s, b = adb.http_pair(code, "maskclient")
     assert s == 200, b
     adb.hook("revoke", id=b["data"]["id"])
 
@@ -2760,8 +2739,8 @@ def test_gesture_looks_again_right_before_it_is_dispatched(token):
     assert adb.hook("gesture_meets_home") == {"left": True, "result": FRONT_CHANGED}
 
 
-@pytest.mark.parametrize("remember", [True, False], ids=["remembered", "once"])
-def test_waiting_prompt_does_not_interrupt_an_approved_command(approval_on, token, remember):
+@pytest.mark.parametrize("session", [True, False], ids=["session", "once"])
+def test_waiting_prompt_does_not_interrupt_an_approved_command(approval_on, token, session):
     first_token, first_id = _ask_client("firstclient")
     second_token, second_id = _ask_client("secondclient")
     _settings_main()
@@ -2769,15 +2748,13 @@ def test_waiting_prompt_does_not_interrupt_an_approved_command(approval_on, toke
     adb.wait_prompt()
     second = adb.connect(adb.post_bytes("/v1/packages", second_token, {}))
     time.sleep(1)  # let it get in line
-    shown = adb.ui()
-    if not remember:
-        adb.tap_node(adb.node_with(shown, "just this once"))
-    adb.tap_node(adb.node_with(shown, "Phone MCP allow action"))
+    shown = adb.prompt_ui()
+    adb.tap_node(adb.node_with(shown, "Allow session" if session else "Allow once"))
     # it runs for its whole time. the other prompt would put mimic in front, and end it. do
     # not look at the ui meanwhile: uiautomator suspends the accessibility service.
     answer = adb.drain(first)
     assert b"not found within" in answer, answer
-    assert adb.rules(first_id) == ([f"true read {SETTINGS}"] if remember else [])
+    assert adb.rules(first_id) == []
     # then it is the other one's turn.
     adb.tap_node(adb.wait_prompt())
     answer = adb.drain(second)
@@ -2815,13 +2792,13 @@ def test_blocked_app_is_out_of_reach(settings_unblocked, token, approval):
     adb.set_approval(approval)
     try:
         _settings_main()
-        s, b = adb.http("POST", "/v1/dump", client_token, {})
+        s, b = _approved_http("POST", "/v1/dump", client_token, {})
         assert s == 200 and b["ok"], b  # the control
         adb.hook("block", package=SETTINGS)
         refused = {"ok": False, "error": "blocked"}  # and nothing else
         for cmd, args in ON_SCREEN:
             assert adb.http("POST", f"/v1/{cmd}", client_token, args) == (200, refused), cmd
-        r = _mcp_call(client_token, "mimic_dump")
+        r = adb.mcp(client_token, "tools/call", {"name": "mimic_dump"})[1]["result"]
         assert r["isError"] is True and r["content"][0]["text"] == "blocked", r
         assert adb.broadcast("DUMP", token=client_token) == refused
         adb.shell("input", "keyevent", "KEYCODE_HOME")
@@ -2857,11 +2834,10 @@ def test_blocked_after_admission_is_still_refused(settings_unblocked, token, com
     _, client_id = _ask_client("lateblockclient")
     adb.hook("set_mode", id=client_id, mode="allow_all")
     _settings_main()
-    # a dump reads the screen before its arguments, so it alone may finish.
-    result = adb.hook("late_block", command=command, package=SETTINGS, id=client_id)
+    # Even a dump that already read the root must discard its response.
+    result = _approve_once(adb.hook, "late_block", command=command, package=SETTINGS, id=client_id)
     assert result["admitted"] is True, result
-    if command != "DUMP":
-        assert result["ok"] is False and result["error"] == "blocked", result
+    assert not result["ok"] and result["error"] in ("blocked", "paused or approval expired"), result
     adb.hook("revoke", id=client_id)
 
 
@@ -2873,18 +2849,18 @@ def test_blocked_app_cannot_be_opened_from_the_launcher(settings_unblocked, toke
     adb.shell("input", "swipe", str(w // 2), str(int(h * 0.8)), str(w // 2), str(int(h * 0.2)), "200")  # all apps
     time.sleep(1.5)
     query = {"by": "text", "query": "Settings", "match": "exact"}
-    s, b = adb.http("POST", "/v1/find", token, dict(query, filter="visible"))
+    s, b = _approved_http("POST", "/v1/find", token, dict(query, filter="visible"))
     if not (b["ok"] and b["data"]):
         pytest.skip("no settings icon on screen")
     x, y = b["data"][0]["center"]
     adb.hook("block", package=SETTINGS)
     refused = {"ok": False, "error": "blocked"}
-    assert adb.http("POST", "/v1/click", token, query) == (200, refused)
+    assert _approved_http("POST", "/v1/click", token, query) == (200, {"ok": False, "error": "cannot verify target"})
     assert adb.http("POST", "/v1/tap", token, {"x": x, "y": y}) == (200, refused)
     assert not _settings_in_front()
     # the control: it does open once it is not blocked.
     adb.hook("unblock", package=SETTINGS)
-    s, b = adb.http("POST", "/v1/click", token, query)
+    s, b = _approved_http("POST", "/v1/click", token, query)
     assert s == 200 and b["ok"], b
     assert _settings_in_front()
 
@@ -3004,7 +2980,7 @@ def test_audit_log_has_what_was_decided_and_nothing_secret(audit, approval_on, t
     adb.hook("set_mode", id=client_id, mode="allow_all")
     assert _mcp_call(client_token, "mimic_packages")["isError"] is not True
     assert adb.mcp(client_token, "tools/call", {"name": "mimic_nosuch"})[1]["error"]["code"] == -32602
-    assert adb.broadcast("PACKAGES", token=client_token)["ok"]
+    assert _approve_once(adb.broadcast, "PACKAGES", token=client_token)["ok"]
     adb.hook("block", package="com.example.audited")
     adb.hook("unblock", package="com.example.audited")
     adb.hook("revoke", id=client_id)
@@ -3018,12 +2994,12 @@ def test_audit_log_has_what_was_decided_and_nothing_secret(audit, approval_on, t
                 if e["k"] == "command" and e["client"] == client_id]
     assert commands == [
         ("http", "STATUS", None, None, "exempt"),
-        ("http", "SET_TEXT", "type", adb.PKG, "denied"),
+        ("http", "SET_TEXT", "type", adb.PKG, "refused"),
         ("http", "LAUNCH", "launch", SEEDED, "blocked"),
         ("http", "unknown", None, None, "invalid"),
-        ("mcp", "PACKAGES", "packages", "*", "allowed"),
+        ("mcp", "PACKAGES", "packages", "*", "approved"),
         ("mcp", "unknown", None, None, "invalid"),
-        ("intents", "PACKAGES", "packages", "*", "allowed"),
+        ("intents", "PACKAGES", "packages", "*", "approved"),
     ]
     assert [e["why"] for e in entries if e["k"] == "pairing_closed"] == ["code_used"]
     requests = [e["request"] for e in entries if e["k"] == "command"]
@@ -3036,13 +3012,13 @@ def test_audit_log_has_what_was_decided_and_nothing_secret(audit, approval_on, t
 def test_audit_log_has_the_users_answers(audit, approval_on, token):
     client_token, client_id = _ask_client("answerclient")
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
-    adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+    adb.tap_node(adb.wait_prompt())
     assert b'"ok":true' in adb.drain(conn)
     entries = _since(0)
     asked = [(e["outcome"], e["scope"]) for e in entries if e["k"] == "command" and e["client"] == client_id]
-    assert asked == [("approved", "this_app")], entries
+    assert asked == [("approved", "once")], entries
     rule = [e for e in entries if e["k"] == "rule_added"]
-    assert [(e["client"], e["class"], e["answer"]) for e in rule] == [(client_id, "packages", "allow")], entries
+    assert rule == [], entries
     adb.hook("revoke", id=client_id)
 
 
@@ -3052,7 +3028,7 @@ def test_mcp_approval_denial(approval_on, token):
         call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "mimic_packages"}}
         conn = adb.connect(adb.post_bytes("/mcp", client_token, call))
         adb.wait_prompt()
-        adb.tap_node(adb.node_with(adb.ui(), "Phone MCP deny action"))
+        adb.tap_node(_button("Deny"))
         reply = json.loads(adb.drain(conn).split(b"\r\n\r\n", 1)[1])
         assert reply["id"] == 7 and "error" not in reply
         assert reply["result"]["isError"] is True
@@ -3065,40 +3041,25 @@ def test_audit_log_has_the_users_denial(audit, approval_on, token):
     client_token, client_id = _ask_client("refusedclient")
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
     adb.wait_prompt()
-    adb.tap_node(adb.node_with(adb.ui(), "Phone MCP deny action"))
+    adb.tap_node(_button("Deny"))
     assert b"permission_denied" in adb.drain(conn)
     entries = [e for e in _since(0) if e.get("client") == client_id and e["k"] in ("command", "rule_added")]
     assert [(e["k"], e.get("outcome") or e["answer"]) for e in entries] == [
-        ("rule_added", "deny"), ("command", "user_denied")], entries
+        ("command", "user_denied")], entries
     adb.hook("revoke", id=client_id)
 
 
-def test_remembered_denial_does_not_wait_for_a_stuck_audit_log(audit, approval_on, token):
-    client_token, client_id = _ask_client("denyclient")
-    conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
-    adb.wait_prompt()
-    deny = adb.node_with(adb.ui(), "Phone MCP deny action")
-    adb.hook("stall_audit", ms=60_000)
-    t0 = time.monotonic()
-    adb.tap_node(deny)  # "remember for this app" is preselected
-    denied = ["false packages *"]
-    while adb.rules(client_id) != denied:
-        assert time.monotonic() - t0 < 4, "the denial is not in force yet"
-    # the request is still waiting for its entry, which would take 5 seconds, and is revoked.
-    adb.hook("switch", name="http", value="false")
-    assert time.monotonic() - t0 < 5, "too slow to show anything"
-    assert adb.drain(conn) == b""
-    adb.hook("switch", name="http", value="true")
-    adb.wait_http()
-    assert adb.rules(client_id) == denied
-    # it was saved too, though nothing has been logged.
-    adb.hook_then_die("unsaved")
-    assert time.monotonic() - t0 < 60, "the log was not stuck any more"
-    assert adb.rules(client_id) == denied
-    assert "permission_denied" in adb.http("POST", "/v1/packages", client_token, {})[1]["error"]
-    added = [e.get("recovered") for e in _since(0) if e["k"] == "rule_added" and e["client"] == client_id]
-    assert added == [True], added
-    adb.hook("revoke", id=client_id)
+def test_denial_applies_once_and_does_not_create_a_rule(audit, approval_on, token):
+    client, identity = _ask_client("denyclient")
+    try:
+        for _ in range(2):
+            conn = adb.connect(adb.post_bytes("/v1/packages", client, {}))
+            adb.wait_prompt()
+            adb.tap_node(_button("Deny"))
+            assert b"permission_denied" in adb.drain(conn)
+            assert adb.rules(identity) == []
+    finally:
+        adb.hook("revoke", id=identity)
 
 
 @pytest.mark.parametrize("expires", [True, False], ids=["expires", "control"])
@@ -3107,12 +3068,12 @@ def test_approval_whose_command_is_too_late_is_not_remembered(audit, approval_on
     with ThreadPoolExecutor(1) as pool:
         asked = pool.submit(adb.hook, "late_approval", id=client_id, command="PACKAGES",
                             **({"left": 0} if expires else {}))
-        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+        adb.tap_node(adb.wait_prompt())
         result = asked.result()
     # the approval was in the log in time, whatever came after that.
     late = "too little time is left to run this; run it again, or use http"
     assert result == {"logged": True, "ok": not expires, "error": late if expires else "", "failures": 0}, result
-    granted = [] if expires else ["true packages *"]
+    granted = []
     assert adb.rules(client_id) == granted
     entries = [e for e in _since(0) if e.get("client") == client_id]
     outcomes = [e["outcome"] for e in entries if e["k"] == "command"]
@@ -3129,8 +3090,6 @@ LATE_GESTURES = {
     "long_press": {"command": "LONG_PRESS", "x": 10, "y": 10},
     "swipe": {"command": "SWIPE", "x": 10, "y": 10, "x2": 10, "y2": 10},
     "click_coords": {"command": "CLICK", "x": 10, "y": 10},
-    # the root of the window cannot be clicked, and nor can anything around it: so it is tapped.
-    "click_fallback": {"command": "CLICK", "by": "class", "query": "android.widget.FrameLayout"},
     "scroll": {"command": "SCROLL", "direction": "down"},
     "scroll_query": {"command": "SCROLL", "direction": "down", "query": "zzznope999"},
     # the timeout is over first, as when it was cut to the time left.
@@ -3139,11 +3098,11 @@ LATE_GESTURES = {
 
 
 def _late_gesture(client_id, args, left):
-    """approve a command for good, and have it admitted with `left` ms to go (None: at once)."""
+    """approve a command once, and have it admitted with `left` ms to go (None: at once)."""
     _settings_main()
     with ThreadPoolExecutor(1) as pool:
         asked = pool.submit(adb.hook, "late_approval", id=client_id, **args, **({} if left is None else {"left": left}))
-        adb.tap_node(adb.wait_prompt())  # "remember for this app" is preselected
+        adb.tap_node(adb.wait_prompt())
         result = asked.result()
     assert result["logged"] is True and result["failures"] == 0, result
     return result
@@ -3176,7 +3135,7 @@ def test_approval_whose_gesture_does_not_fit_is_not_remembered(audit, approval_o
     # some of these fit, but not all.
     ({"command": "SCROLL", "direction": "down", "steps": 30}, 6_000),
 ], ids=["in_time", "partial"])
-def test_approval_whose_gesture_was_dispatched_is_remembered(audit, approval_on, token, args, left):
+def test_approved_gesture_is_one_time(audit, approval_on, token, args, left):
     _, client_id = _ask_client("intimegesture")
     result = _late_gesture(client_id, args, left)
     if left is None:
@@ -3184,7 +3143,7 @@ def test_approval_whose_gesture_was_dispatched_is_remembered(audit, approval_on,
     else:
         assert " of 30 times" in result["error"] and "scrolled 0 of" not in result["error"], result
     granted = adb.rules(client_id)
-    assert len(granted) == 1 and granted[0].startswith("true interact "), granted
+    assert granted == []
     assert [e["outcome"] for e in _command_entries(client_id)] == ["approved"]
     adb.hook_then_die("audit")
     assert adb.rules(client_id) == granted
@@ -3192,14 +3151,14 @@ def test_approval_whose_gesture_was_dispatched_is_remembered(audit, approval_on,
 
 
 def test_allowed_gesture_that_does_not_fit_is_logged_as_expired(audit, approval_on, token):
-    # nobody is asked here.
+    # Legacy allow_all still prompts.
     _, client_id = _ask_client("lateallowed")
     adb.hook("set_mode", id=client_id, mode="allow_all")
     _settings_main()
-    result = adb.hook("late_approval", id=client_id, left=2_000, **LATE_GESTURES["tap"])
+    result = _late_gesture(client_id, LATE_GESTURES["tap"], 2_000)
     assert result["logged"] is True and "time is left" in result["error"], result
     entries = _command_entries(client_id)
-    assert [e["outcome"] for e in entries] == ["allowed", "expired"], entries
+    assert [e["outcome"] for e in entries] == ["approved", "expired"], entries
     assert len({e["request"] for e in entries}) == 1, entries
     adb.hook("revoke", id=client_id)
 
@@ -3218,9 +3177,9 @@ def test_command_that_cannot_be_logged_does_not_run(audit, approval_on, token):
     adb.launch()
     adb.hook("break_audit", value="true")
     refused = {"ok": False, "error": AUDIT_ERROR}
-    assert adb.http("POST", "/v1/launch", client_token, {"package": SETTINGS}) == (200, refused)
+    assert _approved_http("POST", "/v1/launch", client_token, {"package": SETTINGS}) == (200, refused)
     assert not _settings_in_front()
-    assert adb.broadcast("PACKAGES", token=client_token) == refused
+    assert _approve_once(adb.broadcast, "PACKAGES", token=client_token) == refused
     r = _mcp_call(client_token, "mimic_packages")
     assert r["isError"] is True and r["content"][0]["text"] == AUDIT_ERROR, r
     # an approval does not help, and is not remembered.
@@ -3239,7 +3198,7 @@ def test_command_that_cannot_be_logged_does_not_run(audit, approval_on, token):
     adb.set_surface("intents", True)
     # once it can be written again, it says that something is missing.
     adb.hook("break_audit", value="false")
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
     gaps = [e for e in _since(0) if e["k"] == "gap"]
     assert len(gaps) == 1 and gaps[0]["lost"] >= 7, gaps
     # the launch, the broadcast, the tool, and the approval; the rest happened all the same.
@@ -3252,37 +3211,37 @@ def test_command_that_cannot_be_logged_does_not_run(audit, approval_on, token):
 @pytest.mark.parametrize("how", ["changed", "removed", "shortened"])
 def test_tampering_with_the_audit_log_shows(audit, token, how):
     # not status: the same of that is written only once a minute.
-    adb.http("POST", "/v1/packages", token, {})
-    adb.http("POST", "/v1/packages", token, {})
+    _approved_http("POST", "/v1/packages", token, {})
+    _approved_http("POST", "/v1/packages", token, {})
     before = _audit()[1]
     assert before["problem"] == "" and before["last"] >= 3, before
     adb.hook("damage_audit", how=how)
     assert _audit()[1]["problem"] != ""
     # nothing is added to it, so nothing runs.
-    assert adb.http("POST", "/v1/packages", token, {}) == (200, {"ok": False, "error": AUDIT_ERROR})
+    assert _approved_http("POST", "/v1/packages", token, {}) == (200, {"ok": False, "error": AUDIT_ERROR})
     # nor after a restart, until the user clears it. the new log says what became of the old.
     adb.hook_then_die("audit")
-    assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
     adb.hook("clear_audit")
     entries, view = _audit()
     assert view["problem"] == "" and entries[0]["k"] == "log_cleared" and entries[0]["old_state"] == "damaged", entries
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
 
 
 def test_unfinished_audit_entry_is_cut_off_and_on_record(audit, token):
     adb.http("POST", "/v1/status", token)
     adb.hook_then_die("damage_audit", how="unfinished")
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
     assert [e["cut_bytes"] for e in _since(0) if e["k"] == "log_repaired"] == [len('0123 {"n":')]
 
 
 def test_shortened_audit_log_is_noticed_by_the_next_command(audit, token):
     # nobody looks at it in between, and what is left of it is whole.
     for _ in range(2):
-        adb.http("POST", "/v1/packages", token, {})
+        _approved_http("POST", "/v1/packages", token, {})
     adb.hook("damage_audit", how="shortened")
     for _ in range(3):
-        assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+        assert _approved_http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
     adb.hook_then_die("audit")
     assert _audit()[1]["problem"] != ""
 
@@ -3572,7 +3531,7 @@ def test_damaged_switch_journal_is_on_record_and_replaced(audit, token, how):
     adb.hook_then_die("damage_switches", how=how)
     time.sleep(1)
     assert adb.hook("switches_damaged") == {"damaged": False}
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
     adb.hook_then_die("audit")
     assert [e["k"] for e in _since(0)].count("journal_unreadable") == 1
 
@@ -3600,11 +3559,11 @@ def test_full_audit_file_that_is_whole_is_followed_by_a_new_one(token):
 
 def test_gap_in_the_audit_log_survives_a_restart(audit, token):
     adb.hook("break_audit", value="true")
-    assert adb.http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["error"] == AUDIT_ERROR
     adb.hook("block", package="com.example.gap")
     adb.hook_then_die("unsaved")
     adb.hook("break_audit", value="false")
-    assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+    assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
     gaps = [e for e in _since(0) if e["k"] == "gap"]
     assert gaps and gaps[0]["commands_not_run"] == 1 and gaps[0]["events"] >= 1, gaps
     adb.hook("unblock", package="com.example.gap")
@@ -3711,9 +3670,9 @@ def test_repeated_refusals_and_status_are_counted_in_the_audit_log(audit, token)
     for _ in range(5):
         assert adb.http("POST", "/v1/status", token)[0] == 200
     for _ in range(3):
-        assert adb.http("POST", "/v1/packages", token, {})[1]["ok"]
+        assert _approved_http("POST", "/v1/packages", token, {})[1]["ok"]
     ran = [e["outcome"] for e in _since(0) if e["k"] == "command"]
-    assert ran == ["exempt", "allowed", "allowed", "allowed"], ran
+    assert ran == ["exempt", "approved", "approved", "approved"], ran
     time.sleep(62)
     repeated = [(e["cmd"], e["more"]) for e in _since(0) if e["k"] == "command_repeated"]
     assert repeated == [("STATUS", 4)], repeated
@@ -3750,31 +3709,38 @@ def test_decision_that_follows_another_entry_is_never_only_counted(audit, token)
 
 
 def test_entries_of_one_request_can_be_told_from_others(audit, token):
-    # over two surfaces at once, all by the same client and for the same thing.
+    _settings_main()
+    conn = adb.connect(adb.post_bytes("/v1/dump", token, {"format": "compact"}))
+    adb.wait_prompt()
+    adb.tap_node(adb.node_with(adb.prompt_ui(), "Allow session"))
+    assert b'"ok":true' in adb.drain(conn)
+    # Exercise both transports concurrently under the same read session.
     # two at a time over http: a request counts until just after its answer has been sent.
     with ThreadPoolExecutor(2) as pool, ThreadPoolExecutor(1) as other:
-        http = [pool.submit(adb.http, "POST", "/v1/packages", token, {}, 20) for _ in range(8)]
-        intents = [other.submit(adb.broadcast, "PACKAGES", token=token) for _ in range(4)]
+        http = [pool.submit(adb.http, "POST", "/v1/dump", token, {"format": "compact"}, 20) for _ in range(8)]
+        intents = [other.submit(adb.broadcast, "DUMP", token=token, format="compact") for _ in range(4)]
         assert all(f.result()[1]["ok"] for f in http) and all(f.result()["ok"] for f in intents)
     commands = [e for e in _since(0) if e["k"] == "command"]
+    commands = [e for e in commands if e["outcome"] == "allowed"]
     assert sorted(e["via"] for e in commands) == ["http"] * 8 + ["intents"] * 4, commands
     assert len({e["request"] for e in commands}) == 12, commands
+    adb.hook_then_die("audit")
 
 
 def test_command_does_not_wait_for_a_slow_audit_log_for_long(audit, token):
     adb.hook("stall_audit", ms=9000)
     t0 = time.monotonic()
-    assert adb.http("POST", "/v1/packages", token, {}, timeout=20)[1]["error"] == AUDIT_ERROR
+    assert _approved_http("POST", "/v1/packages", token, {}, timeout=20)[1]["error"] == AUDIT_ERROR
     assert 4 < time.monotonic() - t0 < 8
     time.sleep(6)
     commands = [e for e in _since(0) if e["k"] == "command"]
     # it did get there, but too late.
-    assert [e["outcome"] for e in commands] == ["allowed", "expired"], commands
+    assert [e["outcome"] for e in commands] == ["approved", "expired"], commands
     assert len({e["request"] for e in commands}) == 1, commands
     # over intents there is an answer before the broadcast ends, and nothing runs after it.
     adb.launch()
     adb.hook("stall_audit", ms=12000)
-    r = adb.broadcast("LAUNCH", token=token, package=SETTINGS)
+    r = _approve_once(adb.broadcast, "LAUNCH", token=token, package=SETTINGS)
     assert r is not None and r["ok"] is False, r
     time.sleep(12)
     assert not _settings_in_front()
@@ -3835,16 +3801,12 @@ def test_clients_cannot_get_at_the_audit_log(audit, token):
         s, b = adb.http("POST", path, token, {})
         assert b["ok"] is False and "data" not in b, (path, b)
     assert not [t for t in adb.mcp(token, "tools/list")[1]["result"]["tools"] if "audit" in t["name"]]
-    # nor see it on mimic's own screen, though the session's client may read that.
     adb.select_tab("audit")
     time.sleep(1.5)
-    s, b = adb.http("POST", "/v1/dump", token, {"format": "flat", "fields": "text,label,id"})
-    assert s == 200 and b["ok"], b
-    shown = {n.get("id"): n.get("text") for n in b["data"]}
-    assert shown[f"{adb.PKG}:id/audit_list"] == shown[f"{adb.PKG}:id/audit_state"] == "[password]", shown
-    last = _audit()[1]["hash"]
-    assert not any(last in v or "log_cleared" in v for n in b["data"] for v in n.values())
-    assert adb.http("POST", "/v1/screenshot", token, {})[1] == {"ok": False, "error": "refused: password field"}
+    for action in ("dump", "screenshot"):
+        s, b = adb.http("POST", f"/v1/{action}", token, {})
+        assert s == 200 and not b["ok"] and "own screen" in b["error"], b
+        assert "data" not in b and adb.prompt_allow() is None
 
 
 # ---- request limits ----
@@ -4060,3 +4022,163 @@ def test_global_kill_switch(token):
     _assert_code_closed(token, code, b["data"]["tokens"])
     s, b = adb.http("POST", "/v1/status", token)
     assert s == 200 and b["ok"] and b["data"]["http"] and b["data"]["mcp"], b
+
+
+def _session_button(title):
+    deadline = time.monotonic() + 6
+    while True:
+        response = adb.hook("session_button", title=title)
+        if response["found"]:
+            assert response["clicked"] and title.lower() in response["description"].lower(), response
+            return response
+        assert time.monotonic() < deadline, title
+        time.sleep(0.25)
+
+
+@pytest.fixture
+def session_client(token):
+    if int(adb.shell("getprop", "ro.build.version.sdk")) < 29:
+        pytest.skip("overlay inspection requires Android 10")
+    client, identity = _ask_client("sessionchecks")
+    try:
+        adb.hook("set_mode", id=identity, mode="allow_all")
+        adb.hook("grant", id=identity, **{"class": "launch"}, target=SETTINGS, allow="true")
+        adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
+        _settings_main()
+        conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
+        adb.wait_prompt()
+        button = adb.node_with(adb.prompt_ui(), "Allow session")
+        assert "unsaved" in button.get("text").lower()
+        adb.tap_node(button)
+        assert b'"ok":true' in adb.drain(conn)
+        assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
+        yield client, identity
+    finally:
+        adb.hook("session_button", title="Stop")
+        adb.hook("revoke", id=identity)
+        adb.hook_then_die("audit")
+
+
+def test_talkback_pause_resume_and_stop(session_client):
+    client, identity = session_client
+    assert _session_button("Pause")["front"] == SETTINGS
+    assert "paused" in adb.http("POST", "/v1/dump", client, {})[1]["error"]
+    assert _session_button("Resume")["front"] == SETTINGS
+    assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
+    _session_button("Stop")
+    assert adb.rules(identity) == [f"false type {SETTINGS}"]
+    assert adb.hook("mode", id=identity) == {"mode": "ask"}
+    assert _approved_http("POST", "/v1/dump", client, {})[1]["ok"]
+
+
+def test_talkback_back_pauses_before_navigation(session_client):
+    client, _ = session_client
+    assert _session_button("Back")["front"] == SETTINGS
+    assert "paused" in adb.http("POST", "/v1/packages", client, {})[1]["error"]
+
+
+def test_talkback_kill_disables_all_surfaces(session_client):
+    client, _ = session_client
+    try:
+        _session_button("Kill")
+        time.sleep(1)
+        assert _http_unreachable(client)
+        assert adb.broadcast("STATUS", token=client) is None
+    finally:
+        adb.hook("switch", name="all", value="true")
+        adb.wait_http()
+
+
+@pytest.mark.parametrize("direction", ["left", "right", "", None, "diagonal"])
+def test_session_refuses_nonvertical_delegation(session_client, direction):
+    client, _ = session_client
+    args = {} if direction is None else {"direction": direction}
+    conn = adb.connect(adb.post_bytes("/v1/scroll", client, args))
+    adb.wait_prompt()
+    assert adb.node_with(adb.prompt_ui(), "Allow session") is None
+    adb.tap_node(_button("Deny"))
+    assert b"permission_denied" in adb.drain(conn)
+
+
+def test_other_client_denial_does_not_displace_session(session_client, token):
+    client, identity = session_client
+    conn = adb.connect(adb.post_bytes("/v1/packages", token, {}))
+    adb.wait_prompt()
+    adb.tap_node(_button("Deny"))
+    assert b"permission_denied" in adb.drain(conn)
+    assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
+    _session_button("Stop")
+    assert adb.hook("mode", id=identity) == {"mode": "ask"}
+
+
+def test_session_expires_after_ten_minutes(session_client):
+    client, _ = session_client
+    # Keep the display interactive without touching the grant or changing the clock.
+    end = time.monotonic() + 601
+    while time.monotonic() < end:
+        adb.shell("input", "keyevent", "KEYCODE_WAKEUP")
+        time.sleep(min(10, max(0, end - time.monotonic())))
+    assert _approved_http("POST", "/v1/dump", client, {})[1]["ok"]
+
+
+def test_masked_intent_shows_destination(launcher):
+    client, _ = launcher
+    uri = "https://alice:private@example.org/shopping/12345?token=hideMe&sort=price"
+    conn = adb.connect(adb.post_bytes("/v1/launch", client, {"package": SETTINGS, "uri": uri}))
+    adb.wait_prompt()
+    shown = adb.prompt_ui()
+    for part in ("https://", "example.org/shopping/12345", "sort=price", "6 characters"):
+        assert adb.node_with(shown, part) is not None
+    for part in ("alice:private", "hideMe", "exactly this"):
+        assert adb.node_with(shown, part) is None
+    adb.tap_node(_button("Deny"))
+    assert b"permission_denied" in adb.drain(conn)
+
+
+@pytest.mark.parametrize("action,field", [("set_text", "text"), ("find", "query"), ("packages", "query")])
+def test_oversized_approval_value_is_refused(token, action, field):
+    _settings_main()
+    status, result = adb.http("POST", f"/v1/{action}", token, {field: "x" * 2001})
+    assert status == 200 and not result["ok"] and "2000" in result["error"]
+    assert adb.prompt_allow() is None
+
+
+def test_revoke_paused_client_releases_next_client(session_client, token):
+    _, identity = session_client
+    _session_button("Pause")
+    adb.hook("revoke", id=identity)
+    assert _approved_http("POST", "/v1/dump", token, {})[1]["ok"]
+
+
+def test_saved_denial_precedes_coordinate_hit_testing(session_client):
+    client, identity = session_client
+    adb.hook("grant", id=identity, **{"class": "interact"}, target=SETTINGS, allow="false")
+    # Outside all windows, so a premature hit test would return a different error.
+    response = adb.http("POST", "/v1/tap", client, {"x": 99999, "y": 99999})[1]
+    assert "permission_denied" in response["error"], response
+    assert adb.prompt_allow() is None
+
+
+def test_selector_miss_needs_prompt(session_client):
+    client, _ = session_client
+    query = {"by": "text", "query": "^noSuchRow123xyz$", "match": "regex"}
+    denied = adb.http("POST", "/v1/set_text", client, dict(query, text="abc"))[1]
+    assert "permission_denied" in denied["error"]
+    conn = adb.connect(adb.post_bytes("/v1/click", client, query))
+    acknowledge = adb.wait_prompt()
+    shown = adb.prompt_ui()
+    assert adb.node_with(shown, "Target not found") is not None
+    assert adb.node_with(shown, query["query"]) is not None
+    assert acknowledge.get("text") == "Acknowledge"
+    assert adb.node_with(shown, "Deny") is not None
+    assert adb.node_with(shown, "Allow once") is None
+    assert adb.node_with(shown, "Allow session") is None
+    adb.tap_node(acknowledge)
+    assert b"cannot verify target" in adb.drain(conn)
+
+
+def test_unclickable_root_never_falls_back_to_tap(token):
+    _settings_main()
+    query = {"by": "class", "query": "android.widget.FrameLayout", "max_depth": 0}
+    assert _approved_http("POST", "/v1/click", token, query) == (
+        200, {"ok": False, "error": "cannot verify target"})

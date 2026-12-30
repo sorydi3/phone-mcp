@@ -128,9 +128,7 @@ data class Palette(
         root.findViewById<TextView>(R.id.prompt_title)?.setTextColor(fg)
         root.findViewById<TextView>(R.id.prompt_text)?.setTextColor(accent)
         root.findViewById<TextView>(R.id.prompt_intent)?.setTextColor(fg)
-        for (id in PROMPT_RADIOS) {
-            root.findViewById<RadioButton>(id)?.let { styleRadio(it) }
-        }
+        root.findViewById<Button>(R.id.prompt_session)?.let { styleButton(it, primary = false) }
         root.findViewById<Button>(R.id.prompt_deny)?.let { styleButton(it, primary = false) }
         root.findViewById<Button>(R.id.prompt_allow)?.let { styleButton(it, primary = true) }
     }
@@ -141,7 +139,7 @@ data class Palette(
         private const val BORDER_DP = 1
         private const val BTN_PAD_H_DP = 16
         private const val BTN_PAD_V_DP = 10
-        private const val BTN_MIN_H_DP = 40
+        private const val BTN_MIN_H_DP = 48
         private const val BTN_COMPACT_H_DP = 10
         private const val BTN_COMPACT_V_DP = 6
         private const val BTN_COMPACT_MIN_H_DP = 34
@@ -168,7 +166,7 @@ data class Palette(
         )
         private val TAB_IDS =
             intArrayOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked, R.id.tab_audit)
-        private val PROMPT_RADIOS = intArrayOf(R.id.scope_once, R.id.scope_this_app, R.id.scope_all)
+
 
         fun of(ctx: Context): Palette {
             val night = ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK

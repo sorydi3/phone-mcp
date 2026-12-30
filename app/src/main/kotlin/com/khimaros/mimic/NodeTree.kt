@@ -331,6 +331,21 @@ object NodeTree {
     // that can be acted on -- the text of its descendants. a clickable row whose
     // name lives in child TextViews is the dominant android pattern, and without
     // this a screen of them reads as indistinguishable containers.
+    // AccessibilityNodeInfo equality compares the window and source node.
+    // Keep the label separately, since a recycled row may reuse that identity.
+    data class Control(
+        val node: AccessibilityNodeInfo, val target: AccessibilityNodeInfo,
+        val label: String, val text: String?, val description: String?, val targetDescription: String?,
+    ) {
+        fun details() = listOfNotNull(text, description, targetDescription).distinct().filter { it != label }
+    }
+
+    fun control(node: AccessibilityNodeInfo, target: AccessibilityNodeInfo = node): Control {
+        val mask = masks(target)
+        val label = labelOf(mask, target) ?: target.viewIdResourceName ?: target.className?.toString() ?: "unlabelled"
+        return Control(node, target, label, textOf(mask, node), descOf(mask, node), descOf(mask, target))
+    }
+
     private fun labelOf(masks: Masks, node: AccessibilityNodeInfo): String? =
         textOf(masks, node) ?: descOf(masks, node) ?: if (actionable(node)) inheritedLabel(masks, node) else null
 

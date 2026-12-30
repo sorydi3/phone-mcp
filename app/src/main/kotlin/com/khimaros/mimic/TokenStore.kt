@@ -213,6 +213,7 @@ object TokenStore {
     internal fun drop(ctx: Context, id: String): Boolean = Access.revoking {
         val found = list(ctx).any { it.id == id }
         Storage.take(ctx, { it.client == id }) { s -> s.copy(clients = s.clients.filterNot { it.id == id }, rules = s.rules - id) }
+        Sessions.revoked(id)
         found
     }
 
@@ -224,6 +225,7 @@ object TokenStore {
 
     internal fun beginClear(ctx: Context): () -> Unit {
         Access.revoking {
+            Sessions.kill()
             // the blocklist stays: it is not about clients.
             Storage.take(ctx, { true }) { it.copy(clients = emptyList(), rules = emptyMap()) }
         }

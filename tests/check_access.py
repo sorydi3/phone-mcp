@@ -32,6 +32,139 @@ def body(text, name):
     return m.group(0)
 
 
+class SessionTest(unittest.TestCase):
+    def test_scope_and_receipt(self):
+        if not (shutil.which("kotlinc") and shutil.which("java")):
+            if os.environ.get("CI"):
+                self.fail("CI requires kotlinc and java for session fixtures")
+            self.skipTest("requires kotlinc and java")
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = pathlib.Path(tmp) / "session.jar"
+            fixture = pathlib.Path(__file__).with_name("SessionPolicyTest.kt")
+            subprocess.run(["kotlinc", SRC / "Protocol.kt", SRC / "SessionPolicy.kt",
+                            SRC / "Sessions.kt", *sorted(fixture.with_name("session_stubs").glob("*.kt")), fixture,
+                            "-include-runtime", "-d", jar], check=True)
+            subprocess.run(["java", "-jar", jar], check=True)
+
+    def test_pause_stop_and_kill(self):
+        sessions = source("Sessions.kt")
+        self.assertIn("state.invalidate()", body(sessions, "invalidate"))
+        self.assertNotRegex(sessions, r"state\.(epoch|paused)\s*=(?!=)")
+        self.assertIn("Sessions.pause()", source("KeepAwake.kt"))
+        self.assertIn("Sessions.kill()", source("AppState.kt"))
+        self.assertIn("Sessions.invalidate()", body(source("Access.kt"), "trustChanged"))
+        self.assertIn("Permissions.beginStop(", body(sessions, "stop"))
+        self.assertIn("state.epoch === epoch", body(sessions, "save"))
+        self.assertIn("Sessions.checkExecution()", body(source("MimicService.kt"), "allowedRoots"))
+        self.assertIn("Sessions.checkExecution()", body(source("MimicService.kt"), "dispatchSync"))
+        self.assertNotIn("performGlobalAction", source("Sessions.kt"))
+
+    def test_delivery_after_capture_and_back_dispatch(self):
+        guarded = source("Commands.kt").split("fun runGuarded(", 1)[1]
+        for kind in ("READ", "SCREENSHOT", "PACKAGES"):
+            self.assertIn("ActionClass." + kind, guarded.split("val result = if (launch", 1)[1].split("permit.guardResponse")[0])
+        self.assertRegex(guarded, r"if \(!stillAllowed\(\)\) return@guarded fail.*\s+permit.guardResponse \{\s+permit.sessionCurrent\(\) && !Sessions.paused\(\) && Sessions.owns")
+        self.assertIn("Sessions.checkExecution()\n        return performGlobalAction(action)", body(source("MimicService.kt"), "globalNav"))
+
+    def test_talkback_controls_and_bounds(self):
+        controls = source("SessionControls.kt")
+        service = source("MimicService.kt")
+        for piece in ("controls.id", "badgeId", "TYPE_APPLICATION", "maxByOrNull { it.layer }"):
+            self.assertIn(piece, body(service, "appRoot"))
+        for piece in ("host.resumeSession()", "Sessions.pause()", "Sessions.stop(host, it.client)",
+                      "AppState.setAllSurfaces(host, false)", "front == displayed?.app", "GLOBAL_ACTION_BACK",
+                      "contentDescription", "getLocationOnScreen", "bounds?.contains(x, y)", "min left",
+                      "actions.addView(View(host)", "setBackgroundColor(0xff982433", "if (state != null) schedule(state)"):
+            self.assertIn(piece, controls)
+        self.assertIn("controls.covers(x1, y1)", body(service, "requireGesture"))
+        self.assertNotIn("heightPixels / 4", service)
+
+    def test_stop_and_client_isolation(self):
+        stop = body(source("Permissions.kt"), "beginStop")
+        self.assertIn("rules.filterNot { it.allow }", stop)
+        self.assertIn("Defaults.MODE_ASK", stop)
+        self.assertNotIn("Storage.offer", stop)
+        sessions = source("Sessions.kt")
+        self.assertNotIn("finish()", body(sessions, "pending"))
+        self.assertIn("it.client == id", body(sessions, "pending"))
+        self.assertIn("Permissions.beginStop(ctx.applicationContext, id)", body(sessions, "stop"))
+        commands = source("Commands.kt")
+        self.assertIn("scope?.client == record.id && target != scope.app", commands)
+        self.assertLess(commands.index("val command = {"), commands.index("Sessions.admit("))
+        self.assertIn("if (deniedRequest) it.denials++ else it.failures++", commands)
+
+    def test_prompt_inspection_keeps_service_bound(self):
+        from unittest.mock import patch
+        import adb
+        button = {"resource-id": f"{adb.PKG}:id/prompt_allow", "text": "Allow once",
+                  "bounds": "[20,30][80,90]"}
+        import base64
+        import json
+
+        def row(nodes):
+            return "Row: 0 snapshot=" + base64.b64encode(json.dumps({"nodes": nodes}).encode()).decode()
+
+        with patch.object(adb.subprocess, "run") as query:
+            query.return_value.stdout = row([button])
+            self.assertEqual(adb._center(adb.wait_prompt()), (50, 60))
+            query.assert_called_once_with(
+                ["adb", "shell", "content", "query", "--uri", f"content://{adb.PKG}.prompt"],
+                capture_output=True, text=True, check=True, timeout=5)
+            query.return_value.stdout = row([dict(button, text="Acknowledge")])
+            self.assertIsNotNone(adb.prompt_allow())
+            query.return_value.stdout = row([])
+            self.assertIsNone(adb.prompt_allow())
+            query.return_value.stdout = "No result found."
+            with self.assertRaises(AssertionError):
+                adb.prompt_ui()
+
+    def test_missing_target_and_cancelled_prompt(self):
+        ask = body(source("Commands.kt"), "ask")
+        self.assertIn("approval timed out or was cancelled", ask)
+        self.assertLess(ask.index("if (detail.unavailable)"), ask.index("val result = command()"))
+        self.assertIn("return preview.missingTarget()", source("Commands.kt"))
+        prompt = body(source("MimicService.kt"), "showPrompt")
+        self.assertIn("setText(R.string.prompt_acknowledge)", prompt)
+        self.assertIn("contentDescription = text", prompt)
+
+    def test_revoke_and_transient_foreground(self):
+        self.assertIn("Sessions.revoked(id)", body(source("TokenStore.kt"), "drop"))
+        revoked = body(source("Sessions.kt"), "revoked")
+        self.assertIn("current?.client == id", revoked)
+        self.assertLess(revoked.index("finish()"), revoked.index("state.stop()"))
+        controls = source("SessionControls.kt")
+        self.assertLess(controls.index("now - since < 180"), controls.index("Sessions.badge("))
+        worker = body(source("MimicService.kt"), "settledForeground")
+        self.assertIn('front != null && front != "com.android.systemui"', worker)
+        self.assertIn("forgetScreen()", worker)
+        self.assertIn("interruptPrompt()", body(source("MimicService.kt"), "disconnected"))
+
+    def test_preview_binding_and_generic_refusals(self):
+        commands = source("Commands.kt")
+        self.assertLess(commands.index("SessionPolicy.oversized"), commands.index("SessionPolicy.preview"))
+        self.assertIn('if (e.message == Blocklist.PASSWORD_ERROR) Blocklist.VERIFY_ERROR', commands)
+        self.assertIn("Sessions.expect(control)", commands)
+        service = source("MimicService.kt")
+        self.assertIn("return NodeTree.control(node)", body(service, "preflight"))
+        self.assertIn("expected.get() != NodeTree.control(node, target)", source("Sessions.kt"))
+        preflight = body(service, "preflight")
+        self.assertLess(preflight.index("check(promptTurn.isHeldByCurrentThread)"), preflight.index("firstMatch"))
+        self.assertIn("return NodeTree.control(node, target)", preflight)
+        self.assertIn("if (initial != Permissions.Decision.DENY && !selector && onScreen(cls))", commands)
+        click = body(service, "clickNode")
+        self.assertIn("clickable(node) != n", click)
+        self.assertIn("return n.performAction", click)
+        self.assertNotIn("tap(", click)
+        self.assertNotIn("while (", click)
+        for name in ("clickNode", "setNodeText"):
+            code = body(service, name)
+            self.assertLess(code.index("Sessions.verify(node, n)" if name == "clickNode" else "Sessions.verify(node)"), code.index("performAction"))
+        strings = (SRC.parents[3] / "res/values/strings.xml").read_text()
+        self.assertIn("Back may discard unsaved", strings)
+        self.assertNotIn("exactly this", strings)
+        self.assertIn("Reopen previous app", source("MainActivity.kt"))
+
+
 class DurableChangesTest(unittest.TestCase):
     def assertOrder(self, code, *steps):
         for step in steps:
@@ -346,12 +479,12 @@ class DurableChangesTest(unittest.TestCase):
         # an approval hangs on the token of its request, also when it is saved again later.
         self.assertRegex(rules, r"allow: Boolean, stands: \(\) -> Boolean,\n")  # no default to forget
         self.assertIn("offer(tokenId, rule, R.string.not_saved_allow, stands, change)", body(rules, "remember"))
-        self.assertIn("Permissions.remember(ctx, record.id, cls, t, outcome.allowed, stands)",
+        self.assertIn("Sessions.save(grant, receipt, epoch, stands)",
                       body(commands, "ask"))
         access = source("Access.kt")
         self.assertOrder(body(commands, "ask"), "val stands = permit.approvalStanding()", "service.promptPermission(",
-                         "Permissions.remember(")
-        self.assertOrder(access, "val snapshot = exclusive { Pair(epochs.clone(), trust) }", "snapshot.second === trust",
+                         "Sessions.save(")
+        self.assertOrder(access, "val snapshot = exclusive { Triple(epochs.clone(), trust, Sessions.epoch()) }", "snapshot.second === trust",
                          "fun approvalStanding()", "arrival.samePolicy() && valid()")
         self.assertOrder(body(access, "trustChanged"), "check(held())", "trust = Any()")
         self.assertIn("!arrival.retired() && surfaces.any { arrival.unchanged(it) } && client()", access)
@@ -370,23 +503,19 @@ class DurableChangesTest(unittest.TestCase):
         self.assertIn('if (kind != "surface") TokenStore.cancelPairing()', body(source("AppState.kt"), "record"))
         self.assertOrder(body(source("TokenStore.kt"), "mint"), "val epoch = pairingEpoch", "epoch === pairingEpoch",
                          "fits, stands", "if (kind == Defaults.KIND_PAIRED) Storage.enqueue(offer)")
-        # it is withdrawn if the request was revoked, or ran out, while its command ran, whichever way
-        # that is found out, before what is left of it is saved.
-        ask = body(commands, "ask")
-        after = ask.split("val result = command()", 1)[1]
-        self.assertOrder(after, "if (approval != null) try {", "permit.check()", "} catch (_: Access.Revoked) {",
-                         "return result", "} catch (e: Access.Revoked) {", "throw e", "} finally {",
-                         "Permissions.saveAnswer(ctx, it)")
-        for caught in ("} catch (_: Access.Revoked) {", "} catch (e: Access.Revoked) {"):
-            self.assertRegex(after.split(caught, 1)[1],
-                             r"\A\n\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n")
+        # No pending offer exists while the command runs. Recheck before publication.
+        self.assertOrder(body(commands, "ask"), "val result = command()", "result.ok && !result.late",
+                         "permit.check()\n                Sessions.save(", "service.endPromptTurn()")
+        save = body(source("Sessions.kt"), "save").split(".commit()", 1)[1]
+        self.assertOrder(save, "Access.exclusive {", "state.epoch === epoch", "current === receipt",
+                         "stands()", "!state.paused", "state.grant = grant")
         # by the token's end as it was when the request came in, and only until the clock counts anew.
         self.assertRegex(body(source("TokenStore.kt"), "standing"),
                          r"val era = WallClock\.era\(\)\n"
                          r"\s+return \{ WallClock\.isCurrent\(era\) && current\(ctx, record\) != null \}\n")
 
     def test_remembered_answer_is_saved_and_its_failure_is_told(self):
-        self.assertIn("Permissions.saveAnswer(", body(source("Commands.kt"), "ask"))
+        self.assertOrder(body(source("Sessions.kt"), "save"), ".commit()", "if (saved &&", "else forget()", "tellNotSaved()")
         answer = body(source("Permissions.kt"), "saveAnswer")
         self.assertOrder(answer, "Storage.give(ctx, answer.approval)", "Storage.save(ctx)",
                          "catch (_: Storage.NotSaved)", "tellNotSaved()")
@@ -405,7 +534,8 @@ class DurableChangesTest(unittest.TestCase):
         change = "mintLegacy|revoke|clear|setMode|renew|trustClock"
         self.assertNotRegex(ui, rf"\b(TokenStore|Permissions)\.({change})\(")
         calls = re.findall(r"(.*)\b(?:TokenStore|Permissions)\.begin[A-Z]\w*\(", ui)
-        self.assertEqual(len(calls), 7)
+        self.assertEqual(len(calls), 6)
+        self.assertNotIn("beginSetMode", ui)
         for before in calls:
             self.assertTrue(before.endswith("change({ "), before)
         self.assertOrder(body(ui, "change"), "val save = begin()", "SAVER.execute {", "save()")
@@ -446,7 +576,7 @@ class LaunchTargetTest(unittest.TestCase):
         self.assertEqual(self.text.count("resolveLaunch("), 2)  # the function and its call
         guarded = body(self.text, "runGuarded")
         self.assertIn("resolveLaunch(ctx, get)", guarded)
-        self.assertIn("(launch?.target ?: targetOf(cls)).also { entry.target = it; requireUnblocked(ctx, cls, it) }", guarded)
+        self.assertOrder(guarded, "(launch?.target ?: targetOf(cls)).also {", "entry.target = it", "requireUnblocked(ctx, cls, it)", "val initial = decide()", "initial != Permissions.Decision.DENY", "MimicService.instance?.preflight(target, action, get)")
         self.assertIn("start(ctx, launch, get)", guarded)
         self.assertEqual(self.text.count("startActivity("), 1)
         self.assertIn("val intent = launch.intent", body(self.text, "start"))
@@ -461,13 +591,12 @@ class LaunchTargetTest(unittest.TestCase):
         self.assertIn("asked(ctx, pkg, intent.setPackage(pkg))", resolve)
         self.assertIn("asked(ctx, found.packageName, intent.setComponent(found))", body(self.text, "resolveImplicit"))
 
-    def test_only_a_launcher_entry_starts_without_the_user_seeing_the_intent(self):
+    def test_launcher_entries_also_show_the_resolved_intent(self):
         resolve = body(self.text, "resolveLaunch")
-        # the two that do not go through asked(): what the app offers to launchers.
         self.assertOrder(resolve, "if (component in launcherEntries(ctx, component.packageName))",
-                         "Launch(component.packageName, launcherEntry(component))", "else asked(")
-        self.assertIn("launcherEntries(ctx, pkg).firstOrNull()?.let { Launch(pkg, launcherEntry(it)) }", resolve)
-        self.assertEqual(len(re.findall(r"\bLaunch\(", resolve + body(self.text, "resolveImplicit"))), 4)
+                         "asked(ctx, component.packageName, launcherEntry(component))", "else asked(")
+        self.assertIn("launcherEntries(ctx, pkg).firstOrNull()?.let { asked(ctx, pkg, launcherEntry(it)) }", resolve)
+        self.assertEqual(len(re.findall(r"\bLaunch\(", resolve + body(self.text, "resolveImplicit"))), 2)
         self.assertIn("Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)",
                       body(self.text, "launcherEntries"))
         # android's own prefers CATEGORY_INFO.
@@ -477,7 +606,7 @@ class LaunchTargetTest(unittest.TestCase):
         self.assertOrder(body(self.text, "asked"), "if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)",
                          "Launch(target, intent, shown = describe(intent))")
         # whatever the mode, the grants, or the approval switch say.
-        self.assertOrder(body(self.text, "runGuarded"), "AppState.requireApproval(ctx)", "Permissions.decision(",
+        self.assertOrder(body(self.text, "runGuarded"), "Permissions.decision(", "scope?.covers(",
                          "launch.shown != null",
                          "if (mustAsk && decided == Permissions.Decision.ALLOW) Permissions.Decision.ASK else decided")
         # all of it is shown, and the answer is not remembered.
@@ -486,10 +615,11 @@ class LaunchTargetTest(unittest.TestCase):
                      "require(text.length <= Defaults.INTENT_SHOWN_MAX)"):
             self.assertIn(part, describe)
         self.assertNotRegex(describe, r"take\(|substring|ellipsi")
-        self.assertIn("promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly)", body(self.text, "ask"))
+        self.assertIn("promptPermission(record.label, record.id, cls, target, shown, promptBy, permit, capOnly, detail)", body(self.text, "ask"))
         prompt = body(source("MimicService.kt"), "showPrompt")
-        self.assertIn("getString(R.string.prompt_intent_fmt, intent)", prompt)
-        self.assertRegex(prompt, r"capOnly \|\| intent != null \|\| .* -> Permissions\.Scope\.ONCE\n")
+        self.assertIn("getString(R.string.prompt_intent_fmt, SessionPolicy.maskIntent(it))", prompt)
+        self.assertIn("!capOnly && intent == null && preview?.eligible == true", prompt)
+        self.assertIn("shown == null && !capOnly && detail.eligible", body(self.text, "ask"))
 
     def test_chooser_is_refused(self):
         # what android would start is not among the matches, so there is no intent to start.
@@ -521,7 +651,7 @@ class BlocklistTest(unittest.TestCase):
         commands = source("Commands.kt")
         # it is outside what depends on approval, the mode, or the grants.
         self.assertOrder(body(commands, "runGuarded"), "requireUnblocked(ctx, cls, it)",
-                         "AppState.requireApproval(ctx)", "Permissions.decision(")
+                         "Permissions.decision(", "scope?.covers(")
         # the very name that prompts and errors have in them, and then the screen.
         self.assertOrder(body(commands, "requireUnblocked"),
                          "if (Blocklist.blocks(ctx, target)) throw Blocklist.Refused(Blocklist.ERROR)",
@@ -552,7 +682,7 @@ class BlocklistTest(unittest.TestCase):
         for name, check, act in (
             ("swipe", "requireSteady(app, x1, y1, x2, y2, press = true, meanwhile)", "dispatchSync("),
             ("dragHold", "requireSteady(app, x1, y1, x2, y2, press = false)", "dispatchSync("),
-            ("globalNav", "requireAllowed(app)", "performGlobalAction("),
+            ("globalNav", "requireTouchable(app)", "performGlobalAction("),
             ("clickNode", "requireClick(app, n)", "n.performAction("),
             ("setNodeText", "requireTouchable(app)", "node.performAction("),
             ("activeRoot", "requireAllowed(app)", "appRoot()"),
@@ -587,7 +717,8 @@ class BlocklistTest(unittest.TestCase):
                          r"\s+val end = endOf\(lasts \+ Defaults\.SCROLL_HOLD_MS, endBy\)\n\s+val moved = dispatchSync\(")
         self.assertRegex(body(service, "withScreen"), r"if \(!screen\.tryLock\(.*\)\)\n\s+throw .*\n\s+try \{\n\s+return block\(\)\n"
                                                       r"\s+\} finally \{\n\s+screen\.unlock\(\)\n")
-        self.assertEqual(service.count("screen.unlock()"), 2)  # there, and in promptPermission
+        self.assertEqual(service.count("screen.unlock()"), 3)  # withScreen, promptPermission, attachControls
+        self.assertOrder(body(service, "attachControls"), "screen.tryLock()", "!gestureUnended()", "attach()", "screen.unlock()")
         # after all other checks, the app in front and the windows are looked at once more.
         self.assertOrder(body(service, "requireSteady"), "check(screen.isHeldByCurrentThread)",
                          "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)",
@@ -599,7 +730,7 @@ class BlocklistTest(unittest.TestCase):
         self.assertOrder(body(service, "promptPermission"), "check(promptTurn.isHeldByCurrentThread)",
                          "screen.tryLock(", "if (gestureUnended() ||", "promptsUp.incrementAndGet()", "screen.unlock()",
                          "showPrompt(",
-                         "mainHandler.post { removePrompt(); promptsUp.decrementAndGet() }")
+                         "mainHandler.post { removePrompt(); promptsUp.decrementAndGet(); controls.refresh() }")
         self.assertEqual(len(re.findall(r"promptsUp\.\w+AndGet\(", service)), 2)
         self.assertIn("removeViewImmediate(", body(service, "removePrompt"))
         self.assertIn("!promptUp() &&", body(service, "awaitPromptGone"))
@@ -686,7 +817,7 @@ class BlocklistTest(unittest.TestCase):
         service = source("MimicService.kt")
         # a prompt counts as up before it is in front, so the check comes after the look.
         self.assertOrder(body(service, "front"), "val root = appRoot()",
-                         "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)", "!isPrompt(root)) return name")
+                         "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)", "!isPrompt(root)", 'name != "com.android.systemui"', "return name")
         self.assertOrder(body(service, "activeRoot"), "val root = appRoot()",
                          "if (app == packageName && (promptUp() || isPrompt(root))) throw", "return root")
         self.assertIn("if (app == packageName && (promptUp() || !activity)) throw", body(service, "allowedRoots"))
@@ -698,8 +829,8 @@ class BlocklistTest(unittest.TestCase):
                          "            entry.log(AuditLog.NOT_ASKED)\n"
                          "            return fail(Blocklist.BUSY_ERROR)\n        }\n"
                          "        try {", "service.promptPermission(",
-                         "service.awaitPromptGone()", "val inTime = permit.commit {", "val result = command()", "} finally {",
-                         "service.endPromptTurn()", "approval?.let { Permissions.saveAnswer(")
+                         "service.awaitPromptGone()", "val inTime = permit.commit {", "val result = command()", "Sessions.save(", "} finally {",
+                         "service.endPromptTurn()")
         self.assertEqual(source("Commands.kt").count("PromptTurn("), 2)
 
     def test_bound_to_the_app_that_was_authorized(self):
@@ -714,9 +845,13 @@ class BlocklistTest(unittest.TestCase):
         calls = re.findall(r"\bservice\.(\w+)\((\w*)", commands)
         self.assertGreater(len(calls), 12)
         for name, first in calls:
-            if name not in ("promptPermission", "awaitPromptGone", "foregroundPackage", "takePromptTurn", "endPromptTurn"):
+            if name == "preflight":
+                self.assertEqual(first, "target")
+            elif name not in ("settledForeground", "refreshControls", "promptPermission", "awaitPromptGone", "foregroundPackage", "takePromptTurn", "endPromptTurn"):
                 self.assertEqual(first, "app", name)
         self.assertEqual(commands.count("foregroundPackage()"), body(commands, "waitForeground").count("foregroundPackage()"))
+        self.assertEqual(commands.count("settledForeground()"), 2)
+        self.assertIn("foreground != target) Sessions.pause()", body(commands, "runGuarded"))
         # each poll and each step of a long command asks again.
         for name in ("waitFor", "scrollFor", "awaitChange"):
             code = commands.split(f"fun {name}(", 1)[1].split("\n    }\n", 1)[0]
@@ -781,7 +916,7 @@ class KeepAwakeTest(unittest.TestCase):
         self.assertIn("KeepAwake.windowLost(this@MimicService)", service)
         self.assertIn("KeepAwake.windowAttached(this@MimicService, badgeId)", service)
         self.assertIn("if (KeepAwake.windowFailed) R.string.awake_failed", source("MainActivity.kt"))
-        self.assertOrder(body(source("Commands.kt"), "runGuarded"), "KeepAwake.unlocked()",
+        self.assertOrder(body(source("Commands.kt"), "runGuarded").split("val decide = {")[1], "KeepAwake.unlocked()",
                          "permit.commit {", "KeepAwake.barrier(cls, unlocked)")
         self.assertOrder(body(awake, "event"), 'setOf("start", "stop_finished", "stop_expired")',
                          'post("routine", counts)', "60_000L", "post(reason)")
@@ -809,7 +944,7 @@ class KeepAwakeTest(unittest.TestCase):
         self.assertNotRegex(show, r"setOnClick|record|token|target|packageName")
         self.assertIn("removeViewImmediate", body(service, "hideBadge"))
         self.assertIn("it.id == badgeId", body(service, "appWindows"))
-        self.assertIn("rootInActiveWindow?.takeUnless", body(service, "appRoot"))
+        self.assertIn("active.windowId != badgeId", body(service, "appRoot"))
         for name in ("allowedRoots", "requireGesture", "requireSteady", "awaitPromptGone", "requireCapturable"):
             self.assertIn("appWindows()", body(service, name))
         manifest = (SRC.parents[3] / "AndroidManifest.xml").read_text()
@@ -821,12 +956,11 @@ class KeepAwakeTest(unittest.TestCase):
         self.assertIn('KeepAwake.clear("kill")', body(source("AppState.kt"), "set"))
         self.assertIn("KeepAwake.disconnect(this)", body(source("MimicService.kt"), "disconnected"))
         self.assertOrder(body(source("Commands.kt"), "runGuarded"), "barrier = KeepAwake.barrier(cls, unlocked)",
-                         "capOnly = barrier != null && decided == Permissions.Decision.ALLOW", "val mustAsk = capOnly ||")
-        self.assertOrder(body(source("Commands.kt"), "ask"), "if (capOnly || outcome.scope == Permissions.Scope.ONCE)",
-                         "null\n                } else {\n                    val t =", "Permissions.remember(")
+                         "capOnly = barrier != null", "val mustAsk = capOnly ||")
+        self.assertIn("!capOnly && detail.eligible", body(source("Commands.kt"), "ask"))
         prompt = body(source("MimicService.kt"), "showPrompt")
         self.assertIn("if (capOnly) R.string.prompt_cap", prompt)
-        self.assertIn("if (capOnly || intent != null) scopeGroup.visibility = View.GONE", prompt)
+        self.assertIn("if (!capOnly && intent == null && preview?.eligible == true) View.VISIBLE else View.GONE", prompt)
         self.assertIn("level * 100 <= scale * 15", source("KeepAwake.kt"))
         self.assertIn("!permit.valid()", body(source("KeepAwake.kt"), "begin"))
         self.assertNotIn("setKeepAwake", source("Commands.kt"))
@@ -1078,14 +1212,14 @@ class AuditTest(unittest.TestCase):
         commands = source("Commands.kt")
         # what is logged takes a while, so the decision is made again after it.
         guarded = commands.split("fun runGuarded(", 1)[1].split("\n    }\n", 1)[0]
-        self.assertOrder(guarded, "permit.commit {", "return follow(decide()) {",
+        self.assertOrder(guarded, "permit.commit {", "return follow(initial) {",
                          "if (entry.log(AuditLog.ALLOWED)) follow(decide(), admitted) else fail(AuditLog.ERROR)",
                          "catch (e: Access.Revoked)", "entry.log(AuditLog.REVOKED)", "throw e")
         # writing may take until it is too late, so the clock is looked at right before each
         # command starts, whichever it is.
         self.assertRegex(guarded, r"val inTime = \{ start: \(\) -> Result ->\n\s+if \(SystemClock\.uptimeMillis\(\) < endBy\) \{\n"
                                   r"\s+start\(\)\.also \{ if \(it\.late\) entry\.expired\(\) \}\n\s+\} else \{\n\s+entry\.expired\(\)\n\s+fail\(LATE_ERROR\)\n")
-        self.assertOrder(guarded, "val command = {", "KeepAwake.begin(", "val result = if (launch != null) start(", "finally {", "KeepAwake.finish(ticket, success)")
+        self.assertOrder(guarded, "val command = {", "KeepAwake.begin(", "Sessions.guarded(stillAllowed)", "if (launch != null) start(", "finally {", "KeepAwake.finish(ticket, succeeded)")
         self.assertIn("val admitted = { inTime(command) }\n", guarded)
         self.assertIn("return inTime { run(ctx, action, get).also {", guarded)
         # what is no command does not run, and is on record.
@@ -1100,35 +1234,17 @@ class AuditTest(unittest.TestCase):
         # refusals are logged too, and do not depend on it.
         for outcome in ("EXEMPT", "INVALID", "DENIED", "REVOKED", "NO_ANSWER", "NOT_ASKED"):
             self.assertRegex(commands, rf"\n\s+entry\.log\(AuditLog\.{outcome}\)\n", outcome)
-        self.assertEqual(commands.count("entry.refused(e)"), 3)
+        self.assertEqual(commands.count("entry.refused(e)"), 4)
 
     def test_approval_that_is_too_late_is_not_remembered(self):
         # the commit looks at the clock, and the command may still find that a gesture does not fit.
         ask = body(source("Commands.kt"), "ask")
-        self.assertRegex(ask, r"val inTime = permit\.commit \{\n"
-                              r"\s+\(SystemClock\.uptimeMillis\(\) < endBy\)\.also \{ if \(it\) approval = remember\(\) \}\n\s+\}\n"
-                              r"\s+if \(!inTime\) \{\n\s+entry\.expired\(\)\n\s+return fail\(LATE_ERROR\)\n\s+\}\n"
-                              r"\s+val result = command\(\)\n\s+if \(result\.late\) \{\n"
-                              r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n"
-                              r"\s+entry\.expired\(\)\n\s+\}\n"
-                              # matched whole to the end of ask: what is left is only looked at again for
-                              # a revoked request, and nothing but the last line saves it.
-                              r"\s+if \(approval != null\) try \{\n\s+permit\.check\(\)\n"
-                              r"\s+\} catch \(_: Access\.Revoked\) \{\n"
-                              r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n\s+\}\n"
-                              r"\s+return result\n"
-                              r"\s+\} catch \(e: Access\.Revoked\) \{\n"
-                              r"\s+approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n\s+throw e\n"
-                              r"\s+\} finally \{\n\s+service\.endPromptTurn\(\)\n"
-                              r"\s+approval\?\.let \{ Permissions\.saveAnswer\(ctx, it\) \}\n\s+\}\n\Z")
-        self.assertEqual(ask.count("SystemClock."), 1)
-        # it is set once, in the commit, and every other assignment drops it, after withdrawing it.
-        self.assertIn("var approval: Permissions.Answer? = null\n", ask)
-        self.assertEqual(len(re.findall(r"\bapproval = ", ask)), 4)
-        self.assertEqual(ask.count("approval = remember()"), 1)
-        self.assertEqual(len(re.findall(r"approval\?\.let \{ Permissions\.withdraw\(it\) \}\n\s+approval = null\n", ask)), 3)
-        # the denial's save, and the one above.
-        self.assertEqual(ask.count("Permissions.saveAnswer("), 2)
+        self.assertOrder(ask[ask.index("val inTime = permit.commit {"):], "val inTime = permit.commit {", "!stands()", "!permit.sessionCurrent()",
+                         "SystemClock.uptimeMillis() < endBy", "if (!inTime)", "entry.expired()",
+                         "return fail(LATE_ERROR)", "val result = command()", "if (result.late) entry.expired()",
+                         "if (result.ok && !result.late && grant != null)", "permit.check()\n                Sessions.save(")
+        self.assertEqual(ask.count("Sessions.save("), 1)
+        self.assertNotIn("Permissions.remember(", ask)
         # what is withdrawn is neither saved later nor listed as failed.
         self.assertIn("answer.approval?.let { Storage.withdraw(it) }", body(source("Permissions.kt"), "withdraw"))
         withdraw = body(source("Storage.kt"), "withdraw")
@@ -1195,11 +1311,11 @@ class AuditTest(unittest.TestCase):
         for path in SRC.glob("*.kt"):
             self.assertNotIn("newCachedThreadPool", source(path.name), path.name)
 
-    def test_remembered_denial_does_not_wait_for_the_log(self):
-        # in force and saved first: the wait may take seconds, and the request be revoked in it.
+    def test_denial_never_creates_a_grant(self):
         ask = body(source("Commands.kt"), "ask")
         denial = ask.split("if (!outcome.allowed) {\n", 1)[1].split("\n            }\n", 1)[0]
-        self.assertOrder(denial, "permit.commit { remember() }?.let { Permissions.saveAnswer(ctx, it) }",
+        self.assertNotIn("Sessions.save(", denial)
+        self.assertOrder(denial,
                          "entry.log(AuditLog.USER_DENIED, outcome.scope)", "return denied(ctx, cls, target)")
         # and nothing else waits between the answer and that.
         between = ask.split("if (outcome == null) {", 1)[1].split("if (!outcome.allowed) {", 1)[0].split("}\n", 1)[1]
@@ -1732,11 +1848,11 @@ class TokenLifecycleTest(unittest.TestCase):
         # nor does anything on the way make another one, or go by another record.
         for name in ("Commands.kt", "Mcp.kt"):
             self.assertNotRegex(source(name), r"forClient\(|TokenStore\.find\(", name)
-        self.assertEqual(source("Commands.kt").count("TokenStore.current(ctx, record)"), 1)
+        self.assertEqual(source("Commands.kt").count("TokenStore.current(ctx, record)"), 3)
         # both what an approval does and the answer go through commits of that permit.
         access = source("Access.kt")
         self.assertIn("if (!valid()) throw Revoked()", access)
-        self.assertIn("commit { delivering.add(delivery) }", access)
+        self.assertIn("commit {\n                if (responseAllowed?.invoke() == false) throw Revoked()\n                delivering.add(delivery)\n            }", access)
 
     def test_only_the_user_renews_and_only_once_it_is_saved(self):
         renew = body(source("TokenStore.kt"), "beginRenew")

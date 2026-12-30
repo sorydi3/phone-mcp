@@ -77,19 +77,19 @@
     <string name="boot">restart surfaces on boot</string>
 
     <string name="sw_master">enable Phone MCP (all surfaces)</string>
-    <string name="approval">enable fine-grained permissions</string>
+    <string name="approval">Session approvals required</string>
     <string name="overlay_state">draw over apps: %1$s</string>
     <string name="overlay_perm">grant draw over apps</string>
     <string name="prompt_title">Phone MCP: allow this action?</string>
     <string name="prompt_cap">15-minute limit reached. Allow %1$s (%2$s) to %3$s %4$s this once and keep the screen on?</string>
     <string name="awake_failed">Keep screen on unavailable. Android could not show the badge.</string>
     <string name="prompt_fmt">%1$s (%2$s) wants to %3$s %4$s.</string>
-    <string name="scope_once">just this once</string>
-    <string name="scope_this_app">remember for this app</string>
-    <string name="scope_all">remember for all apps</string>
-    <string name="prompt_intent_fmt">this time only, with exactly this:\n\n%1$s</string>
-    <string name="prompt_allow">allow</string>
-    <string name="prompt_deny">deny</string>
+    <string name="prompt_session">Allow session · 10 minutes\nThis client and app only · read, scroll up or down and Back\nBack may discard unsaved form changes.</string>
+    <string name="prompt_intent_fmt">One launch only. Possible secrets may be hidden.\n\n%1$s</string>
+    <string name="prompt_unavailable">Phone MCP: request unavailable</string>
+    <string name="prompt_acknowledge">Acknowledge</string>
+    <string name="prompt_allow">Allow once</string>
+    <string name="prompt_deny">Deny</string>
     <string name="prompt_allow_desc">Phone MCP allow action</string>
     <string name="prompt_deny_desc">Phone MCP deny action</string>
 
@@ -102,8 +102,8 @@
     <string name="unblock">unblock</string>
     <string name="unblock_desc">unblock %1$s</string>
     <string name="unblock_title">unblock %1$s?</string>
-    <string name="unblock_warning">clients will be able to use this app, as far as their mode and grants allow. a client set to allow_all, or with a grant for all apps, can do so without asking.</string>
-    <string name="unblock_seeded_warning">warning: this app is blocked by default because it holds money, passwords, or login codes. clients will be able to read and control it, as far as their mode and grants allow. a client set to allow_all, or with a grant for all apps, can do so without asking.</string>
+    <string name="unblock_warning">Clients can ask to use this app.</string>
+    <string name="unblock_seeded_warning">warning: this app is blocked by default because it holds money, passwords, or login codes. Clients can ask to read and control it.</string>
     <string name="keep_blocked">keep blocked</string>
     <string name="not_saved_unblock">not saved: %1$s is still blocked.</string>
 

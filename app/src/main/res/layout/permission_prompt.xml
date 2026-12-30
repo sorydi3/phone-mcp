@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- a full-screen scrim with a centered oled card; shown as an accessibility overlay
      over the foreground app to ask for an action's authorization. -->
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/scrim"
@@ -11,7 +11,7 @@
         android:id="@+id/prompt_card"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="center"
+        android:gravity="center_horizontal"
         android:orientation="vertical"
         android:background="@drawable/bg_card"
         android:padding="16dp">
@@ -34,79 +34,39 @@
             android:textSize="16sp"
             android:paddingBottom="16dp" />
 
-        <!-- the whole intent of a launch, if it is more than an app's launcher entry. the
-             weight only makes it give way, and scroll, so that the buttons stay on screen. -->
-        <ScrollView
-            android:id="@+id/prompt_intent_box"
+        <TextView
+            android:id="@+id/prompt_intent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:fadeScrollbars="false"
-            android:visibility="gone">
+            android:textColor="@color/fg"
+            android:textSize="16sp" />
 
-            <TextView
-                android:id="@+id/prompt_intent"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:textColor="@color/fg"
-                android:textSize="14sp"
-                android:typeface="monospace" />
-
-        </ScrollView>
-
-        <RadioGroup
-            android:id="@+id/prompt_scope"
+        <Button
+            android:id="@+id/prompt_allow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical">
+            android:minHeight="48dp"
+            android:filterTouchesWhenObscured="true"
+            android:text="@string/prompt_allow"
+            android:contentDescription="@string/prompt_allow" />
 
-            <RadioButton
-                android:id="@+id/scope_once"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/scope_once"
-                android:textColor="@color/fg" />
-
-            <RadioButton
-                android:id="@+id/scope_this_app"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/scope_this_app"
-                android:textColor="@color/fg"
-                android:checked="true" />
-
-            <RadioButton
-                android:id="@+id/scope_all"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/scope_all"
-                android:textColor="@color/fg" />
-
-        </RadioGroup>
-
-        <LinearLayout
+        <Button
+            android:id="@+id/prompt_session"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="end"
-            android:paddingTop="16dp">
+            android:minHeight="48dp"
+            android:filterTouchesWhenObscured="true"
+            android:text="@string/prompt_session"
+            android:contentDescription="@string/prompt_session" />
 
-            <Button
-                android:id="@+id/prompt_deny"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/prompt_deny"
-                android:contentDescription="@string/prompt_deny_desc" />
-
-            <Button
-                android:id="@+id/prompt_allow"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/prompt_allow"
-                android:contentDescription="@string/prompt_allow_desc"
-                android:layout_marginStart="10dp" />
-
-        </LinearLayout>
+        <Button
+            android:id="@+id/prompt_deny"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:filterTouchesWhenObscured="true"
+            android:text="@string/prompt_deny"
+            android:contentDescription="@string/prompt_deny" />
 
     </LinearLayout>
-</FrameLayout>
+</ScrollView>

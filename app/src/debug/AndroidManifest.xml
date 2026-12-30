@@ -7,6 +7,11 @@
              any app it was granted to (it is a development permission, so `pm grant`
              can). whoever holds it can drive these hooks, so do not leave a debug
              build on a device that matters. -->
+        <provider
+            android:name=".PromptProvider"
+            android:authorities="${applicationId}.prompt"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
         <receiver
             android:name=".TestHooks"
             android:exported="true"

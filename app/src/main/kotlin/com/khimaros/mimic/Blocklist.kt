@@ -15,6 +15,9 @@ import org.json.JSONObject
 object Blocklist {
     // all a client hears: not which app, nor whether it is installed.
     const val ERROR = "blocked"
+    const val PAUSED_ERROR = "paused or approval expired"
+    const val VERIFY_ERROR = "cannot verify target"
+    const val CHANGED_ERROR = "Control changed since approval"
     const val PASSWORD_ERROR = "refused: password field"
     const val OWN_ERROR = "refused: only the user can operate Phone MCP's own screen"
     const val UNKNOWN_ERROR = "cannot tell which apps are on screen; try again"

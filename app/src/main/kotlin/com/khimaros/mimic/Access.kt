@@ -62,12 +62,14 @@ object Access {
     internal fun trustChanged() {
         check(held())
         trust = Any()
+        Sessions.invalidate()
     }
 
     // run a surface's state change; block says whether anything changed.
     fun switch(surface: Surface, block: () -> Boolean) = revoking {
         if (block()) {
             epochs[surface.ordinal]++
+            Sessions.invalidate()
             TokenStore.cancelPairing()
         }
     }
@@ -89,8 +91,10 @@ object Access {
     // as the request (or its connection) comes in, so time spent queued counts.
     // reachable is asked outside the lock: is the address it came in on still allowed.
     class Arrival(private val generation: Generation = Generation(), private val reachable: () -> Boolean = { true }) {
-        private val snapshot = exclusive { Pair(epochs.clone(), trust) }
+        private val snapshot = exclusive { Triple(epochs.clone(), trust, Sessions.epoch()) }
         private val seen = snapshot.first
+        private val session = snapshot.third
+        fun sessionCurrent() = session === Sessions.epoch()
 
         internal fun samePolicy(): Boolean = snapshot.second === trust
 
@@ -151,6 +155,8 @@ object Access {
             block()
         }
 
+        internal fun sessionCurrent() = arrival.sessionCurrent()
+
         fun check() = commit { }
 
         // run a blocking wait, without the lock. revocation interrupts it. its outcome
@@ -174,9 +180,19 @@ object Access {
         // calls cancel, on its own thread, before it returns; cancel must not block, and
         // should make send fail. bytes send has already handed to the transport cannot
         // be recalled.
+        private var responseAllowed: (() -> Boolean)? = null
+
+        internal fun guardResponse(check: () -> Boolean) = commit {
+            val earlier = responseAllowed
+            responseAllowed = { earlier?.invoke() != false && check() }
+        }
+
         fun deliver(cancel: () -> Unit, send: () -> Unit) {
             val delivery = Delivery(this, cancel)
-            commit { delivering.add(delivery) }
+            commit {
+                if (responseAllowed?.invoke() == false) throw Revoked()
+                delivering.add(delivery)
+            }
             try {
                 send()
             } finally {

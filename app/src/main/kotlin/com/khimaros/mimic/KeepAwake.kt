@@ -32,6 +32,7 @@ internal object KeepAwake {
     @Volatile private var keyguard: KeyguardManager? = null
 
     // Sample Android outside Access, then check screen broadcasts under the lock.
+    fun interactive() = screenOn && service != null
     fun unlocked() = keyguard?.isKeyguardLocked == false
     private lateinit var app: Context
     private lateinit var lease: AwakeLease<Access.Permit>
@@ -44,9 +45,13 @@ internal object KeepAwake {
             Access.exclusive {
                 if (intent.action == Intent.ACTION_SCREEN_OFF) {
                     screenOn = false
+                    Sessions.pause()
+                    service?.refreshControls()
                     clear("screen_off")
-                } else if (intent.action == Intent.ACTION_SCREEN_ON) screenOn = true
-                else {
+                } else if (intent.action == Intent.ACTION_SCREEN_ON || intent.action == Intent.ACTION_USER_PRESENT) {
+                    screenOn = true
+                    service?.refreshControls()
+                } else {
                     val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
                     val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
                     val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
@@ -85,6 +90,7 @@ internal object KeepAwake {
             val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED).apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)

@@ -291,10 +291,10 @@ object Defaults {
     // authorization: per-token mode and how long a request waits for an approval
     // prompt before giving up (kept under the intents broadcast window so `am`
     // does not anr; longer for the localhost surfaces a client holds open).
-    const val MODE_ASK = "ask"             // prompt on unknown (class, app)
-    const val MODE_ALLOW_ALL = "allow_all" // allow unknown pairs, subject to intent and cap prompts
+    const val MODE_ASK = "ask"             // ask unless covered by a live session
+    const val MODE_ALLOW_ALL = "allow_all" // legacy value, cannot bypass session approval
     // After 15 minutes of continuous keep-awake use, the next eligible interactive
-    // action requires phone approval even under `allow_all` or with approvals off.
+    // action requires fresh approval even during a session.
     // The cap survives restart. A cap-only answer applies once and saves no rule.
     // HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
     // Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
