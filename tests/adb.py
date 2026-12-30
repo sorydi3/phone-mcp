@@ -132,8 +132,11 @@ def forward():
 
 # ---- ui automation ----
 
-def ui():
-    shell("uiautomator", "dump", "/sdcard/mimic_e2e.xml")
+def ui(*, require_fresh=False):
+    result = shell("uiautomator", "dump", "/sdcard/mimic_e2e.xml")
+    if require_fresh:
+        # A failed dump can leave the preceding screen on disk.
+        assert "dumped to:" in result, ("no fresh hierarchy, labels unavailable", result)
     return ET.fromstring(adb("shell", "cat", "/sdcard/mimic_e2e.xml").stdout)
 
 

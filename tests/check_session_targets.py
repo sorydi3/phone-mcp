@@ -13,7 +13,8 @@ def hierarchy(*rows):
     for title, top, bottom in rows:
         row = ET.SubElement(root, "node", package=smoke.SETTINGS, clickable="true", enabled="true",
                             bounds=f"[0,{top}][1080,{bottom}]")
-        ET.SubElement(row, "node", text=title)
+        ET.SubElement(row, "node", text=title, package=smoke.SETTINGS, enabled="true",
+                      bounds=f"[40,{top}][800,{bottom}]")
     return root
 
 
@@ -21,6 +22,7 @@ def hierarchy(*rows):
 # interactive labels split back into UIAutomator title children.
 CONNECTED = hierarchy(("Pair new device", 598, 753), ("See all", 888, 1043),
                       ("Connection preferences", 1043, 1249))
+NAME = hierarchy(("Device name", 600, 800))
 HOME = hierarchy(("Storage", 2040, 2260))
 
 
@@ -66,10 +68,55 @@ class SessionTargets(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unstable"):
             smoke._prepare_bottom(1080, 2400)
 
+    def test_missing_then_scroll_and_settle(self):
+        moved = hierarchy(("Device name", 710, 910))
+        smoke.adb.ui.side_effect = [hierarchy(), HOME, HOME, moved, NAME, NAME,
+                                    editor("sdk"), editor("s dk")]
+        smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
+        swipes = smoke._probe_space("token")[3]
+        self.assertEqual(swipes, [("input", "swipe", "540", "1800", "540", "800", "500")])
+        self.assertEqual(smoke.adb.shell.call_args_list[1].args, swipes[0])
+        smoke.adb.shell.assert_any_call("input", "tap", "420", "700")
+
+    def test_missing_name_bounded_before_approval(self):
+        smoke.adb.ui.return_value = HOME
+        with self.assertRaisesRegex(AssertionError, "missing Device name.*Storage"):
+            smoke.test_session_keyboard_and_user_controls(("client", "id"), "token")
+        self.assertEqual(smoke.adb.ui.call_count, 8)
+        smoke._start_session.assert_not_called()
+
+    def test_failed_dump_never_reads_stale_xml(self):
+        with patch.object(adb, "shell", return_value="ERROR: could not get idle state"), patch.object(adb, "adb") as read:
+            with self.assertRaisesRegex(AssertionError, "no fresh hierarchy"):
+                adb.ui(require_fresh=True)
+            read.assert_not_called()
+
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_session_nodes")
+    @patch.object(smoke, "_user_tap")
+    def test_keyboard_session(self, tap, nodes, sleep):
+        smoke.adb.ui.side_effect = [HOME, HOME, NAME, NAME, editor("a b"), editor("a  b")]
+        smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
+        smoke._start_session.side_effect = lambda *args: args[-1]()
+        row = [dict(text="Device name", bounds=[40, 600, 800, 800])]
+        field = dict(editor("a b").attrib, bounds=[30, 400, 900, 560])
+        nodes.side_effect = [row, row, [field], [field], [field], [field], [dict(field, text="a  b")]]
+        pill = dict(front=smoke.SETTINGS, description=" · Active · ", bottom=300)
+        pause = dict(bottom=500)
+        stop = dict(bottom=600)
+        smoke._session_button.side_effect = [pill, pause, pause, dict(status="Paused"), stop]
+        smoke.adb.http.return_value = (403, dict(error="paused"))
+        smoke.adb.rules.return_value = [f"false type {smoke.SETTINGS}"]
+        smoke.adb.hook.return_value = dict(mode="ask")
+        smoke.test_session_keyboard_and_user_controls(("client", "id"), "token")
+        self.assertEqual([c.args[0] for c in tap.call_args_list], [pill, pause, stop])
+        self.assertEqual(sum(c.args[:2] == ("input", "swipe") for c in smoke.adb.shell.call_args_list), 2)
+        self.assertEqual(nodes.call_count, 7)
+
     def test_space_requires_editor_change(self):
         smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
         for value in ("sdk", "s dk"):
-            smoke.adb.ui.side_effect = [hierarchy(("Device name", 600, 800)), editor("sdk"), editor(value)]
+            smoke.adb.ui.side_effect = [NAME, NAME, editor("sdk"), editor(value)]
             if value == "sdk":
                 with self.assertRaisesRegex(AssertionError, "space probe failed"):
                     smoke._probe_space("token")
