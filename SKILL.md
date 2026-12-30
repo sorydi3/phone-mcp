@@ -233,12 +233,12 @@ app's **http** surface and the cli will use it.
 - `no token`: run `mimic pair` or `mimic set-token`.
 - `clock checkpoint unavailable; retry shortly` (HTTP 503) means the phone could
   not save its clock record in time. Retry the same request. The pairing attempt
-  was not spent. If it persists, check free space and tap **save again** on the
-  clients tab.
-- `unauthorized: token expired`: tokens work for 30 days. ask the user to tap **renew** for this client on
-  the app's clients tab (the same token then works again), or to pair again. `status` has `token_expires`
+  was not spent. If it persists, check free space and tap **save again** under
+  **Settings > Assistants**.
+- `unauthorized: token expired`: tokens work for 30 days. ask the user to tap **renew** for this client under
+  **Settings > Assistants** in the app (the same token then works again), or to pair again. `status` has `token_expires`
   (milliseconds since 1970), so you can tell them in time. if the device's clock was set back by a day or
-  more, every client gets this, and pairing fails too: ask the user to look at the clients tab.
+  more, every client gets this, and pairing fails too: ask the user to look there.
 - `unauthorized`: the token is not known, or was revoked; pair again.
 - `no response`: the selected surface is off, or on-device `am` cannot return a
   result -- enable the http surface in the app.
@@ -251,7 +251,7 @@ app's **http** surface and the cli will use it.
   A ten-minute session covers eligible reads, vertical scrolling and Back for one client
   and app. Back may discard unsaved edits. Other gated actions need approval each time.
   Legacy allows cannot bypass approval. Stop clears allows and keeps denials.
-  Pause suspends access until the user resumes. Kill disables every surface.
+  Pause suspends access until the user resumes. Turn off disables every surface.
   The cap survives restart. A cap-only answer applies once and saves no rule.
   HTTP and MCP wait up to 120 seconds, intents up to 8 seconds.
   Authenticated status reports the caller’s `keep_awake.active` and `remaining_ms`.
@@ -290,7 +290,7 @@ app's **http** surface and the cli will use it.
 - `too little time is left to run this`: over intents, the wait for an approval or for the device took
   up the 9 seconds there are. nothing was done: run it again, or use http.
 - `audit_unavailable`: the device cannot write or check its audit log, so it refuses every command but `status`. try
-  once more; if it stays, ask the user to free some space, or to look at the app's **audit** tab.
+  once more; if it stays, ask the user to free some space, or to look at the app's **Activity** tab.
 - `rate_limited` (http 429): more than 10 requests per second, more than 3 at the same time, or more
   than 4 open connections from one vpn address. wait a second, and run commands one after another.
 - `busy` (http 503): too many requests are waiting, or this one waited for 10 seconds. nothing was

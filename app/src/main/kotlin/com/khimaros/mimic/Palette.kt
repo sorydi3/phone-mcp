@@ -15,9 +15,6 @@ import android.widget.RadioButton
 import android.widget.Switch
 import android.widget.TextView
 
-// runtime Material You dynamic color palette (API 31+) with dark OLED / light
-// fallbacks on API 26..30. uses only built-in platform android.R.color tokens
-// so the apk keeps zero external dependencies.
 data class Palette(
     val isDark: Boolean,
     val bg: Int,
@@ -142,12 +139,13 @@ data class Palette(
         private const val BTN_MIN_H_DP = 48
         private const val BTN_COMPACT_H_DP = 10
         private const val BTN_COMPACT_V_DP = 6
-        private const val BTN_COMPACT_MIN_H_DP = 34
+        private const val BTN_COMPACT_MIN_H_DP = 48
         private const val TRACK_ALPHA = 96
 
-        private val PRIMARY_BUTTONS = intArrayOf(R.id.start_pairing)
+        private val PRIMARY_BUTTONS = intArrayOf(R.id.start_pairing, R.id.home_pause)
         private val SECONDARY_BUTTONS = intArrayOf(
-            R.id.open_settings,
+            R.id.open_settings, R.id.home_stop, R.id.assistants, R.id.blocked, R.id.turn_off,
+            R.id.tab_clients, R.id.tab_blocked, R.id.tab_surfaces, R.id.details, R.id.session_resume, R.id.session_undo,
             R.id.grant_overlay,
             R.id.legacy_token,
             R.id.clear_paired,
@@ -157,7 +155,7 @@ data class Palette(
         )
         private val COMPACT_BUTTONS = intArrayOf(R.id.copy_address)
         private val SWITCH_IDS = intArrayOf(
-            R.id.sw_approval,
+            R.id.sw_awake,
             R.id.sw_boot,
             R.id.sw_master,
             R.id.sw_intents,
@@ -165,15 +163,12 @@ data class Palette(
             R.id.sw_mcp,
         )
         private val TAB_IDS =
-            intArrayOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked, R.id.tab_audit)
+            intArrayOf(R.id.tab_general, R.id.tab_audit, R.id.tab_settings)
 
 
         fun of(ctx: Context): Palette {
             val night = ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
             val isDark = night == Configuration.UI_MODE_NIGHT_YES
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                return if (isDark) dynamicDark(ctx) else dynamicLight(ctx)
-            }
             return Palette(
                 isDark = isDark,
                 bg = ctx.getColor(R.color.bg),
@@ -191,40 +186,6 @@ data class Palette(
                 scrim = ctx.getColor(R.color.scrim),
             )
         }
-
-        private fun dynamicDark(ctx: Context): Palette = Palette(
-            isDark = true,
-            bg = 0xFF09090B.toInt(),
-            surface = ctx.getColor(android.R.color.system_neutral1_900),
-            codeBg = 0xFF0C0C0F.toInt(),
-            fg = ctx.getColor(android.R.color.system_neutral1_50),
-            muted = ctx.getColor(android.R.color.system_neutral2_300),
-            border = ctx.getColor(android.R.color.system_neutral1_800),
-            borderStrong = ctx.getColor(android.R.color.system_neutral2_600),
-            accent = ctx.getColor(android.R.color.system_accent1_200),
-            onAccent = ctx.getColor(android.R.color.system_accent1_800),
-            ok = ctx.getColor(android.R.color.system_accent1_200),
-            warn = 0xFFFBBF24.toInt(),
-            err = 0xFFF87171.toInt(),
-            scrim = 0xCC09090B.toInt(),
-        )
-
-        private fun dynamicLight(ctx: Context): Palette = Palette(
-            isDark = false,
-            bg = ctx.getColor(android.R.color.system_neutral1_10),
-            surface = ctx.getColor(android.R.color.system_neutral1_50),
-            codeBg = ctx.getColor(android.R.color.system_neutral1_100),
-            fg = ctx.getColor(android.R.color.system_neutral1_900),
-            muted = ctx.getColor(android.R.color.system_neutral2_600),
-            border = ctx.getColor(android.R.color.system_neutral2_200),
-            borderStrong = ctx.getColor(android.R.color.system_neutral2_400),
-            accent = ctx.getColor(android.R.color.system_accent1_600),
-            onAccent = ctx.getColor(android.R.color.system_neutral1_0),
-            ok = ctx.getColor(android.R.color.system_accent1_600),
-            warn = 0xFFB45309.toInt(),
-            err = 0xFFB91C1C.toInt(),
-            scrim = 0xB3111113.toInt(),
-        )
 
         private fun roundedBox(ctx: Context, fill: Int, stroke: Int, radiusDp: Float): GradientDrawable =
             GradientDrawable().apply {

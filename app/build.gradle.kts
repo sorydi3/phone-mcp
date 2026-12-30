@@ -8,7 +8,7 @@ plugins {
 // payload). the git tag that publishes it prepends one, `v0.6.0`, and the release
 // workflow strips it before comparing. versionCode is derived below, so the tag,
 // the name and the code cannot disagree.
-val mimicVersionName = "0.11.0"
+val mimicVersionName = "0.12.0"
 
 // (MAJOR * 10_000 + MINOR * 100 + PATCH) * 10_000. fixed field widths keep the
 // code monotonic across every bump -- 0.7.0 (7000000) < 0.9.0 (9000000) <
@@ -16,7 +16,7 @@ val mimicVersionName = "0.11.0"
 // update; a plain digit concatenation breaks exactly there. the low 10,000
 // slots are reserved for per-abi offsets (matching flutter --split-per-abi)
 // should the app ever carry native code and split per architecture. it has none
-// today. The requested 0.11.0 code is a one-off exception for the universal apk.
+// today. The first two 0.11 universal builds use consecutive codes after 0.10.3.
 //
 // a malformed version fails the build here rather than silently producing a code
 // that is wrong, or worse, lower than the last release.
@@ -33,8 +33,8 @@ val mimicVersionCode = run {
     require(major in 0..20 && minor in 0..99 && patch in 0..99) {
         "version must be <= 20.99.99 to stay monotonic, got \"$mimicVersionName\""
     }
-    // 0.11.0 explicitly increments the previous universal build (0.10.3) by one.
-    if (mimicVersionName == "0.11.0") 10_030_001 else (major * 10_000 + minor * 100 + patch) * 10_000
+    if (mimicVersionName in setOf("0.11.0", "0.11.1")) 10_030_001 + patch
+    else (major * 10_000 + minor * 100 + patch) * 10_000
 }
 
 android {

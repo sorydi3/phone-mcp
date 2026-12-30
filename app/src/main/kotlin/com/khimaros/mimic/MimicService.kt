@@ -92,13 +92,22 @@ class MimicService : AccessibilityService() {
         "$label ($pkg)"
     }.getOrDefault(pkg)
 
-    internal fun attachControls(attach: () -> Unit) {
-        if (!screen.tryLock()) return
+    // change the session controls only while no gesture is between its checks and its end.
+    // false: one is, and nothing was changed. main thread, so it never waits. a gesture that
+    // timed out has let go of screen, but may still have the finger down: see unended.
+    internal fun betweenGestures(change: () -> Unit): Boolean {
+        if (!screen.tryLock()) return false
         try {
-            if (!gestureUnended() && !promptUp()) attach()
+            if (gestureUnended()) return false
+            change()
         } finally {
             screen.unlock()
         }
+        return true
+    }
+
+    internal fun attachControls(attach: () -> Unit) {
+        betweenGestures { if (!promptUp()) attach() }
     }
 
     internal fun resumeSession() {
@@ -197,16 +206,19 @@ class MimicService : AccessibilityService() {
         } finally {
             screen.unlock()
         }
+        val shown = AtomicReference<View?>(null)
         try {
             val latch = CountDownLatch(1)
             val result = AtomicReference<PromptOutcome?>(null)
             mainHandler.post {
-                if (instance !== this || !Access.exclusive { permit?.valid() != false && permit?.sessionCurrent() != false && !Sessions.paused() } || SystemClock.uptimeMillis() >= by) {
+                // nor over an earlier prompt whose window could not be removed yet.
+                if (instance !== this || !Access.exclusive { permit?.valid() != false && permit?.sessionCurrent() != false && !Sessions.paused() } || SystemClock.uptimeMillis() >= by || !removePrompt()) {
                     latch.countDown()
                     return@post
                 }
                 controls.hide()
                 showPrompt(label, id, cls, target, intent, capOnly, preview) { result.set(it); latch.countDown() }
+                shown.set(overlayView)
                 if (overlayView != null && permit != null) {
                     cancelPrompt = { removePrompt(); latch.countDown() }
                     promptTicket = KeepAwake.begin(id, permit, cls, cls, promptBy = by)
@@ -216,8 +228,20 @@ class MimicService : AccessibilityService() {
             val answered = latch.await(by - SystemClock.uptimeMillis(), TimeUnit.MILLISECONDS)
             return if (answered) result.get() else null
         } finally {
-            mainHandler.post { removePrompt(); promptsUp.decrementAndGet(); controls.refresh() }
+            mainHandler.post { settlePrompt(shown.get()) }
         }
+    }
+
+    // the prompt counts as up until its own window is confirmed gone, however long that takes:
+    // a leftover approval window must never pass for a harmless one. by then a later prompt may
+    // be the one on screen, and is left alone.
+    private fun settlePrompt(shown: View?) {
+        if (shown != null && shown === overlayView && !removePrompt()) {
+            mainHandler.postDelayed({ settlePrompt(shown) }, Defaults.SCREEN_POLL_MS)
+            return
+        }
+        promptsUp.decrementAndGet()
+        controls.refresh()
     }
 
     // the user has just answered a prompt, over some other app, and the answer could not
@@ -237,7 +261,6 @@ class MimicService : AccessibilityService() {
     private fun showPrompt(
         label: String, id: String, cls: String, target: String, intent: String?, capOnly: Boolean, preview: SessionPolicy.Preview?, onResult: (PromptOutcome) -> Unit,
     ) {
-        removePrompt()
         val wm = getSystemService(WindowManager::class.java)
             ?: return onResult(PromptOutcome(false, Permissions.Scope.ONCE))
         val themed = ContextThemeWrapper(this, R.style.AppTheme)
@@ -258,10 +281,23 @@ class MimicService : AccessibilityService() {
         val detail = listOfNotNull(preview?.text, intent?.let {
             getString(R.string.prompt_intent_fmt, SessionPolicy.maskIntent(it))
         }).joinToString("\n")
-        view.findViewById<TextView>(R.id.prompt_intent).text = detail
+        val data = SessionPolicy.shares(cls, preview?.readsScreen == true)
+        view.findViewById<TextView>(R.id.prompt_intent).apply {
+            text = if (preview?.unavailable == true) detail else
+                "$detail\n\n$data\nAllow once ends after this action."
+            accessibilityTraversalBefore = R.id.prompt_allow
+        }
+        // Start at who is asking, never at a button. Focusing the details would skip the
+        // identity in TalkBack, and scroll it away at large font sizes.
+        view.findViewById<TextView>(R.id.prompt_text).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
         fun answer(allowed: Boolean, scope: Permissions.Scope) {
             removePrompt()
-            onResult(PromptOutcome(allowed, scope))
+            val accepted = allowed && KeepAwake.unlocked() && Access.exclusive { KeepAwake.interactive() }
+            onResult(PromptOutcome(accepted, if (accepted) scope else Permissions.Scope.ONCE))
         }
         view.findViewById<Button>(R.id.prompt_session).apply {
             visibility = if (!capOnly && intent == null && preview?.eligible == true) View.VISIBLE else View.GONE
@@ -281,25 +317,35 @@ class MimicService : AccessibilityService() {
             PixelFormat.TRANSLUCENT,
         ).apply { gravity = Gravity.CENTER }
         try {
-            wm.addView(view, lp)
             overlayView = view
+            wm.addView(view, lp)
         } catch (_: Exception) {
+            removePrompt()
             onResult(PromptOutcome(false, Permissions.Scope.ONCE))
         }
     }
 
     private var promptTicket: AwakeLease.Ticket<Access.Permit>? = null
 
-    private fun removePrompt() {
-        val v = overlayView ?: return
+    // true once no approval window is left. the reference stays until then, so that it can be
+    // tried again (see settlePrompt).
+    private fun removePrompt(): Boolean {
+        val v = overlayView ?: return true
         cancelPrompt = null
         v.keepScreenOn = false
-        overlayView = null
         KeepAwake.finish(promptTicket, false)
         promptTicket = null
         KeepAwake.refresh()
         // at once, since promptsUp says right after this that it is gone.
-        try { getSystemService(WindowManager::class.java)?.removeViewImmediate(v) } catch (_: Exception) {}
+        try {
+            getSystemService(WindowManager::class.java)?.removeViewImmediate(v)
+        } catch (e: RuntimeException) {
+            android.util.Log.w("PhoneMCP", "approval window not removed: ${e.javaClass.simpleName}")
+        }
+        // a view has a parent from when its window is added, and is attached until it is gone.
+        if (v.parent != null || v.isAttachedToWindow) return false
+        overlayView = null
+        return true
     }
 
     // Main thread only, except for the identity read by command workers.
@@ -398,16 +444,29 @@ class MimicService : AccessibilityService() {
 
     // TalkBack can focus our controls while the app stays in front.
     private fun appRoot(): AccessibilityNodeInfo? {
-        val active = rootInActiveWindow
-        if (active != null && (active.windowId < 0 ||
-                active.windowId != badgeId && active.windowId != controls.id)) return active
-        return appWindows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .maxByOrNull { it.layer }?.root
+        val active = rootInActiveWindow ?: return null
+        val shown = windows
+        val window = shown.singleOrNull { it.id == active.windowId } ?: return null
+        if (!indicator(window) && window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return active
+        // The IME and accessibility controls can take accessibility focus without
+        // changing input focus. Never guess between split-screen applications.
+        val apps = shown.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        return SessionPolicy.underlying(apps) { it.isFocused }?.root
     }
 
-    private fun appWindows() = windows.filterNot {
-        it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.id >= 0 && (it.id == badgeId || it.id == controls.id)
-    }
+    // only by the id that android gave the badge or the controls. any other overlay of ours may be
+    // an approval, also when no prompt counts as up, so it is never looked past.
+    private fun indicator(window: AccessibilityWindowInfo): Boolean =
+        window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+            window.id >= 0 && (window.id == badgeId || window.id == controls.id)
+
+    private fun appWindows() = windows.filterNot { indicator(it) }
+
+    // all that a gesture goes by, topmost first: the session controls too, since they take
+    // touches and can grow. the badge takes none.
+    private fun touchWindows() = windows.filter { isControls(it) || !indicator(it) }.sortedByDescending { it.layer }
+
+    private fun isControls(window: AccessibilityWindowInfo) = window.id >= 0 && window.id == controls.id
 
     // ---- what may be read and acted on ----
     // each read and act below checks for itself, right before it, since the screen can change
@@ -498,7 +557,7 @@ class MimicService : AccessibilityService() {
     // blocklist there, or answer a prompt.
     private fun requireTouchable(app: String): List<AccessibilityNodeInfo> {
         val roots = allowedRoots(app)
-        if (roots.any { isOwn(it) }) throw Blocklist.Refused(Blocklist.OWN_ERROR)
+        if (promptUp() || roots.any { isOwn(it) }) throw Blocklist.Refused(Blocklist.OWN_ERROR)
         return roots
     }
 
@@ -509,9 +568,11 @@ class MimicService : AccessibilityService() {
     // it went by.
     private fun requireGesture(app: String, x1: Int, y1: Int, x2: Int, y2: Int, press: Boolean): List<Shown> {
         val roots = requireTouchable(app)
-        if (controls.covers(x1, y1))
+        // where the controls are by their own layout, and by what android has on screen.
+        val all = touchWindows()
+        if (controls.covers(x1, y1) || all.any { isControls(it) && holds(it, x1, y1) })
             throw Blocklist.Refused(Blocklist.OWN_ERROR)
-        val shown = appWindows().sortedByDescending { it.layer }
+        val shown = all.filterNot { isControls(it) }
         val first = shown.firstOrNull { holds(it, x1, y1) } ?: throw Blocklist.Refused(Blocklist.UNKNOWN_ERROR)
         val root = first.root
         var pastes = false
@@ -537,7 +598,7 @@ class MimicService : AccessibilityService() {
                 Rect.intersects(Rect().also { w.getBoundsInScreen(it) }, touched)
         }
         if ((onKeyboard || pastes) && typesPassword(roots)) throw Blocklist.Refused(Blocklist.PASSWORD_ERROR)
-        return shown.map { seen(it) }
+        return all.map { seen(it) }
     }
 
     // a window as far as it matters for where a gesture goes.
@@ -559,7 +620,7 @@ class MimicService : AccessibilityService() {
             val before = requireGesture(app, x1, y1, x2, y2, press)
             meanwhile()
             requireTouchable(app)
-            if (appWindows().sortedByDescending { it.layer }.map { seen(it) } == before) return
+            if (touchWindows().map { seen(it) } == before) return
         }
         throw Blocklist.Refused(Blocklist.MOVING_ERROR)
     }
@@ -723,7 +784,8 @@ class MimicService : AccessibilityService() {
     // stays under one viewport (consecutive scrolls overlap, no row is skipped).
     // `direction` names the content reveal: "down" reveals lower content (the
     // finger moves up), "right" reveals content further right (the finger moves
-    // left). it ends with a brief hold so the finger lifts at ~zero velocity and
+    // left). a drag that would start on the session controls starts below them, and is shorter
+    // (see SessionPolicy.scrollPath). it ends with a brief hold so the finger lifts at ~zero velocity and
     // the list does not fling past content. returns false for an unknown direction.
     // lift is for tests: it dispatches the hold, which lifts the finger.
     fun scroll(
@@ -731,15 +793,12 @@ class MimicService : AccessibilityService() {
         lift: (GestureDescription, GestureResultCallback) -> Boolean = send,
     ): Boolean {
         val (w, h) = screenSize()
-        val cx = w / 2; val cy = h / 2
-        val dx = (w * Defaults.SCROLL_FRACTION / 2).toInt()
-        val dy = (h * Defaults.SCROLL_FRACTION / 2).toInt()
-        return when (direction) {
-            "down" -> dragHold(app, cx, cy + dy, cx, cy - dy, durationMs, endBy, lift)
-            "up" -> dragHold(app, cx, cy - dy, cx, cy + dy, durationMs, endBy, lift)
-            "right" -> dragHold(app, cx + dx, cy, cx - dx, cy, durationMs, endBy, lift)
-            "left" -> dragHold(app, cx - dx, cy, cx + dx, cy, durationMs, endBy, lift)
-            else -> false
+        // with screen held (dragHold takes it again), so that the session controls, which the
+        // drag has to start below, stay as they are from here on.
+        return withScreen(durationMs.coerceAtLeast(1) + Defaults.SCROLL_HOLD_MS, endBy) {
+            val path = SessionPolicy.scrollPath(direction, w, h, controls.bottom())
+            if (path == null) false
+            else dragHold(app, path[0], path[1], path[2], path[3], durationMs, endBy, lift)
         }
     }
 

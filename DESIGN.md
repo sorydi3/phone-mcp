@@ -29,16 +29,18 @@ exposed over three independent **surfaces**, each separately toggleable:
   it posts an ongoing notification while serving (tapping it opens the app), and
   self-stops -- dropping the notification -- whenever no surface (http or mcp) is
   enabled, so a stale "serving" notice never lingers.
-- **MainActivity** -- an onboarding ui in five bottom tabs using Android 12+
-  Material You dynamic colors (`Palette.kt` + `values-v31`/`values-night-v31`
-  built-in platform tokens, zero external dependencies, dark OLED and light
-  fallbacks on API < 31). general:
-  accessibility + draw-over status (each with a "grant" button), require-approval,
-  launch-on-boot, and a global "enable Phone MCP" kill switch at the bottom. clients:
+- **MainActivity** -- three bottom tabs, in a fixed warm off-white and teal palette
+  with a dark variant (`Palette.kt` + `values`/`values-night`, zero external
+  dependencies). Home: who has access now, with pause and stop, and the latest entry.
+  Activity (called the audit tab below): session receipts, and the audit log under
+  "technical details"; it follows changes while it is open (`AuditRefresh`, at most one
+  read at a time). Settings: accessibility + draw-over status, keep-awake,
+  launch-on-boot, a global "enable Phone MCP" kill switch, and three sections.
+  Assistants (the clients tab below):
   start pairing or reveal a legacy token (both auto-copied to the clipboard), and a
-  live list of clients -- each with its mode, its grants, and revoke. surfaces: the
-  three surface toggles, the bind interface, and the copyable address. blocked: the
-  apps no client can reach. audit: the audit log. the kill
+  live list of clients -- each with its remembered rules, and revoke. Connection: the
+  three surface toggles, the bind interface, and the copyable address. Blocked apps: the
+  apps no client can reach. the kill
   switch and the three surface toggles drive the same prefs and stay in sync (off
   disables every surface and snapshots them; on restores the set, or the http/mcp
   server by default). it observes `TokenStore` so the client list updates when a
@@ -863,9 +865,10 @@ of the process, since android may replace the service while requests are running
   ended. so the next prompt cannot come up over the app that this command is for. a long
   command (`WAIT`, `SCROLL` with a query) makes the next prompt wait for that long.
 - `screen`: a gesture has it from its checks until it has ended, and a prompt takes it before it
-  comes up. a prompt counts as up (`promptsUp`) from then until its window is removed, and
-  gestures are refused meanwhile, whatever android's list of windows says. so a tap meant for
-  an app cannot land on "allow".
+  comes up. a prompt counts as up (`promptsUp`) from then until its window is confirmed
+  gone, which is tried until it is, and gestures are refused meanwhile, whatever android's list
+  of windows says. so a tap meant for an app cannot land on "allow". the session controls change
+  size only while no gesture has it, and the next gesture waits for their new layout.
 
 a request has one deadline for the wait for its turn, the wait for `screen`, and the user's
 answer: `PROMPT_TIMEOUT_HTTP_MS` from when its command begins, or `PROMPT_TIMEOUT_INTENTS_MS`
@@ -951,7 +954,9 @@ clients. It omits labels, credentials, app names, screen data and parameters. No
 announcements or countdown, and text changes are coalesced at 500 ms.
 A touchable Stop could be hit by a dispatched gesture. The local master
 switch remains the stop control. The badge takes neither focus nor touches.
-Window filtering matches its accessibility window ID and overlay type only.
+Window filtering matches its accessibility window ID and overlay type only, and
+likewise for the session controls. Any other overlay of the app's own counts as
+a possible approval. The controls stay in the window list that gestures go by.
 An unexpected active badge root fails closed. Display screenshots may include
 badge pixels and transitions can cause the usual unstable-screen refusal.
 

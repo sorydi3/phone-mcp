@@ -131,14 +131,17 @@ jobs:
               "test_talkback_pause_resume_and_stop",
               "test_talkback_back_pauses_before_navigation",
               "test_talkback_kill_disables_all_surfaces",
+              "test_scroll_up_starts_below_expanded_controls",
               "test_session_navigation_and_cross_app_read",
               "test_session_requires_consequence_previews[ask_type]",
+              "test_overlay_tap_and_own_screen_refusal",
               "test_stopped_session_receipt",
+              "test_audit_refreshes_live_and_on_resume",
           }
           report = ET.parse("diagnostics/smoke.xml")
           names = [case.get("name") for case in report.iter("testcase")]
           if sorted(names) != sorted(expected) or report.findall(".//skipped"):
-              raise SystemExit(f"Expected all eight smoke tests without skips, got {names}")
+              raise SystemExit(f"Expected all {len(expected)} smoke tests without skips, got {names}")
           PY
       - name: collect emulator diagnostics
         if: failure()

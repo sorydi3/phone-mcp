@@ -66,7 +66,7 @@ class TestHooks : BroadcastReceiver() {
     // Exercise the overlay's accessibility actions without suspending the service
     // with uiautomator. Only the session buttons are eligible, never approvals.
     private fun sessionButton(title: String, inspect: Boolean): JSONObject {
-        check(title in setOf("Pause", "Resume", "Stop", "Kill", "Back"))
+        check(title in setOf("Pause", "Resume", "Stop", "More", "Turn off", "Back"))
         val task = FutureTask(Callable {
             if (android.os.Build.VERSION.SDK_INT < 29) throw IllegalStateException("Session button inspection requires API 29")
             val views = ArrayList<android.view.View>()
@@ -78,7 +78,7 @@ class TestHooks : BroadcastReceiver() {
             }
             val response = JSONObject().put("found", button != null)
             if (button != null) {
-                // The horizontal strip can clip Back or Kill on narrow phones.
+                // The expanded controls scroll, so a button can be clipped at large font sizes.
                 val rect = android.graphics.Rect()
                 button.getDrawingRect(rect)
                 button.requestRectangleOnScreen(rect, true)
@@ -89,11 +89,40 @@ class TestHooks : BroadcastReceiver() {
                     it !is android.widget.Button && it.isShown
                 }
                 response.put("status", status?.text?.toString().orEmpty())
+                // Where a test can really touch the overlay without pressing any control.
+                if (status != null) {
+                    val xy = IntArray(2)
+                    status.getLocationOnScreen(xy)
+                    response.put("status_bounds",
+                        "[${xy[0]},${xy[1]}][${xy[0] + status.width},${xy[1] + status.height}]")
+                }
                 response.put("description", button.contentDescription.toString())
                 response.put("front", MimicService.instance?.foregroundPackage())
                 response.put("clicked", !inspect && button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             }
             response
+        })
+        Handler(Looper.getMainLooper()).post(task)
+        return task.get(3, TimeUnit.SECONDS)
+    }
+
+    // What the Activity tab shows, and where. uiautomator can unbind the service, which ends
+    // the session that is shown. Only looks (and scrolls): a test taps through adb input.
+    private fun activityView(name: String): JSONObject {
+        val id = mapOf("tab_audit" to R.id.tab_audit, "session_receipt" to R.id.session_receipt,
+            "details" to R.id.details, "audit_list" to R.id.audit_list).getValue(name)
+        val task = FutureTask(Callable {
+            if (android.os.Build.VERSION.SDK_INT < 29) throw IllegalStateException("Activity inspection requires API 29")
+            val view = android.view.inspector.WindowInspector.getGlobalWindowViews()
+                .filter { it.windowVisibility == android.view.View.VISIBLE }
+                .mapNotNull { it.findViewById<android.widget.TextView>(id) }
+                .singleOrNull { it.isShown && it.isLaidOut }
+                ?: return@Callable JSONObject().put("found", false)
+            view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), true)
+            val xy = IntArray(2)
+            view.getLocationOnScreen(xy)
+            JSONObject().put("found", true).put("text", view.text.toString())
+                .put("bounds", "[${xy[0]},${xy[1]}][${xy[0] + view.width},${xy[1] + view.height}]")
         })
         Handler(Looper.getMainLooper()).post(task)
         return task.get(3, TimeUnit.SECONDS)
@@ -154,6 +183,7 @@ class TestHooks : BroadcastReceiver() {
             }
             JSONObject().put("ready", ready)
         }
+        "activity_view" -> activityView(get("name"))
         "session_button" -> sessionButton(get("title"), get("inspect") == "true")
         "set_mode" -> JSONObject().put("found", TokenStore.setMode(ctx, get("id"), get("mode")))
         "mode" -> JSONObject().put("mode", TokenStore.list(ctx).first { it.id == get("id") }.mode)
@@ -1883,9 +1913,19 @@ class TestHooks : BroadcastReceiver() {
         }
     }
 
+    // whether the session controls may change now. what it says has to be what it did.
+    private fun reshapes(service: MimicService): Boolean {
+        var changed = false
+        val said = service.betweenGestures { changed = true }
+        check(said == changed) { "said $said, did $changed" }
+        return changed
+    }
+
     // android's word that a tap has ended comes only long after it should have, since the main
     // thread, which it comes on, is busy. "performed": what the tap reports then. "refused":
-    // what a request for approval hears meanwhile. "asked": the user is asked again afterwards.
+    // what a request for approval hears meanwhile. "reshaped": whether the session controls could
+    // change meanwhile, and "reshaped_after": once it has ended. "asked": the user is asked
+    // again afterwards.
     private fun gestureUnreported(): JSONObject {
         val service = checkNotNull(MimicService.instance) { "the service is off" }
         val app = service.front()
@@ -1903,10 +1943,14 @@ class TestHooks : BroadcastReceiver() {
                 }
             }
             val refused = ask(service, app, 2 * WAIT_S * 1000)
+            val reshaped = reshapes(service)
             done.countDown()
             check(until { !service.gestureUnended() }) { "the gesture never ended" }
+            // the controls themselves may have the turn for a moment.
+            val after = until { reshapes(service) }
             prompt.start()
             return JSONObject().put("performed", performed).put("refused", refused)
+                .put("reshaped", reshaped).put("reshaped_after", after)
                 .put("asked", until { service.promptUp() })
         } finally {
             done.countDown()
@@ -1916,8 +1960,9 @@ class TestHooks : BroadcastReceiver() {
 
     // android takes the drag of a scroll, and then refuses the hold that lifts the finger.
     // "performed": what the scroll reports. "refused": what a request for approval hears then.
-    // "kept": the scroll still counts as unended after that. "tapped": a later gesture goes
-    // through. "asked": after that one, the user is asked again.
+    // "kept": the scroll still counts as unended after that. "reshaped": whether the session
+    // controls could change then. "tapped": a later gesture goes through. "asked": after that
+    // one, the user is asked again.
     private fun scrollNotLifted(): JSONObject {
         val service = checkNotNull(MimicService.instance) { "the service is off" }
         val app = service.front()
@@ -1926,10 +1971,11 @@ class TestHooks : BroadcastReceiver() {
             val performed = service.scroll(app, "down", Defaults.SCROLL_DURATION_MS) { _, _ -> false }
             val refused = ask(service, app, 2 * WAIT_S * 1000)
             val kept = service.gestureUnended()
+            val reshaped = reshapes(service)
             val tapped = service.tap(app, 10, 10, Defaults.TAP_DURATION_MS)
             prompt.start()
             return JSONObject().put("performed", performed).put("refused", refused).put("kept", kept)
-                .put("tapped", tapped).put("asked", until { service.promptUp() })
+                .put("reshaped", reshaped).put("tapped", tapped).put("asked", until { service.promptUp() })
         } finally {
             takeDown(service, prompt)
         }

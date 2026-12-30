@@ -42,7 +42,8 @@ class SessionTest(unittest.TestCase):
             jar = pathlib.Path(tmp) / "session.jar"
             fixture = pathlib.Path(__file__).with_name("SessionPolicyTest.kt")
             subprocess.run(["kotlinc", SRC / "Protocol.kt", SRC / "SessionPolicy.kt",
-                            SRC / "Sessions.kt", *sorted(fixture.with_name("session_stubs").glob("*.kt")), fixture,
+                            SRC / "Sessions.kt", SRC / "AuditRefresh.kt",
+                            *sorted(fixture.with_name("session_stubs").glob("*.kt")), fixture,
                             "-include-runtime", "-d", jar], check=True)
             subprocess.run(["java", "-jar", jar], check=True)
 
@@ -69,15 +70,63 @@ class SessionTest(unittest.TestCase):
     def test_talkback_controls_and_bounds(self):
         controls = source("SessionControls.kt")
         service = source("MimicService.kt")
-        for piece in ("controls.id", "badgeId", "TYPE_APPLICATION", "maxByOrNull { it.layer }"):
+        for piece in ("indicator(window)", "TYPE_INPUT_METHOD", "TYPE_APPLICATION", "SessionPolicy.underlying", "it.isFocused"):
             self.assertIn(piece, body(service, "appRoot"))
         for piece in ("host.resumeSession()", "Sessions.pause()", "Sessions.stop(host, it.client)",
                       "AppState.setAllSurfaces(host, false)", "front == displayed?.app", "GLOBAL_ACTION_BACK",
-                      "contentDescription", "getLocationOnScreen", "bounds?.contains(x, y)", "min left",
-                      "actions.addView(View(host)", "setBackgroundColor(0xff982433", "if (state != null) schedule(state)"):
+                      "contentDescription", "getLocationOnScreen", "settled()?.contains(x, y)", "min left",
+                      "setBackgroundColor(0xff982433", "if (state != null) schedule(state)"):
             self.assertIn(piece, controls)
+        # turning everything off is one tap away: in the row that is always shown, not in extra.
+        self.assertIn('button("Turn off", "Turn off all access for every assistant") {', controls)
+        self.assertEqual(re.findall(r'button\("(\w+)", "[^"]*", extra\)', controls), ["Back"])
+        # it says what was done, and not only of what class it was.
+        self.assertIn("· ${state.action}\\n", controls)
+        self.assertIn("SessionPolicy.actionName(it.lastAction)", body(source("Sessions.kt"), "badge"))
         self.assertIn("controls.covers(x1, y1)", body(service, "requireGesture"))
         self.assertNotIn("heightPixels / 4", service)
+        # the e2e hook refuses titles it does not know, so it has to know every button.
+        hooks = (SRC.parents[4] / "debug/kotlin/com/khimaros/mimic/TestHooks.kt").read_text(encoding="utf-8")
+        known = re.search(r"check\(title in setOf\((.*?)\)\)", hooks).group(1)
+        titles = re.findall(r'\bbutton\("([^"]+)"', controls)
+        self.assertEqual(len(titles), 5)
+        for title in titles:
+            self.assertIn(f'"{title}"', known)
+        # an approval starts at who is asking, not at the details or a button.
+        prompt = body(service, "showPrompt")
+        self.assertRegex(prompt, r"findViewById<TextView>\(R\.id\.prompt_text\)\.apply \{[^}]*requestFocus\(\)")
+        self.assertEqual(prompt.count("requestFocus()"), 1)
+
+    def test_controls_keep_still_during_a_gesture(self):
+        controls, service = source("SessionControls.kt"), source("MimicService.kt")
+        # what can resize them is done between gestures, and the next gesture waits for the layout.
+        reshape = body(controls, "reshape")
+        for piece in ("host.betweenGestures {", "unsettle()", "change()", "window.requestLayout()"):
+            self.assertIn(piece, reshape)
+        self.assertLess(reshape.index("unsettle()"), reshape.index("change()"))
+        self.assertIn("if (!reshape { extra.visibility = ", body(controls, "toggleExtra"))
+        self.assertIn("if (!shown) draw() else if (!reshape(draw)) {", controls)
+        self.assertEqual(controls.count("label.text = "), 1)
+        self.assertEqual(controls.count("extra.visibility = "), 2)  # toggleExtra, and hide once it is gone
+        hide = body(controls, "hide")
+        self.assertLess(hide.index("if (window.parent != null) return"), hide.index("laidOut(null)"))
+        self.assertLess(hide.index("laidOut(null)"), hide.index("extra.visibility"))
+        self.assertIn("settling?.await(", body(controls, "settled"))
+        # nor does a gesture go by a list of windows that leaves them out.
+        gesture = body(service, "requireGesture")
+        self.assertIn("all.any { isControls(it) && holds(it, x1, y1) }", gesture)
+        self.assertIn("return all.map { seen(it) }", gesture)
+        self.assertIn("if (touchWindows().map { seen(it) } == before) return", body(service, "requireSteady"))
+        self.assertIn("isControls(it) || !indicator(it)", body(service, "touchWindows"))
+        # a scroll starts below them, and they cannot grow after it has looked where they end.
+        scroll = body(service, "scroll")
+        steps = [scroll.index(s) for s in ("return withScreen(", "controls.bottom()", "dragHold(")]
+        self.assertEqual(steps, sorted(steps))
+
+    def test_scroll_with_a_query_discloses_the_screen(self):
+        self.assertIn("SessionPolicy.shares(cls, preview?.readsScreen == true)", body(source("MimicService.kt"), "showPrompt"))
+        self.assertIn("Sessions.admit(attempt, target, cls, action, preview.readsScreen)", source("Commands.kt"))
+        self.assertIn("receipt.record(app, cls, action, readsScreen)", body(source("Sessions.kt"), "admit"))
 
     def test_stop_and_client_isolation(self):
         stop = body(source("Permissions.kt"), "beginStop")
@@ -717,8 +766,11 @@ class BlocklistTest(unittest.TestCase):
                          r"\s+val end = endOf\(lasts \+ Defaults\.SCROLL_HOLD_MS, endBy\)\n\s+val moved = dispatchSync\(")
         self.assertRegex(body(service, "withScreen"), r"if \(!screen\.tryLock\(.*\)\)\n\s+throw .*\n\s+try \{\n\s+return block\(\)\n"
                                                       r"\s+\} finally \{\n\s+screen\.unlock\(\)\n")
-        self.assertEqual(service.count("screen.unlock()"), 3)  # withScreen, promptPermission, attachControls
-        self.assertOrder(body(service, "attachControls"), "screen.tryLock()", "!gestureUnended()", "attach()", "screen.unlock()")
+        self.assertEqual(service.count("screen.unlock()"), 3)  # withScreen, promptPermission, betweenGestures
+        # one that timed out has let go of the lock, and still counts.
+        self.assertOrder(body(service, "betweenGestures"), "if (!screen.tryLock()) return false", "try {",
+                         "if (gestureUnended()) return false", "change()", "} finally {", "screen.unlock()")
+        self.assertIn("betweenGestures { if (!promptUp()) attach() }", body(service, "attachControls"))
         # after all other checks, the app in front and the windows are looked at once more.
         self.assertOrder(body(service, "requireSteady"), "check(screen.isHeldByCurrentThread)",
                          "if (promptUp()) throw Blocklist.Refused(Blocklist.OWN_ERROR)",
@@ -729,10 +781,16 @@ class BlocklistTest(unittest.TestCase):
         # a prompt counts as up before it is shown, and until it has been taken down.
         self.assertOrder(body(service, "promptPermission"), "check(promptTurn.isHeldByCurrentThread)",
                          "screen.tryLock(", "if (gestureUnended() ||", "promptsUp.incrementAndGet()", "screen.unlock()",
-                         "showPrompt(",
-                         "mainHandler.post { removePrompt(); promptsUp.decrementAndGet(); controls.refresh() }")
+                         "|| !removePrompt()) {", "showPrompt(", "shown.set(overlayView)",
+                         "mainHandler.post { settlePrompt(shown.get()) }")
         self.assertEqual(len(re.findall(r"promptsUp\.\w+AndGet\(", service)), 2)
-        self.assertIn("removeViewImmediate(", body(service, "removePrompt"))
+        # its own window has to be confirmed gone first, and that is tried until it is.
+        self.assertOrder(body(service, "settlePrompt"), "shown === overlayView && !removePrompt()",
+                         "mainHandler.postDelayed({ settlePrompt(shown) }", "return", "promptsUp.decrementAndGet()")
+        self.assertOrder(body(service, "removePrompt"), "removeViewImmediate(v)", "catch (e: RuntimeException)",
+                         "if (v.parent != null || v.isAttachedToWindow) return false", "overlayView = null\n        return true")
+        self.assertEqual(service.count("overlayView = null"), 1)
+        self.assertIn("if (promptUp() || roots.any { isOwn(it) }) throw", body(service, "requireTouchable"))
         self.assertIn("!promptUp() &&", body(service, "awaitPromptGone"))
         # android may replace the service meanwhile.
         shared = service.split("companion object {", 1)[1].split("\n    }\n", 1)[0]
@@ -943,9 +1001,15 @@ class KeepAwakeTest(unittest.TestCase):
             self.assertIn(flag, show)
         self.assertNotRegex(show, r"setOnClick|record|token|target|packageName")
         self.assertIn("removeViewImmediate", body(service, "hideBadge"))
-        self.assertIn("it.id == badgeId", body(service, "appWindows"))
-        self.assertIn("active.windowId != badgeId", body(service, "appRoot"))
-        for name in ("allowedRoots", "requireGesture", "requireSteady", "awaitPromptGone", "requireCapturable"):
+        self.assertIn("indicator(it)", body(service, "appWindows"))
+        indicator = body(service, "indicator")
+        for piece in ("TYPE_ACCESSIBILITY_OVERLAY", "window.id >= 0", "window.id == badgeId", "window.id == controls.id"):
+            self.assertIn(piece, indicator)
+        # an overlay of ours that is neither may be a leftover approval: being ours is not enough.
+        self.assertNotRegex(indicator, r"isOwn|promptUp|packageName|root")
+        self.assertIn("identify()", source("SessionControls.kt").split("override fun onAttachedToWindow()", 1)[1].split("}", 1)[0])
+        self.assertIn("indicator(window)", body(service, "appRoot"))
+        for name in ("allowedRoots", "awaitPromptGone", "requireCapturable"):
             self.assertIn("appWindows()", body(service, name))
         manifest = (SRC.parents[3] / "AndroidManifest.xml").read_text()
         self.assertNotRegex(manifest, "WRITE_SETTINGS|WAKE_LOCK")
@@ -1206,6 +1270,21 @@ class McpContractTest(unittest.TestCase):
 
 
 class AuditTest(unittest.TestCase):
+    def test_live_audit_lifecycle(self):
+        ui = source("MainActivity.kt")
+        self.assertIn("observeAudit()", body(ui, "onResume"))
+        self.assertIn("observeAudit()", body(ui, "onPause"))
+        observe = body(ui, "observeAudit")
+        self.assertIn("!resumed || !auditShown", observe)
+        self.assertIn("auditRefresh?.close()", observe)
+        self.assertIn("ticker.removeCallbacks(readAudit)", observe)
+        self.assertLess(observe.index("observers.add(refresh)"), observe.index("refreshAudit(refresh)"))
+        read = body(ui, "refreshAudit")
+        self.assertIn("Sessions.summary()", read)
+        self.assertIn("if (auditRefresh === refresh)", read)
+        self.assertIn("AuditChanges.changed()", body(source("AuditLog.kt"), "write"))
+        self.assertIn("AuditChanges.changed()", body(source("Sessions.kt"), "admit"))
+
     assertOrder = DurableChangesTest.assertOrder
 
     def test_command_is_logged_before_it_runs_or_does_not_run(self):
@@ -1481,7 +1560,8 @@ class AuditTest(unittest.TestCase):
         log = source("AuditLog.kt")
         self.assertOrder(body(log, "recover"), "pending.addAll(changes)", "settle(ctx)", "tell()")
         # one leaves only once the log has it, whoever has looked it up. clearing retires them all.
-        self.assertOrder(body(log, "settle"), "lookUp(ctx)", "if (!c.logged) chainOf(ctx).append(listOf(c.recovered()))",
+        self.assertOrder(body(log, "settle"), "lookUp(ctx)", "if (!c.logged) {", "chainOf(ctx).append(listOf(c.recovered()))",
+                         "AuditChanges.changed()",
                          "account(c)", "pending.remove(c)", "catch (_: Exception)",
                          "unsettled = pending.isNotEmpty()", "return !unsettled")
         self.assertNotIn("pending", body(log, "lookUp"))

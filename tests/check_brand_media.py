@@ -100,15 +100,15 @@ class BrandAndMediaTest(unittest.TestCase):
                 "monochrome paths must use uniform 1.2dp arcticons strokeWidth",
             )
 
-    def test_android_brand_tokens_and_material_you_dynamic_colors(self):
-        # API < 31 dark OLED fallback keeps #09090b / #121215 / #232329 / #4caf50.
+    def test_android_brand_tokens_and_contrast(self):
+        # API < 31 dark OLED fallback keeps #09090b / #121215 / #232329 / #7de3d1.
         self.assertTrue(COLORS_DARK_XML.is_file(), "values-night/colors.xml missing")
         dark_colors = COLORS_DARK_XML.read_text(encoding="utf-8").lower()
         for name, value in (
             ("bg", "#09090b"),
             ("surface", "#121215"),
             ("border", "#232329"),
-            ("accent", "#4caf50"),
+            ("accent", "#7de3d1"),
             ("icon_bg", "#09090b"),
         ):
             self.assertRegex(
@@ -119,44 +119,36 @@ class BrandAndMediaTest(unittest.TestCase):
 
         # API < 31 light fallback exists with readable light canvas.
         light_colors = COLORS_LIGHT_XML.read_text(encoding="utf-8").lower()
-        self.assertRegex(light_colors, r'<color\s+name="bg"\s*>#f2f2f5</color>')
+        self.assertRegex(light_colors, r'<color\s+name="bg"\s*>#faf8f1</color>')
 
-        # API 31+ light + dark dynamic Material You tokens use built-in platform resources
-        # and must not leak hardcoded green (#4caf50 / #4ade80) onto UI accents.
-        for path, expected_accent in (
-            (COLORS_V31_XML, "@android:color/system_accent1_600"),
-            (COLORS_NIGHT_V31_XML, "@android:color/system_accent1_200"),
-        ):
-            self.assertTrue(path.is_file(), f"{path.relative_to(ROOT)} missing")
-            text = path.read_text(encoding="utf-8").lower()
-            ET.fromstring(text)
-            self.assertIn(expected_accent, text)
-            self.assertIn("@android:color/system_neutral1_", text)
-            self.assertNotIn("#4caf50", text, f"{path.name} must not hardcode green accent")
-            self.assertNotIn("#4ade80", text, f"{path.name} must not hardcode green status")
-
-        night_v31 = COLORS_NIGHT_V31_XML.read_text(encoding="utf-8").lower()
-        self.assertRegex(night_v31, r'<color\s+name="bg"\s*>#09090b</color>')
+        self.assertIn('<color name="accent">#005b54</color>', light_colors)
+        for path in (COLORS_V31_XML, COLORS_NIGHT_V31_XML):
+            if path.exists():
+                self.assertEqual([], ET.parse(path).findall("color"))
+        def luminance(rgb):
+            values = [int(rgb[i:i+2], 16) / 255 for i in (1, 3, 5)]
+            return sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                       for w, v in zip((.2126, .7152, .0722), values))
+        for path in (COLORS_LIGHT_XML, COLORS_DARK_XML):
+            values = {e.attrib["name"]: luminance(e.text) for e in ET.parse(path).findall("color")
+                      if len(e.text) == 7}
+            for fg, bg in (("accent", "bg"), ("fg", "surface"), ("muted", "bg"), ("on_accent", "accent")):
+                low, high = sorted((values[fg], values[bg]))
+                self.assertGreaterEqual((high + .05) / (low + .05), 4.5)
 
         # both light and dark themes disable decorative window animations.
         for theme_path in (THEMES_LIGHT_XML, THEMES_DARK_XML):
             self.assertTrue(theme_path.is_file(), f"{theme_path.relative_to(ROOT)} missing")
             self.assertIn("windowAnimationStyle", theme_path.read_text(encoding="utf-8"))
 
-        # runtime Palette helper resolves platform Material You colors on API 31+
-        # and styles both MainActivity and MimicService permission overlays.
-        self.assertTrue(PALETTE_KT.is_file(), "Palette.kt missing")
-        palette_src = PALETTE_KT.read_text(encoding="utf-8")
-        self.assertIn("Build.VERSION_CODES.S", palette_src)
-        self.assertIn("android.R.color.system_accent1_", palette_src)
-        self.assertIn("android.R.color.system_neutral1_", palette_src)
+        self.assertIn("ctx.getColor(R.color.accent)", PALETTE_KT.read_text(encoding="utf-8"))
         self.assertIn("Palette.", MAIN_ACTIVITY_KT.read_text(encoding="utf-8"))
         self.assertIn("Palette.", MIMIC_SERVICE_KT.read_text(encoding="utf-8"))
 
         # UI drawables and layouts must not hardcode green accent hex codes.
         for xml_path in (*((RES_DIR / "drawable").glob("bg_*.xml")), *((RES_DIR / "layout").glob("*.xml"))):
             body = xml_path.read_text(encoding="utf-8").lower()
-            self.assertNotIn("#4caf50", body, f"{xml_path.name} hardcodes green")
+            self.assertNotIn("#7de3d1", body, f"{xml_path.name} hardcodes green")
             self.assertNotIn("#4ade80", body, f"{xml_path.name} hardcodes green")
 
     def test_hero_media_and_makefile_target(self):

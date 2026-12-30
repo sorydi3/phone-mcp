@@ -138,17 +138,14 @@ def ui():
 
 
 def select_tab(name):
-    """tap a bottom tab (general|clients|surfaces|permissions). the tab buttons are
-    the only Buttons whose text exactly equals the tab name, so match precisely."""
+    """Open a main tab or a Settings section by its stable resource ID."""
     launch()
-    root = ui()
-    target = None
-    for n in root.iter("node"):
-        if (n.get("class") or "").endswith("Button") and (n.get("text") or "").strip().lower() == name.lower():
-            target = n
-    assert target is not None, f"tab not found: {name}"
-    tap_node(target)
-    time.sleep(0.4)
+    route = ["settings", name] if name in ("clients", "blocked", "surfaces") else [name]
+    for section in route:
+        target = next((n for n in ui().iter("node")
+                       if n.get("resource-id") == f"{PKG}:id/tab_{section}"), None)
+        assert target is not None, f"tab not found: {section}"
+        tap_node(target)
 
 
 def node_with(root, needle):
@@ -309,7 +306,7 @@ def set_approval(value):
 def set_master(value):
     """toggle the global 'enable Phone MCP' kill switch (general tab); off disables
     every surface."""
-    select_tab("general")
+    select_tab("settings")
     ensure_switch("enable Phone MCP", value)
 
 

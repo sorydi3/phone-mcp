@@ -1,3 +1,9 @@
+## 0.12.0
+
+Home shows who has access and lets you pause or stop a session. Activity updates live with receipts and expandable details. Settings brings together safety, assistants, blocked apps and connections.
+
+Approvals explain what leaves the phone and which actions may be irreversible. The session controls now distinguish accessibility overlays from the app beneath them, so a visible pill should no longer cause false own-screen refusals. Phone MCP's own screens stay off limits to assistants, and a request is refused when the app in front cannot be identified.
+
 ## install
 
 Phone MCP (`com.sorydi3.phonemcp`) is a hardened fork of khimaros/mimic (GPL-3.0). install only the `.apk` attached to this release (or a build from this repository's source).

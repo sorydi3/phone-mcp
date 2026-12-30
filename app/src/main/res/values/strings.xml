@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Phone MCP</string>
-    <string name="tab_general">general</string>
-    <string name="tab_clients">clients</string>
-    <string name="tab_surfaces">surfaces</string>
-    <string name="intro">expose this device\'s screen to local automation. enable the service, pair a client (or reveal a token), then turn on the surfaces you want.</string>
+    <string name="tab_general">Home</string>
+    <string name="tab_clients">Assistants</string>
+    <string name="tab_surfaces">Connection</string>
     <string name="service_description">exposes window viewing, interaction, and screen capture to local automation via intents and a localhost server. no off-device network, no other data.</string>
 
     <string name="service_state">accessibility service: %1$s</string>
@@ -16,43 +15,43 @@
     <string name="start_pairing">start pairing</string>
     <string name="legacy_token">reveal legacy token</string>
     <string name="clear_paired">revoke all</string>
-    <string name="cleared">all tokens revoked. every client is now rejected; start pairing or reveal a token to add one.</string>
-    <string name="code_fmt">pairing code (copied; expires in %1$ds):\n\n    %2$s\n\non the client run:  mimic pair %2$s</string>
+    <string name="cleared">all tokens revoked. every assistant is now rejected; start pairing or reveal a token to add one.</string>
+    <string name="code_fmt">pairing code (copied; expires in %1$ds):\n\n    %2$s\n\non the assistant run:  mimic pair %2$s</string>
     <string name="legacy_fmt">legacy token (copied; header x-mimic-token). the clipboard is cleared in %1$d s. the token works until %2$s:\n\n%3$s</string>
 
-    <string name="clients_title">paired clients</string>
-    <string name="no_clients">no clients yet. start pairing, or reveal a legacy token for manual config.</string>
+    <string name="clients_title">Assistants and remembered rules</string>
+    <string name="no_clients">no assistants yet. start pairing, or reveal a legacy token for manual config.</string>
     <string name="client_row_fmt">%1$s  -  %2$s  (%3$s)</string>
     <string name="expires_fmt">token works until %1$s</string>
-    <string name="expired_fmt">token expired on %1$s: this client is rejected. renew it, or revoke it and pair again.</string>
-    <string name="expiry_clock_fmt">token expiry is %1$s. this client is paused because the clock or its saved record may be wrong. check the device time.</string>
-    <string name="clock_unavailable">unable to verify the device clock. clients are paused until the clock record can be saved. check free space and try again.</string>
-    <string name="clock_behind">the device clock is more than 23 hours behind the saved estimate, or the record is damaged. repeated quick reboots can put that estimate ahead even when the clock is correct. all clients are paused. check the date and time first. confirming the time ends every token.</string>
+    <string name="expired_fmt">token expired on %1$s: this assistant is rejected. renew it, or revoke it and pair again.</string>
+    <string name="expiry_clock_fmt">token expiry is %1$s. this assistant is paused because the clock or its saved record may be wrong. check the device time.</string>
+    <string name="clock_unavailable">unable to verify the device clock. assistants are paused until the clock record can be saved. check free space and try again.</string>
+    <string name="clock_behind">the device clock is more than 23 hours behind the saved estimate, or the record is damaged. repeated quick reboots can put that estimate ahead even when the clock is correct. all assistants are paused. check the date and time first. confirming the time ends every token.</string>
     <string name="trust_clock">the clock is right</string>
     <string name="trust_clock_title">is it %1$s now?</string>
-    <string name="trust_clock_warning">confirm only after checking the date and time. repeated reboots can put the saved estimate ahead. confirming affects every token. all of them end now, even those with time left. you must renew each client you want to keep. if the clock was set back, correct it instead.</string>
+    <string name="trust_clock_warning">confirm only after checking the date and time. repeated reboots can put the saved estimate ahead. confirming affects every token. all of them end now, even those with time left. you must renew each assistant you want to keep. if the clock was set back, correct it instead.</string>
     <string name="trust_clock_no">cancel</string>
-    <string name="clock_refused">unable to verify the device time against the saved estimate. see the clients tab of Phone MCP.</string>
-    <string name="clock_not_trusted">nothing has changed for the clock: every client is still rejected. see the clients tab of Phone MCP.</string>
-    <string name="not_saved_clock">not saved: that the clock is right. every client is still rejected. free some space, then say it again.</string>
+    <string name="clock_refused">unable to verify the device time against the saved estimate. in Phone MCP, open Settings, then Assistants.</string>
+    <string name="clock_not_trusted">nothing has changed for the clock: every assistant is still rejected. in Phone MCP, open Settings, then Assistants.</string>
+    <string name="not_saved_clock">not saved: that the clock is right. every assistant is still rejected. free some space, then say it again.</string>
     <string name="used_fmt">last used %1$s</string>
     <string name="not_used">not used since Phone MCP was started</string>
     <string name="expiry_row_fmt">%1$s\n%2$s</string>
     <string name="renew">renew</string>
     <string name="renew_desc">renew %1$s</string>
-    <string name="dated_toast">tokens in Phone MCP expire now, 30 days after they were made. see its clients tab.</string>
-    <string name="not_saved_renew">not saved: the token of client %1$s was not renewed.</string>
-    <string name="loading">reading the saved clients…</string>
+    <string name="dated_toast">tokens in Phone MCP expire now, 30 days after they were made. open Settings, then Assistants.</string>
+    <string name="not_saved_renew">not saved: the token of assistant %1$s was not renewed.</string>
+    <string name="loading">reading the saved assistants…</string>
     <string name="not_saved">not saved: a change is in force now, but is not safely in storage, so a restart may undo it. tokens saved by an earlier version may still be there unencrypted. free some space, then save again.</string>
-    <string name="old_format">clients saved in an old format were found. they are not imported, so every client is rejected. to delete them and start over, tap \"revoke all\", or add a client. every client has to be paired again.</string>
-    <string name="unreadable">the saved clients could not be read, so every client is rejected. the file is damaged, or is not the one that was saved last, or the key that it is encrypted with is lost. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add a client. the blocked apps then go back to the default list, so add yours again first thing.</string>
-    <string name="storage_problem_toast">Phone MCP has a problem with its saved clients. see its clients tab.</string>
-    <string name="not_saved_client">not saved: client %1$s was not added. free some space, then pair it, or reveal a token, again.</string>
-    <string name="not_saved_mode">not saved: client %1$s was not set to allow_all, and still asks.</string>
-    <string name="not_saved_allow">not saved: your answer to allow client %1$s: %2$s %3$s. you will be asked again.</string>
-    <string name="not_saved_undeny">not saved: client %1$s is still denied: %2$s %3$s.</string>
-    <string name="not_saved_toast">Phone MCP could not save this change. see its clients tab.</string>
-    <string name="not_synced_toast">Phone MCP made this change, but it is not safely in storage: a power loss may undo it. see its clients tab.</string>
+    <string name="old_format">assistants saved in an old format were found. they are not imported, so every assistant is rejected. to delete them and start over, tap \"revoke all\", or add an assistant. every assistant has to be paired again.</string>
+    <string name="unreadable">the saved assistants could not be read, so every assistant is rejected. the file is damaged, or is not the one that was saved last, or the key that it is encrypted with is lost. \"save again\" tries to read them once more. to start over without them, tap \"revoke all\", or add an assistant. the blocked apps then go back to the default list, so add yours again first thing.</string>
+    <string name="storage_problem_toast">Phone MCP has a problem with its saved assistants. open Settings, then Assistants.</string>
+    <string name="not_saved_client">not saved: assistant %1$s was not added. free some space, then pair it, or reveal a token, again.</string>
+    <string name="not_saved_mode">not saved: assistant %1$s was not set to allow_all, and still asks.</string>
+    <string name="not_saved_allow">not saved: your answer to allow assistant %1$s: %2$s %3$s. you will be asked again.</string>
+    <string name="not_saved_undeny">not saved: assistant %1$s is still denied: %2$s %3$s.</string>
+    <string name="not_saved_toast">Phone MCP could not save this change. open Settings, then Assistants.</string>
+    <string name="not_synced_toast">Phone MCP made this change, but it is not safely in storage: a power loss may undo it. open Settings, then Assistants.</string>
     <string name="retry_save">save again</string>
     <string name="dismiss_not_saved">dismiss</string>
     <string name="revoke">revoke</string>
@@ -76,25 +75,25 @@
 
     <string name="boot">restart surfaces on boot</string>
 
-    <string name="sw_master">enable Phone MCP (all surfaces)</string>
-    <string name="approval">Session approvals required</string>
+    <string name="sw_master">Enable Phone MCP</string>
+    <string name="approval">Approvals are always required. Only the exact access you allow can continue for 10 minutes.</string>
     <string name="overlay_state">draw over apps: %1$s</string>
     <string name="overlay_perm">grant draw over apps</string>
-    <string name="prompt_title">Phone MCP: allow this action?</string>
+    <string name="prompt_title">Allow this request?</string>
     <string name="prompt_cap">15-minute limit reached. Allow %1$s (%2$s) to %3$s %4$s this once and keep the screen on?</string>
     <string name="awake_failed">Keep screen on unavailable. Android could not show the badge.</string>
     <string name="prompt_fmt">%1$s (%2$s) wants to %3$s %4$s.</string>
-    <string name="prompt_session">Allow session · 10 minutes\nThis client and app only · read, scroll up or down and Back\nBack may discard unsaved form changes.</string>
+    <string name="prompt_session">Allow 10 minutes\nOnly this assistant and app · read, scroll up or down and Back\nBack may discard unsaved form changes.</string>
     <string name="prompt_intent_fmt">One launch only. Possible secrets may be hidden.\n\n%1$s</string>
     <string name="prompt_unavailable">Phone MCP: request unavailable</string>
     <string name="prompt_acknowledge">Acknowledge</string>
     <string name="prompt_allow">Allow once</string>
-    <string name="prompt_deny">Deny</string>
+    <string name="prompt_deny">Don\'t allow</string>
     <string name="prompt_allow_desc">Phone MCP allow action</string>
     <string name="prompt_deny_desc">Phone MCP deny action</string>
 
-    <string name="tab_blocked">blocked</string>
-    <string name="blocked_intro">no client can launch, read, or control these apps, or take a screenshot while one is on screen, whatever it is allowed otherwise. the list cannot know every bank or password app: check that yours are on it, and add those that are not.</string>
+    <string name="tab_blocked">Blocked apps</string>
+    <string name="blocked_intro">no assistant can launch, read, or control these apps, or take a screenshot while one is on screen, whatever it is allowed otherwise. the list cannot know every bank or password app: check that yours are on it, and add those that are not.</string>
     <string name="block_hint">package name, e.g. com.example.bank</string>
     <string name="block_add">block app</string>
     <string name="bad_package">that is not a package name.</string>
@@ -102,13 +101,13 @@
     <string name="unblock">unblock</string>
     <string name="unblock_desc">unblock %1$s</string>
     <string name="unblock_title">unblock %1$s?</string>
-    <string name="unblock_warning">Clients can ask to use this app.</string>
-    <string name="unblock_seeded_warning">warning: this app is blocked by default because it holds money, passwords, or login codes. Clients can ask to read and control it.</string>
+    <string name="unblock_warning">Assistants can ask to use this app.</string>
+    <string name="unblock_seeded_warning">warning: this app is blocked by default because it holds money, passwords, or login codes. Assistants can ask to read and control it.</string>
     <string name="keep_blocked">keep blocked</string>
     <string name="not_saved_unblock">not saved: %1$s is still blocked.</string>
 
-    <string name="tab_audit">audit</string>
-    <string name="audit_intro">what clients asked for and what came of it, and every change to clients, their rules, blocked apps, surfaces, the server address, and fine-grained permissions. it has no tokens, typed text, or screen content. clients cannot read or clear it.</string>
+    <string name="tab_audit">Activity</string>
+    <string name="audit_intro">Activity • Live on this phone</string>
     <string name="audit_loading">checking the log…</string>
     <string name="audit_whole">whole: entries %1$d to %2$d, unchanged since they were written. to compare later, note the last hash:\n%3$s</string>
     <string name="audit_dropped">%1$d older entries were dropped to make room.</string>
@@ -124,10 +123,10 @@
     <string name="audit_export_busy">not exported: earlier exports are still being written, and there can be no more at the same time. try again once one has ended. if they hang, force-stop Phone MCP and open it again.</string>
     <string name="audit_cleared">log cleared.</string>
     <string name="audit_not_cleared">the log could not be cleared, or not completely: some or all of what was in it may still be in storage. try again.</string>
-    <string name="audit_clear_title">clear the audit log?</string>
+    <string name="audit_clear_title">clear the activity log?</string>
     <string name="audit_clear_warning">all entries are deleted for good, and none of them comes back after a restart. a new log begins, and its first entry says that the old one was cleared.</string>
     <string name="audit_keep">keep log</string>
-    <string name="audit_problem_toast">Phone MCP cannot write or check its audit log, so it refuses every command but status. see its audit tab.</string>
+    <string name="audit_problem_toast">Phone MCP cannot write or check its activity log, so it refuses every command but status. open Activity to see why.</string>
 
     <string name="mode_fmt">mode: %1$s</string>
     <string name="mode_desc">mode %1$s</string>

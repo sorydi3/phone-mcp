@@ -34,8 +34,8 @@ def parse_semver(version: str) -> tuple[int, int, int]:
 def derive_version_code(version: str) -> int:
     """mirror mimicVersionCode derivation in app/build.gradle.kts."""
     major, minor, patch = parse_semver(version)
-    if version == '0.11.0':  # one build after 0.10.3, matching Gradle
-        return 10_030_001
+    if version in ('0.11.0', '0.11.1'):  # consecutive universal builds after 0.10.3
+        return 10_030_001 + patch
     return (major * MAJOR_WEIGHT + minor * MINOR_WEIGHT + patch) * ABI_HEADROOM
 
 

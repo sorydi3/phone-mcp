@@ -270,7 +270,9 @@ object NodeTree {
     private const val CREDENTIAL_ID = "${BuildConfig.APPLICATION_ID}:id/creds"
 
     // R.id.audit_state and R.id.audit_list.
-    private val AUDIT_IDS = setOf("${BuildConfig.APPLICATION_ID}:id/audit_state", "${BuildConfig.APPLICATION_ID}:id/audit_list")
+    private val AUDIT_IDS = setOf("${BuildConfig.APPLICATION_ID}:id/audit_state", "${BuildConfig.APPLICATION_ID}:id/audit_list",
+        "${BuildConfig.APPLICATION_ID}:id/session_receipt", "${BuildConfig.APPLICATION_ID}:id/latest",
+        "${BuildConfig.APPLICATION_ID}:id/session_status")
 
     // Geometry checks must still visit hidden subtrees. A visible child can
     // extend beyond the bounds of an invisible password wrapper.

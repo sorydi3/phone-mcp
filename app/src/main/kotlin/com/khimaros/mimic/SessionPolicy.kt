@@ -56,9 +56,58 @@ object SessionPolicy {
         Extras.FILTER, Extras.FORMAT, Extras.MAX_DEPTH, Extras.TIMEOUT, Extras.WAIT, Extras.STEPS,
         Extras.SKIP_VISIBLE, Extras.X, Extras.Y, Extras.X2, Extras.Y2, Extras.DURATION, Extras.FUZZY,
         Extras.QUALITY, Extras.SCALE)
+    internal fun <T> underlying(apps: List<T>, focused: (T) -> Boolean): T? =
+        apps.singleOrNull(focused) ?: apps.singleOrNull()
+
     fun oversized(get: (String) -> String?) = arguments.any { (get(it)?.length ?: 0) > 2000 }
 
-    data class Preview(val text: String, val eligible: Boolean, val unavailable: Boolean = false) {
+    // A scroll with a query answers with the nodes it found, like find does.
+    fun readsScreen(action: String, get: (String) -> String?) =
+        ActionClass.of(action) == ActionClass.READ || action == Cmd.SCROLL && !get(Extras.QUERY).isNullOrEmpty()
+
+    // What leaves the phone if this is approved.
+    fun shares(cls: String, readsScreen: Boolean) = when {
+        cls == ActionClass.SCREENSHOT -> "Shares one screenshot of the whole screen."
+        cls == ActionClass.READ -> "Shares screen text. Screenshots off."
+        cls == ActionClass.PACKAGES -> "Shares your app list. Screenshots off."
+        readsScreen -> "Shares matching screen text and the action result. Screenshots off."
+        else -> "Shares the action result. Screenshots off."
+    }
+
+    fun actionName(action: String) = when (action) {
+        Cmd.DUMP -> "read screen"
+        Cmd.FIND -> "find on screen"
+        Cmd.WAIT -> "wait for text"
+        Cmd.GLOBAL -> "navigate"
+        Cmd.PACKAGES -> "list apps"
+        else -> action.lowercase().replace('_', ' ')
+    }
+
+    // Where a scroll's drag goes: x1, y1, x2, y2, or null for an unknown direction. Android
+    // gives a drag to the window it starts in, so it has to start below the session controls,
+    // which reserve the screen down to `reserved`. If they leave too little room, the path
+    // stays as it is, and the gesture check refuses it.
+    fun scrollPath(direction: String, w: Int, h: Int, reserved: Int): List<Int>? {
+        val cx = w / 2
+        val cy = h / 2
+        val dx = (w * Defaults.SCROLL_FRACTION / 2).toInt()
+        val dy = (h * Defaults.SCROLL_FRACTION / 2).toInt()
+        val low = cy + dy
+        val clear = if (reserved > 0) reserved + h / 50 else 0
+        val high = maxOf(cy - dy, clear).takeIf { low - it >= h / 10 } ?: (cy - dy)
+        val row = maxOf(cy, clear).takeIf { it <= low } ?: cy
+        return when (direction) {
+            "down" -> listOf(cx, low, cx, cy - dy)
+            "up" -> listOf(cx, high, cx, low)
+            "right" -> listOf(cx + dx, row, cx - dx, row)
+            "left" -> listOf(cx - dx, row, cx + dx, row)
+            else -> null
+        }
+    }
+
+    data class Preview(
+        val text: String, val eligible: Boolean, val unavailable: Boolean = false, val readsScreen: Boolean = false,
+    ) {
         fun missingTarget() = Preview("Target not found or unavailable. No action will run.\n$text", false, true)
     }
 
@@ -66,6 +115,7 @@ object SessionPolicy {
 
     fun preview(action: String, app: String, label: String?, get: (String) -> String?, details: List<String> = emptyList()): Preview {
         val read = ActionClass.of(action) == ActionClass.READ
+        val shared = readsScreen(action, get)
         val selector = read || action == Cmd.SCROLL || action == Cmd.SET_TEXT ||
             action == Cmd.CLICK && (get(Extras.BY) ?: "coords") != "coords"
         val query = get(Extras.QUERY)?.takeIf { selector || action == Cmd.PACKAGES }
@@ -111,8 +161,9 @@ object SessionPolicy {
             Cmd.PACKAGES -> "List installed launchable apps" + (query?.let { " matching $target" } ?: "")
             Cmd.GLOBAL -> "Use system navigation ${nav?.let { display(it) }}"
             Cmd.SCROLL -> "Scroll ${direction?.let { display(it) } ?: "[missing direction]"}" +
-                (query?.let { " looking for $target" } ?: "") +
-                (get(Extras.STEPS)?.toIntOrNull()?.let { " (up to $it steps)" } ?: "")
+                (if (shared) " looking for $target" else "") +
+                (get(Extras.STEPS)?.toIntOrNull()?.let { " (up to $it steps)" } ?: "") +
+                (if (shared) " and copy the matching screen text" else "")
             Cmd.CLICK -> "Activate " + if (get(Extras.BY) == null || get(Extras.BY) == "coords") point else target
             Cmd.TAP -> "Tap $point"
             Cmd.LONG_PRESS -> "Press and hold $point"
@@ -125,8 +176,9 @@ object SessionPolicy {
                 "Possible sensitive action. It may be irreversible."
             risk != null -> "Possible $risk action. It may be irreversible."
             action == Cmd.SCREENSHOT -> "Private content may be captured. Copies cannot be recalled."
-            read || action == Cmd.PACKAGES -> "The client can keep a copy. Access cannot be undone."
+            read || action == Cmd.PACKAGES -> "The assistant can keep a copy. Access cannot be undone."
             action == Cmd.SET_TEXT -> "Existing text may be lost. Undo is not guaranteed."
+            action == Cmd.SCROLL && shared -> "The view may change. The assistant can keep a copy of what it finds."
             navigation -> "The view may change or close. Back may not restore it."
             else -> "The resulting change is unknown and may be irreversible."
         }
@@ -134,7 +186,7 @@ object SessionPolicy {
         val filter = get(Extras.PACKAGE)?.takeIf { read || action == Cmd.SCROLL }
         val eligible = risk == null && (read || navigation) && value == null &&
             (filter.isNullOrBlank() || filter == app) && app !in setOf("*", "(screen)", "")
-        return Preview("$what $where.\n$reason", eligible)
+        return Preview("$what $where.\n$reason", eligible, readsScreen = shared)
     }
 }
 
@@ -174,7 +226,8 @@ class Receipt(val client: String, val start: Long, val name: String = client) {
     var end: Long? = null
     var previousApp: String? = null
     var app = ""
-    var cls = ""
+    var lastAction = ""
+        private set
     private val apps = linkedSetOf<String>()
     private val counts = linkedMapOf<String, Int>()
     var approvals = 0
@@ -183,19 +236,19 @@ class Receipt(val client: String, val start: Long, val name: String = client) {
     private var screenshots = 0
     private var dumps = 0
 
-    fun record(target: String, kind: String, action: String) {
+    fun record(target: String, kind: String, action: String, readsScreen: Boolean) {
         app = target
-        cls = kind
+        lastAction = action
         apps.add(target)
         counts[kind] = (counts[kind] ?: 0) + 1
-        if (action == Cmd.DUMP) dumps++
+        if (readsScreen) dumps++
         if (action == Cmd.SCREENSHOT) screenshots++
     }
 
     private fun identity() = if (name.isBlank() || name == client) client else "$name ($client)"
 
-    fun summary() = "Client ${identity()} · ${apps.joinToString()}\nStarted ${Date(start)}\n" +
+    fun summary() = "Assistant ${identity()} · ${apps.joinToString()}\nStarted ${Date(start)}\n" +
         (end?.let { "Ended ${Date(it)}" } ?: "In progress") +
-        "\nRequests " + counts.map { "${it.key} ${it.value}" }.joinToString() +
-        "\nScreenshots $screenshots · dumps $dumps\nApprovals $approvals · denials $denials · failures $failures"
+        "\nApps ${apps.size} · Actions requested ${counts.values.sum()}\n" + counts.map { "${it.key} ${it.value}" }.joinToString() +
+        "\nScreenshots $screenshots · screen text requests $dumps\nApprovals $approvals · denials $denials · failures $failures"
 }

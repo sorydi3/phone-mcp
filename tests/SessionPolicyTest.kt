@@ -6,6 +6,30 @@ object BuildConfig {
 }
 
 fun main() {
+    check(SessionPolicy.underlying(listOf("maps")) { false } == "maps")
+    check(SessionPolicy.underlying(listOf("maps", "phone")) { it == "phone" } == "phone")
+    check(SessionPolicy.underlying(listOf("maps", "phone")) { false } == null)
+    check(SessionPolicy.underlying(emptyList<String>()) { true } == null)
+    var scheduled = 0
+    val refresh = AuditRefresh { scheduled++ }
+    AuditChanges.observers.add(refresh)
+    repeat(100) { AuditChanges.changed() }
+    check(scheduled == 1)
+    refresh.begin()
+    repeat(100) { AuditChanges.changed() }
+    check(scheduled == 1)
+    refresh.complete()
+    check(scheduled == 2)
+    refresh.begin()
+    refresh.complete()
+    check(scheduled == 2)
+    refresh.begin()
+    refresh.request()
+    refresh.close()
+    refresh.complete()
+    refresh.request() // a writer may still have the old observer
+    check(scheduled == 2 && AuditChanges.observers.isEmpty())
+
     val grant = SessionGrant("friend", "notes", 100, 50)
     fun preview(action: String, vararg fields: Pair<String, String>) =
         SessionPolicy.preview(action, "notes", get = mapOf(*fields)::get)
@@ -119,14 +143,56 @@ fun main() {
     state.kill()
     check(!state.paused && state.grant == null)
 
+    // A scroll with a query answers with screen nodes, so the approval and the receipt say so.
+    val found = preview(Cmd.SCROLL, Extras.DIRECTION to "down", Extras.QUERY to "battery")
+    check(found.readsScreen && found.eligible)
+    check("copy the matching screen text" in found.text && "keep a copy" in found.text)
+    check("screen text" in SessionPolicy.shares(ActionClass.INTERACT, found.readsScreen))
+    for (plain in listOf(preview(Cmd.SCROLL, Extras.DIRECTION to "down"),
+        preview(Cmd.SCROLL, Extras.DIRECTION to "down", Extras.QUERY to ""),
+        preview(Cmd.CLICK, Extras.BY to "text", Extras.QUERY to "battery"))) {
+        check(!plain.readsScreen && "copy" !in plain.text)
+        check("screen text" !in SessionPolicy.shares(ActionClass.INTERACT, plain.readsScreen))
+    }
+    for (read in listOf(Cmd.DUMP, Cmd.FIND, Cmd.WAIT)) check(preview(read).readsScreen)
+
+    // The controls name the action, not its class.
+    val acts = listOf(Cmd.TAP, Cmd.LONG_PRESS, Cmd.SWIPE, Cmd.CLICK, Cmd.SCROLL, Cmd.GLOBAL)
+    check(acts.map { SessionPolicy.actionName(it) }.toSet().size == acts.size)
+    check(SessionPolicy.actionName(Cmd.TAP) == "tap" && SessionPolicy.actionName(Cmd.SCROLL) == "scroll")
+    check(SessionPolicy.actionName(Cmd.LONG_PRESS) == "long press")
+
+    // Drags start below the session controls: portrait, landscape, and at their full height.
+    check(SessionPolicy.scrollPath("up", 1000, 2000, 0) == listOf(500, 500, 500, 1500))
+    check(SessionPolicy.scrollPath("up", 1000, 2000, 300) == listOf(500, 500, 500, 1500))
+    check(SessionPolicy.scrollPath("down", 1000, 2000, 1100) == listOf(500, 1500, 500, 500))
+    check(SessionPolicy.scrollPath("diagonal", 1000, 2000, 0) == null)
+    for ((w, h) in listOf(1080 to 2400, 2400 to 1080, 480 to 320)) {
+        val reserved = h / 2 + h / 15 // half the screen, below a status bar
+        for (direction in listOf("up", "down", "left", "right")) {
+            val (x1, y1, x2, y2) = SessionPolicy.scrollPath(direction, w, h, reserved)!!
+            check(y1 > reserved && y1 < h && x1 in 1 until w) { "$direction starts on the controls" }
+            check(maxOf(kotlin.math.abs(x2 - x1), kotlin.math.abs(y2 - y1)) >= h / 10)
+        }
+        val up = SessionPolicy.scrollPath("up", w, h, reserved)!!
+        check(up[3] > up[1]) { "never turned around" }
+        // No room: left to be refused, not reversed.
+        check(SessionPolicy.scrollPath("up", w, h, h * 3 / 4)!!.let { it[1] < it[3] && it[1] <= h / 4 })
+    }
+
     val receipt = Receipt("friend", 100)
-    receipt.record("notes", ActionClass.READ, Cmd.DUMP)
-    receipt.record("notes", ActionClass.READ, Cmd.FIND)
-    receipt.record("mail", ActionClass.SCREENSHOT, Cmd.SCREENSHOT)
+    receipt.record("notes", ActionClass.READ, Cmd.DUMP, true)
+    receipt.record("notes", ActionClass.READ, Cmd.FIND, true)
+    val scrolls = Receipt("friend", 100)
+    scrolls.record("notes", ActionClass.INTERACT, Cmd.SCROLL, false)
+    check("screen text requests 0" in scrolls.summary())
+    scrolls.record("notes", ActionClass.INTERACT, Cmd.SCROLL, true)
+    check("screen text requests 1" in scrolls.summary() && "interact 2" in scrolls.summary())
+    receipt.record("mail", ActionClass.SCREENSHOT, Cmd.SCREENSHOT, false)
     receipt.approvals++
     receipt.denials++
     receipt.failures++
     receipt.end = 200
-    check(listOf("friend", "notes", "mail", "read 2", "Screenshots 1", "dumps 1", "Approvals 1",
+    check(listOf("friend", "notes", "mail", "read 2", "Screenshots 1", "screen text requests 2", "Apps 2", "Actions requested 3", "Approvals 1",
         "denials 1", "failures 1", "Started", "Ended").all { it in receipt.summary() })
 }

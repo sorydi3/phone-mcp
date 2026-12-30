@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """static checks on the release workflow, fork install docs, bind wording, listener wiring, and bump.py."""
 
+import ast
 import pathlib
 import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -178,6 +180,41 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertNotRegex(docs, r"-(store|key)pass\b")
         ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
         self.assertIn("*.jks", ignored)
+
+
+class SmokeGateTest(unittest.TestCase):
+    """ci checks the smoke report against a list of names, which has to be all of the marked tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        ci = WORKFLOW.with_name("ci.yml").read_text(encoding="utf-8")
+        cls.script = textwrap.dedent(ci.split("python3 - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0])
+        assign = next(n for n in ast.parse(cls.script).body
+                      if isinstance(n, ast.Assign) and n.targets[0].id == "expected")
+        cls.names = [ast.literal_eval(name) for name in assign.value.elts]
+
+    def test_names_are_exactly_the_marked_tests(self):
+        tree = ast.parse((ROOT / "tests/test_e2e.py").read_text(encoding="utf-8"))
+        marked = [f.name for f in tree.body if isinstance(f, ast.FunctionDef)
+                  and any(ast.unparse(d) == "pytest.mark.emulator_smoke" for d in f.decorator_list)]
+        self.assertEqual(sorted(name.split("[", 1)[0] for name in self.names), sorted(marked))
+        self.assertEqual(len(self.names), 11)
+
+    def run_gate(self, names, skipped=None):
+        cases = "".join(f'<testcase name="{n}">{"<skipped/>" if n == skipped else ""}</testcase>' for n in names)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = pathlib.Path(tmp) / "diagnostics/smoke.xml"
+            report.parent.mkdir()
+            report.write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>", encoding="utf-8")
+            return subprocess.run([sys.executable, "-c", self.script], cwd=tmp, capture_output=True, text=True)
+
+    def test_gate_takes_all_of_them_and_nothing_else(self):
+        proc = self.run_gate(self.names)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for proc in (self.run_gate(self.names[1:]), self.run_gate(self.names, skipped=self.names[0]),
+                     self.run_gate(self.names + ["test_other"]), self.run_gate(self.names + self.names[:1])):
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Expected all 11 smoke tests without skips", proc.stderr)
 
 
 class IdentityTest(unittest.TestCase):
@@ -550,6 +587,11 @@ class BumpScriptTest(unittest.TestCase):
         self.assertIn('val mimicVersionName = "0.10.0"', updated)
         self.assertIn("0.9.6 (9060000) -> 0.10.0 (10000000)", proc.stdout)
         self.assertIn('git commit -am "release v0.10.0" && git tag v0.10.0', proc.stdout)
+
+    def test_audit_patch_version_code(self):
+        proc, _ = self._run_bump("0.11.0", "--level", "patch")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("0.11.0 (10030001) -> 0.11.1 (10030002)", proc.stdout)
 
     def test_patch_major_and_explicit_version(self):
         proc, updated = self._run_bump("0.6.0", "--level", "patch")

@@ -196,7 +196,7 @@ object Commands {
                 permit.commit {
                     if (!permit.sessionCurrent() || Sessions.paused() ||
                         (!approved && !Sessions.owns(attempt))) throw Access.Revoked()
-                    Sessions.admit(attempt, target, cls, action)
+                    Sessions.admit(attempt, target, cls, action, preview.readsScreen)
                 }
                 MimicService.instance?.refreshControls()
                 val foreground = MimicService.instance?.settledForeground()
@@ -220,7 +220,10 @@ object Commands {
                                             SystemClock.elapsedRealtime()) == true)
                                 }
                             }
-                            if (result.ok && launch != null) Access.exclusive { attempt.previousApp = previous }
+                            if (result.ok && launch != null) Access.exclusive {
+                                attempt.previousApp = previous
+                                AuditChanges.changed()
+                            }
                             succeeded = result.ok
                             result
                         }
@@ -295,7 +298,12 @@ object Commands {
             entry.log(AuditLog.REVOKED)
             throw e
         } finally {
-            if (!succeeded) Access.exclusive { receipt?.let { if (deniedRequest) it.denials++ else it.failures++ } }
+            if (!succeeded) Access.exclusive {
+                receipt?.let {
+                    if (deniedRequest) it.denials++ else it.failures++
+                    AuditChanges.changed()
+                }
+            }
         }
     }
 
@@ -368,6 +376,7 @@ object Commands {
             val inTime = permit.commit {
                 if (!stands() || !permit.sessionCurrent() || Sessions.paused()) throw Access.Revoked()
                 receipt.approvals++
+                AuditChanges.changed()
                 SystemClock.uptimeMillis() < endBy
             }
             if (!inTime) {

@@ -381,7 +381,10 @@ object AuditLog {
         if (pending.isNotEmpty()) try {
             lookUp(ctx)
             for (c in pending.toList()) {
-                if (!c.logged) chainOf(ctx).append(listOf(c.recovered()))
+                if (!c.logged) {
+                    chainOf(ctx).append(listOf(c.recovered()))
+                    AuditChanges.changed()
+                }
                 account(c)
                 pending.remove(c)
             }
@@ -488,6 +491,8 @@ object AuditLog {
                 } catch (e: Exception) {
                     unchecked.addAll(tried)  // the new log may count all the same
                     throw e
+                } finally {
+                    AuditChanges.changed()
                 }
                 for (c in tried) account(c)
                 unchecked.clear()
@@ -525,6 +530,7 @@ object AuditLog {
             return false
         } finally {
             tell()
+            AuditChanges.changed()
         }
     }
 

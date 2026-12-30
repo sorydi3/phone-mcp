@@ -233,7 +233,7 @@ that local server require.
 - R7.5 the bind interface is chosen in the ui from loopback and each detected
   vpn tunnel address, shown with its interface name; a non-loopback choice is
   flagged as plain http over a vpn that mimic cannot identify.
-- R7.6 the general tab offers a global kill switch that disables every surface at
+- R7.6 the Settings tab offers a global kill switch that disables every surface at
   once (the intents receiver and the http/mcp server) and restores them when turned
   back on; it is kept in sync with the per-surface toggles. while the server runs it
   posts an ongoing notification that opens the app when tapped; the notification

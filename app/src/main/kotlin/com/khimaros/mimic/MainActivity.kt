@@ -156,10 +156,6 @@ class MainActivity : Activity() {
             isChecked = AppState.keepAwake(this@MainActivity)
             setOnCheckedChangeListener { _, on -> AppState.setKeepAwake(this@MainActivity, on) }
         }
-        findViewById<Switch>(R.id.sw_approval).apply {
-            isChecked = true
-            isEnabled = false
-        }
         findViewById<Button>(R.id.grant_overlay).setOnClickListener {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
@@ -172,35 +168,110 @@ class MainActivity : Activity() {
 
     // bottom tabs: show one page at a time, dim the inactive tab labels.
     private fun setupTabs() {
-        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients, R.id.page_blocked, R.id.page_audit)
+        pages = listOf(R.id.page_general, R.id.page_surfaces, R.id.page_clients, R.id.page_blocked, R.id.page_audit, R.id.page_settings)
             .map { findViewById<View>(it) }
-        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked, R.id.tab_audit)
+        tabs = listOf(R.id.tab_general, R.id.tab_surfaces, R.id.tab_clients, R.id.tab_blocked, R.id.tab_audit, R.id.tab_settings)
             .map { findViewById<Button>(it) }
         tabs.forEachIndexed { i, b -> b.setOnClickListener { showTab(i) } }
+        findViewById<Button>(R.id.assistants).setOnClickListener { showTab(2) }
+        findViewById<Button>(R.id.blocked).setOnClickListener { showTab(3) }
+        findViewById<Button>(R.id.turn_off).setOnClickListener {
+            AppState.setAllSurfaces(this, false)
+            syncSurfaceSwitches()
+            syncMaster()
+        }
+        findViewById<Button>(R.id.details).setOnClickListener {
+            val log = findViewById<TextView>(R.id.audit_list)
+            log.visibility = if (log.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            (it as Button).text = if (log.visibility == View.VISIBLE) "Hide technical details" else "Technical details"
+        }
+        for (id in listOf(R.id.rule_search, R.id.block_search)) {
+            findViewById<EditText>(id).addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { refresh() }
+            })
+        }
         showTab(0)
     }
 
     private fun showTab(index: Int) {
+        findViewById<View>(R.id.content_scroll).scrollTo(0, 0)
+        ticker.removeCallbacks(homeTick)
         pages.forEachIndexed { i, p -> p.visibility = if (i == index) View.VISIBLE else View.GONE }
         tabs.forEachIndexed { i, b ->
-            b.setTextColor(if (i == index) palette.accent else palette.muted)
+            b.isSelected = i == index || i == 5 && index in 1..3
+            b.setTextColor(if (b.isSelected) palette.accent else palette.muted)
         }
         // keeps the log, and a token or code on the clients tab, out of screenshots, screen
         // recordings, and the picture of this app in recents. a client that dumps the screen gets
         // them masked (see NodeTree.secret).
-        auditShown = pages[index].id == R.id.page_audit
+        auditShown = pages[index].id == R.id.page_audit || index == 0
         if (auditShown || pages[index].id == R.id.page_clients) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        refreshAudit()
+        observeAudit()
     }
 
-    // the audit tab. the files are read and checked off the main thread. it shows the log as it
-    // was when the tab was opened, or this activity came back to it.
-    private fun refreshAudit() {
+    private var resumed = false
+    private var auditRefresh: AuditRefresh? = null
+    private val readAudit = Runnable {
+        auditRefresh?.let {
+            it.begin()
+            refreshAudit(it)
+        }
+    }
+
+    private fun observeAudit() {
+        if (!resumed || !auditShown) {
+            auditRefresh?.close()
+            auditRefresh = null
+            ticker.removeCallbacks(readAudit)
+            if (!auditShown) findViewById<TextView>(R.id.audit_list).text = ""
+            return
+        }
+        if (auditRefresh != null) { auditRefresh?.request(); return }
+        val refresh = AuditRefresh { ticker.postDelayed(readAudit, 300L) }
+        auditRefresh = refresh
+        refresh.begin()
+        AuditChanges.observers.add(refresh)
+        refreshAudit(refresh)
+    }
+
+    private val homeTick = Runnable { updateHome() }
+
+    private fun updateHome() {
+        ticker.removeCallbacks(homeTick)
+        if (!resumed || pages.first().visibility != View.VISIBLE) return
+        val session = Sessions.home()
+        findViewById<TextView>(R.id.session_status).text = session?.second ?: when {
+            !AppState.anySurface(this) -> "Access is off. No assistant can make requests."
+            !MimicService.isEnabled() -> "No session. Open Settings to connect the accessibility service."
+            else -> "No active session. You decide when to allow a request."
+        }
+        findViewById<Button>(R.id.home_pause).apply {
+            visibility = if (session == null) View.GONE else View.VISIBLE
+            isEnabled = !Access.exclusive { Sessions.paused() }
+            text = if (isEnabled) "Pause" else "Paused"
+            setOnClickListener { Sessions.pause(); updateHome() }
+        }
+        findViewById<Button>(R.id.home_stop).apply {
+            visibility = if (session == null) View.GONE else View.VISIBLE
+            setOnClickListener { session?.let { Sessions.stop(this@MainActivity, it.first) }; updateHome() }
+        }
+        if (session != null) ticker.postDelayed(homeTick, 1000)
+    }
+
+    private fun latest(line: String): String = runCatching {
+        val event = JSONObject(line.substringAfter(' '))
+        val what = event.optString("cmd", event.getString("k")).replace('_', ' ').replace("client", "assistant")
+        listOf(what, event.optString("outcome").replace('_', ' '), time(event.getLong("t")))
+            .filter { it.isNotBlank() }.joinToString(" · ")
+    }.getOrDefault("See Activity for details")
+
+    private fun refreshAudit(refresh: AuditRefresh) {
+        updateHome()
         val state = findViewById<TextView>(R.id.audit_state)
         val list = findViewById<TextView>(R.id.audit_list)
-        list.text = ""
-        if (!auditShown) return
         findViewById<TextView>(R.id.session_receipt).text =
             "Session receipts\n" + Sessions.summary() + "\nBack in the overlay only navigates. Copies and edits cannot be undone here."
         val previous = Sessions.previousApp()?.takeUnless { Blocklist.blocks(this, it) }
@@ -221,17 +292,20 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.session_resume).apply {
             visibility = if (Access.exclusive { Sessions.paused() }) View.VISIBLE else View.GONE
-            setOnClickListener { MimicService.instance?.resumeSession(); refreshAudit() }
+            setOnClickListener { MimicService.instance?.resumeSession(); auditRefresh?.request() }
         }
-        state.text = getString(R.string.audit_loading)
+        if (list.text.isEmpty()) state.text = getString(R.string.audit_loading)
         val app = applicationContext
         AUDITOR.execute {
             val view = try { AuditLog.view(app, AUDIT_SHOWN) } catch (_: Exception) { null }
             val text = view?.lines?.asReversed()?.joinToString("\n\n") { auditEntry(it) } ?: ""
             ticker.post {
-                if (auditShown) {
+                if (auditRefresh === refresh) {
+                    findViewById<TextView>(R.id.latest).text =
+                        if (view == null) "Activity unavailable" else view.lines.lastOrNull()?.let { latest(it) } ?: "No activity yet"
                     state.text = auditState(view)
-                    list.text = text
+                    if (list.text != text) list.text = text
+                    refresh.complete()
                 }
             }
         }
@@ -317,7 +391,7 @@ class MainActivity : Activity() {
     private fun tellAudit(app: Context, text: Int) {
         ticker.post {
             Toast.makeText(app, text, Toast.LENGTH_LONG).show()
-            refreshAudit()
+            auditRefresh?.request()
         }
     }
 
@@ -398,11 +472,15 @@ class MainActivity : Activity() {
         HostService.onBoundChanged = boundListener
         updateAddress()
         onChanged = changedListener
-        refreshAudit()
+        resumed = true
+        observeAudit()
     }
 
     override fun onPause() {
         presenting++
+        ticker.removeCallbacks(homeTick)
+        resumed = false
+        observeAudit()
         if (KeepAwake.onWindowChanged === awakeListener) KeepAwake.onWindowChanged = null
         if (HostService.onBoundChanged === boundListener) HostService.onBoundChanged = null
         if (Storage.onChanged === storageListener) Storage.onChanged = null
@@ -479,11 +557,17 @@ class MainActivity : Activity() {
         showNotSaved(Storage.problem(), Storage.failures())
         showClock()
         val records = TokenStore.list(this)
+        findViewById<Button>(R.id.assistants).text = "Assistants · ${records.size}"
         if (records.isEmpty()) {
             clients.addView(mutedText(getString(R.string.no_clients)))
             return
         }
-        for (r in records) clients.addView(clientRow(r))
+        val query = findViewById<EditText>(R.id.rule_search).text.toString().trim()
+        for (r in records) {
+            if (query.isBlank() || "${r.label} ${r.id}".contains(query, true) ||
+                Permissions.rules(this, r.id).any { "${it.cls} ${it.target} ${if (it.allow) "allow" else "deny"}".contains(query, true) })
+                clients.addView(clientRow(r))
+        }
     }
 
     // above the list too: that the clock was set back, and the only way to say that it is right.
@@ -547,7 +631,11 @@ class MainActivity : Activity() {
         val editable = loaded && Storage.problem() !in listOf(Storage.Problem.UNREADABLE, Storage.Problem.OLD_FORMAT)
         findViewById<Button>(R.id.block_add).isEnabled = editable
         list.removeAllViews()
-        if (loaded) for (pkg in Blocklist.list(this)) list.addView(blockedRow(pkg, editable))
+        if (!loaded) return
+        val packages = Blocklist.list(this)
+        findViewById<Button>(R.id.blocked).text = "Blocked apps · ${packages.size}"
+        val query = findViewById<EditText>(R.id.block_search).text.toString().trim()
+        for (pkg in packages) if (pkg.contains(query, true)) list.addView(blockedRow(pkg, editable))
     }
 
     private fun blockedRow(pkg: String, editable: Boolean): View {

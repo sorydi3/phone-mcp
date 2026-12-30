@@ -65,12 +65,24 @@ internal object Sessions {
 
     fun epoch() = state.epoch
     fun paused() = state.paused
+    fun home() = Access.exclusive {
+        current?.let {
+            val scope = grant()
+            val remaining = scope?.remaining(now(), tick())
+            val status = if (state.paused) "Paused" else "Active"
+            val access = if (remaining == null) "Ask each time" else
+                "${(remaining + 59999) / 60000} min left · Read screen text, scroll vertically and go back"
+            val data = if (scope == null) "No ongoing screen access" else "Screen text shared · Screenshots off"
+            it.client to "$status · ${it.name} (${it.client})\n${scope?.app ?: it.app}\n$access\n$data\nLast action · ${SessionPolicy.actionName(it.lastAction)}"
+        }
+    }
+
     fun summary() = Access.exclusive {
         listOfNotNull(current, last).joinToString("\n\n") { it.summary() }.ifEmpty { "No requests this run." }
     }
 
     private fun finish() {
-        current?.let { it.end = now(); last = it }
+        current?.let { it.end = now(); last = it; AuditChanges.changed() }
         current = null
         forget()
     }
@@ -94,6 +106,7 @@ internal object Sessions {
     fun pause() = Access.exclusive {
         if (current != null && !state.paused) {
             state.pause()
+            AuditChanges.changed()
             KeepAwake.clear("paused")
             MimicService.instance?.refreshControls()
         }
@@ -103,6 +116,7 @@ internal object Sessions {
         if (state.paused && front.isNotBlank() && KeepAwake.interactive()) {
             grant() // Drop invalid snapshots and clock failures even when returning to the same app.
             state.resume(front, now(), tick())
+            AuditChanges.changed()
             if (state.grant == null) forget()
             MimicService.instance?.refreshControls()
         }
@@ -128,7 +142,7 @@ internal object Sessions {
         return current?.takeIf { it.client == id } ?: pendingByClient.getOrPut(id) { Receipt(id, now(), name) }
     }
 
-    fun admit(receipt: Receipt, app: String, cls: String, action: String) {
+    fun admit(receipt: Receipt, app: String, cls: String, action: String, readsScreen: Boolean) {
         check(Access.held())
         if (current !== receipt) {
             if (receipt.end != null || pendingByClient.remove(receipt.client) !== receipt) throw Access.Revoked()
@@ -136,7 +150,8 @@ internal object Sessions {
             current = receipt
         }
         idleSince = tick()
-        receipt.record(app, cls, action)
+        receipt.record(app, cls, action, readsScreen)
+        AuditChanges.changed()
     }
 
     fun grant(): SessionGrant? {
@@ -171,7 +186,7 @@ internal object Sessions {
         if (!saved) MimicService.instance?.tellNotSaved()
     }
 
-    data class Badge(val client: String, val name: String, val app: String, val cls: String, val paused: Boolean, val seconds: Long?)
+    data class Badge(val client: String, val name: String, val app: String, val action: String, val paused: Boolean, val seconds: Long?)
 
     fun badge(front: String?, unlocked: Boolean, prompting: Boolean) = Access.exclusive {
         val active = state.grant != null
@@ -179,7 +194,7 @@ internal object Sessions {
         if (current != null && !state.paused && grant == null && (active || tick() - idleSince >= SessionPolicy.TTL)) finish()
         current?.let {
             if (!unlocked || (!prompting && grant != null && front != grant.app)) pause()
-            Badge(it.client, it.name, grant?.app ?: it.app, it.cls, state.paused,
+            Badge(it.client, it.name, grant?.app ?: it.app, SessionPolicy.actionName(it.lastAction), state.paused,
                 grant?.let { g -> (g.remaining(now(), tick()) + 999) / 1000 })
         }
     }

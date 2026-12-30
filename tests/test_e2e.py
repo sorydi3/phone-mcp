@@ -22,6 +22,12 @@ def _button(title):
     return next(n for n in adb.prompt_ui().iter("node") if n.get("text", "").lower() == title.lower())
 
 
+def _prompt_button(name):
+    """allow, session or deny, by its exact resource id: the explanation above the buttons
+    names them too."""
+    return next(n for n in adb.prompt_ui().iter("node") if n.get("resource-id") == f"{adb.PKG}:id/prompt_{name}")
+
+
 def _approve_once(call, *args, **kwargs):
     """Only for a single expected prompt on the isolated test device."""
     with ThreadPoolExecutor(1) as pool:
@@ -256,7 +262,7 @@ def test_invalid_legacy_preference_cannot_skip_approval(same_process, token):
         adb.hook("break_approval", value="true")
         conn = adb.connect(adb.post_bytes("/v1/packages", token, {}))
         adb.wait_prompt()
-        adb.tap_node(_button("Deny"))
+        adb.tap_node(_button("Don't allow"))
         assert b"permission_denied" in adb.drain(conn)
     finally:
         adb.hook("break_approval", value="false")
@@ -2344,7 +2350,7 @@ def test_unsaved_answer_is_shown_and_can_be_retried(token):
     assert result["unsaved"] is False and result["failures"] == 1, result
     adb.recreate()
     adb.select_tab("clients")
-    assert adb.find_scrolling(f"allow client {client_id}") is not None, "the ui does not say so"
+    assert adb.find_scrolling(f"allow assistant {client_id}") is not None, "the ui does not say so"
     button = adb.find_scrolling("save again")
     assert button is not None, "the ui does not offer to try again"
     adb.tap_node(button)
@@ -2694,9 +2700,11 @@ def test_prompt_waits_until_a_gesture_has_ended(token, ms, interrupt):
 
 
 def test_no_prompt_while_it_is_unknown_whether_a_gesture_has_ended(token):
-    # the wait for android's word timed out. once it comes, all is well again.
+    # the wait for android's word timed out. once it comes, all is well again. until then the
+    # session controls must not change under the finger either.
     _settings_main()
-    assert adb.hook("gesture_unreported") == {"performed": False, "refused": BUSY, "asked": True}
+    assert adb.hook("gesture_unreported") == {
+        "performed": False, "refused": BUSY, "reshaped": False, "reshaped_after": True, "asked": True}
 
 
 def test_no_prompt_while_a_scroll_has_not_been_lifted(token):
@@ -2704,7 +2712,7 @@ def test_no_prompt_while_a_scroll_has_not_been_lifted(token):
     # later gesture ends it.
     _settings_main()
     assert adb.hook("scroll_not_lifted") == {
-        "performed": False, "refused": BUSY, "kept": True, "tapped": True, "asked": True}
+        "performed": False, "refused": BUSY, "kept": True, "reshaped": False, "tapped": True, "asked": True}
 
 
 def test_intent_in_line_behind_a_prompt_gives_up_in_time(approval_on, token):
@@ -2774,8 +2782,7 @@ def test_waiting_prompt_does_not_interrupt_an_approved_command(approval_on, toke
     adb.wait_prompt()
     second = adb.connect(adb.post_bytes("/v1/packages", second_token, {}))
     time.sleep(1)  # let it get in line
-    shown = adb.prompt_ui()
-    adb.tap_node(adb.node_with(shown, "Allow session" if session else "Allow once"))
+    adb.tap_node(_prompt_button("session" if session else "allow"))
     # it runs for its whole time. the other prompt would put mimic in front, and end it. do
     # not look at the ui meanwhile: uiautomator suspends the accessibility service.
     answer = adb.drain(first)
@@ -3055,7 +3062,7 @@ def test_mcp_approval_denial(approval_on, token):
         call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "mimic_packages"}}
         conn = adb.connect(adb.post_bytes("/mcp", client_token, call))
         adb.wait_prompt()
-        adb.tap_node(_button("Deny"))
+        adb.tap_node(_button("Don't allow"))
         reply = json.loads(adb.drain(conn).split(b"\r\n\r\n", 1)[1])
         assert reply["id"] == 7 and "error" not in reply
         assert reply["result"]["isError"] is True
@@ -3068,7 +3075,7 @@ def test_audit_log_has_the_users_denial(audit, approval_on, token):
     client_token, client_id = _ask_client("refusedclient")
     conn = adb.connect(adb.post_bytes("/v1/packages", client_token, {}))
     adb.wait_prompt()
-    adb.tap_node(_button("Deny"))
+    adb.tap_node(_button("Don't allow"))
     assert b"permission_denied" in adb.drain(conn)
     entries = [e for e in _since(0) if e.get("client") == client_id and e["k"] in ("command", "rule_added")]
     assert [(e["k"], e.get("outcome") or e["answer"]) for e in entries] == [
@@ -3082,7 +3089,7 @@ def test_denial_applies_once_and_does_not_create_a_rule(audit, approval_on, toke
         for _ in range(2):
             conn = adb.connect(adb.post_bytes("/v1/packages", client, {}))
             adb.wait_prompt()
-            adb.tap_node(_button("Deny"))
+            adb.tap_node(_button("Don't allow"))
             assert b"permission_denied" in adb.drain(conn)
             assert adb.rules(identity) == []
     finally:
@@ -3739,7 +3746,7 @@ def test_entries_of_one_request_can_be_told_from_others(audit, token):
     _settings_main()
     conn = adb.connect(adb.post_bytes("/v1/dump", token, {"format": "compact"}))
     adb.wait_prompt()
-    adb.tap_node(adb.node_with(adb.prompt_ui(), "Allow session"))
+    adb.tap_node(adb.node_with(adb.prompt_ui(), "Allow 10 minutes"))
     assert b'"ok":true' in adb.drain(conn)
     # Exercise both transports concurrently under the same read session.
     # two at a time over http: a request counts until just after its answer has been sent.
@@ -4097,7 +4104,7 @@ def session_client(token, request):
             raw = adb.drain(conn)
             body = json.loads(raw.partition(b"\r\n\r\n")[2])
             raise AssertionError(f"session request without prompt: {body.get('error')}")
-        button = adb.node_with(adb.prompt_ui(), "Allow session")
+        button = adb.node_with(adb.prompt_ui(), "Allow 10 minutes")
         assert "unsaved" in button.get("text").lower()
         adb.tap_prompt_button(button)
         assert b'"ok":true' in adb.drain(conn)
@@ -4128,6 +4135,7 @@ def test_talkback_pause_resume_and_stop(session_client):
 @pytest.mark.emulator_smoke
 def test_talkback_back_pauses_before_navigation(session_client):
     client, _ = session_client
+    _session_button("More")
     assert _session_button("Back")["front"] == SETTINGS
     assert "paused" in adb.http("POST", "/v1/packages", client, {})[1]["error"]
 
@@ -4136,7 +4144,8 @@ def test_talkback_back_pauses_before_navigation(session_client):
 def test_talkback_kill_disables_all_surfaces(session_client):
     client, _ = session_client
     try:
-        _session_button("Kill")
+        # in sight at once, without opening More.
+        _session_button("Turn off")
         time.sleep(1)
         assert _http_unreachable(client)
         assert adb.broadcast("STATUS", token=client) is None
@@ -4149,14 +4158,45 @@ def test_talkback_kill_disables_all_surfaces(session_client):
     _deny_preview(client, "dump", {}, eligible=True)
 
 
+@pytest.mark.emulator_smoke
+def test_scroll_up_starts_below_expanded_controls(session_client):
+    client, _ = session_client
+    rotation = [adb.shell("settings", "get", "system", key).strip() for key in ("accelerometer_rotation", "user_rotation")]
+    try:
+        # in landscape the controls take up the most of the screen's height.
+        adb.shell("settings", "put", "system", "accelerometer_rotation", "0")
+        adb.shell("settings", "put", "system", "user_rotation", "1")
+        time.sleep(2)
+        if _session_button("Pause", click=False)["status"].startswith("Paused"):
+            _session_button("Resume")
+        _session_button("More")
+        _session_button("Back", click=False)
+        for direction in ("down", "up"):
+            _, result = adb.http("POST", "/v1/scroll", client, {"direction": direction}, timeout=15)
+            assert result["ok"] and result["data"]["performed"], (direction, result)
+        # what it did, not only that it interacts.
+        assert "· scroll" in _session_button("Pause", click=False)["status"]
+    finally:
+        for key, value in zip(("accelerometer_rotation", "user_rotation"), rotation):
+            adb.shell("settings", "put", "system", key, "0" if value == "null" else value)
+        time.sleep(2)
+
+
+def test_scroll_with_a_query_says_that_it_shares_the_screen(session_client, token):
+    query = _deny_preview(token, "scroll", {"direction": "down", "query": "battery"}, eligible=True)
+    assert "copy the matching screen text" in query and "Shares matching screen text" in query
+    plain = _deny_preview(token, "scroll", {"direction": "down"}, eligible=True)
+    assert "Shares the action result" in plain and "screen text" not in plain
+
+
 @pytest.mark.parametrize("direction", ["left", "right", "", None, "diagonal"])
 def test_session_refuses_nonvertical_delegation(session_client, direction):
     client, _ = session_client
     args = {} if direction is None else {"direction": direction}
     conn = adb.connect(adb.post_bytes("/v1/scroll", client, args))
     adb.wait_prompt()
-    assert adb.node_with(adb.prompt_ui(), "Allow session") is None
-    adb.tap_node(_button("Deny"))
+    assert adb.node_with(adb.prompt_ui(), "Allow 10 minutes") is None
+    adb.tap_node(_button("Don't allow"))
     assert b"permission_denied" in adb.drain(conn)
 
 
@@ -4164,7 +4204,7 @@ def test_other_client_denial_does_not_displace_session(session_client, token):
     client, identity = session_client
     conn = adb.connect(adb.post_bytes("/v1/packages", token, {}))
     adb.wait_prompt()
-    adb.tap_node(_button("Deny"))
+    adb.tap_node(_button("Don't allow"))
     assert b"permission_denied" in adb.drain(conn)
     assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
     _session_button("Stop")
@@ -4191,7 +4231,7 @@ def test_masked_intent_shows_destination(launcher):
         assert adb.node_with(shown, part) is not None
     for part in ("alice:private", "hideMe", "exactly this"):
         assert adb.node_with(shown, part) is None
-    adb.tap_node(_button("Deny"))
+    adb.tap_node(_button("Don't allow"))
     assert b"permission_denied" in adb.drain(conn)
 
 
@@ -4230,9 +4270,9 @@ def test_selector_miss_needs_prompt(session_client):
     assert adb.node_with(shown, "Target not found") is not None
     assert adb.node_with(shown, query["query"]) is not None
     assert acknowledge.get("text") == "Acknowledge"
-    assert adb.node_with(shown, "Deny") is not None
+    assert adb.node_with(shown, "Don't allow") is not None
     assert adb.node_with(shown, "Allow once") is None
-    assert adb.node_with(shown, "Allow session") is None
+    assert adb.node_with(shown, "Allow 10 minutes") is None
     adb.tap_node(acknowledge)
     assert b"cannot verify target" in adb.drain(conn)
 
@@ -4248,8 +4288,8 @@ def _deny_preview(client, action, args, *, eligible=False):
     with adb.connect(adb.post_bytes("/v1/" + action, client, args)) as conn:
         assert adb.wait_prompt().get("text") == "Allow once"
         shown = adb.prompt_ui()
-        assert (adb.node_with(shown, "Allow session") is not None) == eligible
-        adb.tap_prompt_button(_button("Deny"))
+        assert (adb.node_with(shown, "Allow 10 minutes") is not None) == eligible
+        adb.tap_prompt_button(_button("Don't allow"))
         assert b"permission_denied" in adb.drain(conn)
     return "\n".join(node.get("text", "") for node in shown.iter("node"))
 
@@ -4298,6 +4338,49 @@ def test_session_requires_consequence_previews(session_client):
     assert "Undo is not guaranteed" in edit
 
 
+def _activity_view(name, *needles, timeout=10):
+    """wait until a view of the Activity tab shows all of needles. the app itself says what it
+    shows: uiautomator can unbind the accessibility service, which ends the session."""
+    deadline = time.monotonic() + timeout
+    while True:
+        view = adb.hook("activity_view", name=name)
+        if view["found"] and all(needle in view["text"] for needle in needles):
+            return view
+        assert time.monotonic() < deadline, (name, needles, view)
+        time.sleep(0.25)
+
+
+@pytest.mark.emulator_smoke
+def test_audit_refreshes_live_and_on_resume(session_client):
+    # no uiautomator in here, so that only the revocation can end the session.
+    _, identity = session_client
+    adb.hook("clear_audit")
+    adb.launch()
+    adb.tap_node(_activity_view("tab_audit"))
+    _activity_view("session_receipt", identity, "In progress")
+    adb.tap_node(_activity_view("details", "Technical details"))
+    assert "client_revoked" not in _activity_view("audit_list", "log_cleared")["text"]
+    # The precondition: the session is still running right before it is revoked.
+    _activity_view("session_receipt", identity, "In progress")
+
+    assert adb.hook("revoke", id=identity) == {"found": True}
+    _activity_view("audit_list", "client_revoked", identity)
+    assert "In progress" not in _activity_view("session_receipt", identity, "Ended ")["text"]
+
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
+    package = "com.example.auditresume"
+    try:
+        adb.hook("block", package=package)
+        assert any(e.get("target") == package for e in _audit()[0])
+        # SINGLE_TOP resumes the existing activity without selecting a tab.
+        adb.shell("am", "start", "-W", "-f", "0x20000000", "-n", adb.ACTIVITY)
+        assert "app_unblocked" not in _activity_view("audit_list", package)["text"]
+    finally:
+        adb.hook("unblock", package=package)
+    # A log-only change must also refresh after the observer is reattached.
+    _activity_view("audit_list", "app_unblocked")
+
+
 @pytest.mark.emulator_smoke
 def test_stopped_session_receipt(session_client):
     _, identity = session_client
@@ -4306,7 +4389,37 @@ def test_stopped_session_receipt(session_client):
     receipt = adb.find_scrolling("Session receipts")
     assert receipt is not None
     text = receipt.get("text")
-    assert f"Client sessionchecks ({identity}) · {SETTINGS}" in text
+    assert f"Assistant sessionchecks ({identity}) · {SETTINGS}" in text
     assert "Ended " in text and "In progress" not in text
-    assert "Screenshots 0 · dumps 2" in text
+    assert "Screenshots 0 · screen text requests 2" in text
     assert "Approvals 1 · denials 0 · failures 0" in text
+
+
+@pytest.mark.emulator_smoke
+def test_overlay_tap_and_own_screen_refusal(session_client):
+    client, _ = session_client
+    controls = _session_button("Pause", click=False)
+    assert controls["front"] == SETTINGS
+    # Really touch the overlay: that can make it the active window, over the app beneath.
+    adb.tap_node({"bounds": controls["status_bounds"]})
+    assert _session_button("Pause", click=False)["front"] == SETTINGS
+    w, h = adb.screen_size()
+    point = {"x": w // 2, "y": h // 2}
+    with ThreadPoolExecutor(1) as pool:
+        # Reading and answering the prompt takes longer than the default 5 seconds.
+        request = pool.submit(adb.http, "POST", "/v1/tap", client, point, timeout=30)
+        allow = adb.wait_prompt()
+        shown = adb.prompt_ui()
+        assert adb.node_with(shown, SETTINGS) is not None
+        assert adb.node_with(shown, "Screenshots off") is not None
+        assert adb.node_with(shown, "Allow 10 minutes") is None
+        adb.tap_prompt_button(allow)
+        _, result = request.result()
+        assert result["ok"] and result["data"]["performed"], result
+
+    # End the grant so the own-screen check cannot pass merely due to auto-pause.
+    _session_button("Stop")
+    adb.launch()
+    _, result = adb.http("POST", "/v1/tap", client, point)
+    assert not result["ok"] and result["error"] == OWN_SCREEN, result
+    assert adb.prompt_allow() is None

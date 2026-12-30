@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- dark oled theme following system uiMode; API 31+ resolves dynamic Material You colors. -->
+    <!-- dark oled theme following system uiMode: the same teal on every version. -->
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:colorBackground">@color/bg</item>
         <item name="android:windowBackground">@color/bg</item>
