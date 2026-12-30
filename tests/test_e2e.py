@@ -4079,12 +4079,16 @@ def session_client(token, request):
             adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
         _wait_for_service(token)
         _settings_main()
-        # A connected service can still lack window roots after pairing.
-        # Check the same window policy as dump before sending the one request.
-        deadline = time.monotonic() + 10
-        while not adb.hook("screen_ready", target=SETTINGS)["ready"]:
-            assert time.monotonic() < deadline, "accessibility could not verify Settings windows"
-            time.sleep(0.25)
+        # UIAutomator can leave the reconnected service without window roots.
+        # Rebind once during setup, before issuing any approval request.
+        if not adb.hook("screen_ready", target=SETTINGS)["ready"]:
+            adb.disable_accessibility()
+            adb.enable_accessibility()
+            _wait_for_service(token)
+            _settings_main()
+            assert adb.hook("screen_ready", target=SETTINGS)["ready"], (
+                "accessibility could not verify Settings windows after rebind"
+            )
         conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
         try:
             adb.wait_prompt()
