@@ -143,6 +143,17 @@ class TestHooks : BroadcastReceiver() {
             Storage.retry(if (fails == null) ctx else FaultyStorage(ctx, { step, _ -> step == fails }))
             JSONObject()
         }
+        "screen_ready" -> {
+            val service = MimicService.instance
+            val ready = try {
+                service?.requireAllowed(get("target"))
+                service != null
+            } catch (e: Blocklist.Refused) {
+                if (e.message != Blocklist.UNKNOWN_ERROR && e.message != Blocklist.FRONT_ERROR) throw e
+                false
+            }
+            JSONObject().put("ready", ready)
+        }
         "session_button" -> sessionButton(get("title"), get("inspect") == "true")
         "set_mode" -> JSONObject().put("found", TokenStore.setMode(ctx, get("id"), get("mode")))
         "mode" -> JSONObject().put("mode", TokenStore.list(ctx).first { it.id == get("id") }.mode)
