@@ -212,12 +212,22 @@ class SessionTargets(unittest.TestCase):
             with patch.object(smoke.time, "monotonic", side_effect=times):
                 return smoke._space_target("client", ime, control, control)
 
+        # A repeated served view must not change the stable focus identity.
+        duplicate = view + "\n" + view
+        other = view.replace("c26f783", "a5362c1")
+        _, _, info = sample([[field]] * 2, [duplicate, view], [[ime]] * 2, [0, 1, 2])
+        self.assertEqual(info["focused"], ["c26f783"])
+        self.assertEqual(list(nodes.side_effect), [])
+
+        with self.assertRaisesRegex(AssertionError, "snapshot_identical': False.*changed=.*focused"):
+            sample([[field]] * 2, [view, other], [[ime]] * 2, [0, 1, 6])
+
         for check, fields, served, boxes in [
             ("ime_count", [field], view, []),
             ("ime_count", [field], view, [ime, ime]),
             ("ime_bounds", [field], view, [[0, 1516, 1080, 2400]]),
             ("focus", [field], view.replace("android:id/edit", "android:id/other"), [ime]),
-            ("focus", [field], view + "\n" + view, [ime]),
+            ("focus", [field], view + "\n" + other, [ime]),
             ("editor_count", [field, field], view, [ime]),
             ("editor_text", [dict(field, text=None)], view, [ime]),
             ("editor_above", [dict(field, bounds=[123, 736, 957, 1518])], view, [ime]),

@@ -4804,9 +4804,11 @@ def _space_target(client, bounds, pill, pause):
         served = re.findall(r"mServedView=([^}\n]+)", state)
         # Run 52807572440 shows .F...... and .F.P..ID for the same
         # focused view. Keep its identity, excluding transient draw flags.
-        focused = re.findall(
+        # dumpsys can repeat mServedView for the same editor (run 52810817791).
+        focused_ids = re.findall(
             r"EditText\{(\S+) V\S+ \SF\S* [^}\n]*android:id/edit\b",
             "\n".join(served))
+        focused = sorted(set(focused_ids))
         imes = [v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2]
         point = _space_point(nodes, bounds, display, method)
         box = editor.get("bounds") or []
