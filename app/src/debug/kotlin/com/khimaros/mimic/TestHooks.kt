@@ -66,9 +66,9 @@ class TestHooks : BroadcastReceiver() {
     // Exercise the overlay's accessibility actions without suspending the service
     // with uiautomator. Only the session buttons are eligible, never approvals.
     private fun sessionButton(title: String): JSONObject {
-        check(android.os.Build.VERSION.SDK_INT >= 29)
         check(title in setOf("Pause", "Resume", "Stop", "Kill", "Back"))
         val task = FutureTask(Callable {
+            if (android.os.Build.VERSION.SDK_INT < 29) throw IllegalStateException("Session button inspection requires API 29")
             val views = ArrayList<android.view.View>()
             for (root in android.view.inspector.WindowInspector.getGlobalWindowViews()) {
                 root.findViewsWithText(views, title, android.view.View.FIND_VIEWS_WITH_TEXT)
