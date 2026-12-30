@@ -27,11 +27,6 @@ NAME = hierarchy(("Device name", 600, 800))
 HOME = hierarchy(("Storage", 2040, 2260))
 
 
-def editor(text):
-    return ET.fromstring(f'<node package="{smoke.SETTINGS}" class="android.widget.EditText" '
-                         f'enabled="true" bounds="[30,400][900,560]" text="{text}"/>')
-
-
 class SessionTargets(unittest.TestCase):
     def setUp(self):
         for name in ("adb", "_wait_activity", "_wait_for_service", "_start_session",
@@ -70,22 +65,15 @@ class SessionTargets(unittest.TestCase):
             smoke._prepare_bottom(1080, 2400)
         self.assertEqual(smoke.adb.ui.call_args_list, [call(require_fresh=True)] * 2)
 
-    def test_missing_then_scroll_and_settle(self):
-        moved = hierarchy(("Device name", 710, 910))
-        smoke.adb.ui.side_effect = [hierarchy(), HOME, HOME, moved, NAME, NAME,
-                                    editor("sdk"), editor("s dk")]
-        smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
-        swipes = smoke._probe_space("token")[3]
-        self.assertEqual(swipes, [("input", "swipe", "540", "1800", "540", "800", "500")])
-        self.assertEqual(smoke.adb.shell.call_args_list[1].args, swipes[0])
-        smoke.adb.shell.assert_any_call("input", "tap", "420", "700")
-
-    def test_missing_name_bounded_before_approval(self):
-        smoke.adb.ui.return_value = HOME
+    @patch.object(smoke.time, "sleep")
+    def test_missing_name_bounded_in_session(self, sleep):
+        smoke.adb.http.return_value = (200, dict(ok=True, data=[dict(text="Storage")]))
         with self.assertRaisesRegex(AssertionError, "missing Device name.*Storage"):
             smoke.test_session_keyboard_and_user_controls(("client", "id"), "token")
-        self.assertEqual(smoke.adb.ui.call_count, 8)
-        smoke._start_session.assert_not_called()
+        smoke._start_session.assert_called_once()
+        smoke.adb.ui.assert_not_called()
+        self.assertEqual(smoke.adb.http.call_count, 8)
+        self.assertEqual(sum(c.args[:2] == ("input", "swipe") for c in smoke.adb.shell.call_args_list), 3)
 
     @patch.object(adb.time, "sleep")
     @patch.object(adb, "adb")
@@ -127,37 +115,53 @@ class SessionTargets(unittest.TestCase):
             adb.ui(require_fresh=True)
         self.assertEqual(sleep.call_count, 2)
 
-    @patch.object(smoke.time, "sleep")
-    @patch.object(smoke, "_session_nodes")
-    @patch.object(smoke, "_user_tap")
-    def test_keyboard_session(self, tap, nodes, sleep):
-        smoke.adb.ui.side_effect = [HOME, HOME, NAME, NAME, editor("a b"), editor("a  b")]
+    def keyboard_session(self, after):
+        smoke.adb.ui.side_effect = AssertionError("unexpected hierarchy")
         smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
-        smoke._start_session.side_effect = lambda *args: args[-1]()
-        row = [dict(text="Device name", bounds=[40, 600, 800, 800])]
-        field = dict(editor("a b").attrib, bounds=[30, 400, 900, 560])
-        nodes.side_effect = [row, row, [field], [field], [field], [field], [dict(field, text="a  b")]]
+
+        def start(*args):
+            args[-1]()
+            smoke._wait_activity.assert_called_once_with(smoke.SETTINGS)
+            smoke.adb.shell.assert_called_with("am", "start", "-W", "-f", "0x10008000", "-a",
+                                               "android.settings.DEVICE_INFO_SETTINGS")
+            smoke.adb.http.assert_not_called()
+
+        smoke._start_session.side_effect = start
+        missing = [dict(text="Android version")]
+        moved = [dict(label="Device name / a b", bounds=[40, 710, 800, 910])]
+        row = [dict(label="Device name / a b", bounds=[40, 600, 800, 800])]
+        field = {"class": "android.widget.EditText", "text": "a b", "bounds": [30, 400, 900, 560]}
+        dumps = [missing, missing, moved, row, row, [field], [field], [field], [dict(field, text=after)]]
+        smoke.adb.http.side_effect = [(200, dict(ok=True, data=d)) for d in dumps] + [(403, dict(error="paused"))]
         pill = dict(front=smoke.SETTINGS, description=" · Active · ", bottom=300)
         pause = dict(bottom=500)
         stop = dict(bottom=600)
         smoke._session_button.side_effect = [pill, pause, pause, dict(status="Paused"), stop]
-        smoke.adb.http.return_value = (403, dict(error="paused"))
         smoke.adb.rules.return_value = [f"false type {smoke.SETTINGS}"]
         smoke.adb.hook.return_value = dict(mode="ask")
         smoke.test_session_keyboard_and_user_controls(("client", "id"), "token")
-        self.assertEqual([c.args[0] for c in tap.call_args_list], [pill, pause, stop])
-        self.assertEqual(sum(c.args[:2] == ("input", "swipe") for c in smoke.adb.shell.call_args_list), 2)
-        self.assertEqual(nodes.call_count, 7)
+        return [pill, pause, stop]
 
-    def test_space_requires_editor_change(self):
-        smoke._keyboard_bounds.return_value = [0, 1400, 1080, 2300]
-        for value in ("sdk", "s dk"):
-            smoke.adb.ui.side_effect = [NAME, NAME, editor("sdk"), editor(value)]
-            if value == "sdk":
-                with self.assertRaisesRegex(AssertionError, "space probe failed"):
-                    smoke._probe_space("token")
-            else:
-                self.assertEqual(smoke._probe_space("token")[2], ("540", "2200"))
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_user_tap")
+    def test_keyboard_session_scroll_and_settle(self, tap, sleep):
+        expected = self.keyboard_session("a  b")
+        self.assertEqual([c.args[0] for c in tap.call_args_list], expected)
+        self.assertEqual([c for c in smoke.adb.shell.call_args_list if c.args[0] == "input"], [
+            call("input", "swipe", "540", "1800", "540", "800", "500"),
+            call("input", "tap", "420", "700"),
+            call("input", "tap", "465", "480"),
+            call("input", "tap", "540", "2200"),
+        ])
+        smoke.adb.shell.assert_called_with("am", "start", "-W", "-f", "0x10008000", "-a",
+                                           "android.settings.SETTINGS")
+
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_user_tap")
+    def test_space_requires_editor_change(self, tap, sleep):
+        with patch.object(smoke.time, "monotonic", side_effect=[0] * 8 + [10]):
+            with self.assertRaisesRegex(AssertionError, "bottom-row space"):
+                self.keyboard_session("a b")
 
 
 if __name__ == "__main__":

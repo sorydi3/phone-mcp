@@ -4735,62 +4735,34 @@ def _labels(nodes):
                               if (value := n.get(key))))[:24]
 
 
-def _device_name_target(activity):
+def _device_name_target(client):
     w, h = adb.screen_size()
-    swipe = ("input", "swipe", str(w // 2), str(h * 3 // 4), str(w // 2), str(h // 3), "500")
     screens = []
     for position in range(4):
         if position:
-            adb.shell(*swipe)
+            adb.shell("input", "swipe", str(w // 2), str(h * 3 // 4), str(w // 2), str(h // 3), "500")
+            time.sleep(.5)
         previous = None
-        for _ in range(4):
-            nodes = list(adb.ui(require_fresh=True).iter("node"))
+        deadline = time.monotonic() + 8
+        while True:
+            nodes = _session_nodes(client)
+            targets = [n["bounds"] for n in nodes
+                       if "Device name" in (n.get("text"), n.get("desc"))]
+            if not targets:
+                targets = [n["bounds"] for n in nodes
+                           if (n.get("label") or "").split(" / ")[0] == "Device name"]
             labels = _labels(nodes)
-            settings = [n for n in nodes if n.get("package") == SETTINGS]
-            # A preference title may be a non-clickable child. Verify that
-            # tapping the label actually opens an editor before approval.
-            targets = [n for n in settings
-                       if n.get("enabled") == "true" and n.get("bounds")
-                       and "Device name" in (n.get("text"), n.get("content-desc"))]
-            snapshot = (len(settings), labels, [n.get("bounds") for n in targets])
-            screens.append((position, snapshot))
-            if settings and labels and snapshot == previous:
+            snapshot = (len(nodes), labels, targets)
+            if labels and snapshot == previous:
+                screens.append((position, snapshot))
                 if targets:
-                    assert len(targets) == 1, ("ambiguous Device name", activity, screens)
-                    return adb._center(targets[0]), [swipe] * position
+                    assert len(targets) == 1, ("ambiguous Device name", screens)
+                    return targets[0]
                 break
             previous = snapshot
-        else:
-            raise AssertionError(("unsettled Device info hierarchy", activity, screens))
-    raise AssertionError(("missing Device name", activity, screens))
-
-
-def _probe_space(token):
-    activity = _fresh_settings("DEVICE_INFO_SETTINGS")
-    (x, y), swipes = _device_name_target(activity)
-    adb.shell("input", "tap", str(x), str(y))
-
-    def editor():
-        root = adb.ui(require_fresh=True)
-        field = next((n for n in root.iter("node") if n.get("package") == SETTINGS
-                      and n.get("class", "").endswith("EditText") and n.get("enabled") == "true"), None)
-        assert field is not None, ("missing Device name editor", activity, _labels(root.iter("node")))
-        return field
-
-    field = editor()
-    x, y = adb._center(field)
-    adb.shell("input", "tap", str(x), str(y))
-    _wait_for_service(token)
-    bounds = _keyboard_bounds()
-    l, t, r, b = bounds
-    # GoogleInputMethodService in CI. Verify the key by its effect, since
-    # the app hierarchy doesn't include the IME's individual keys.
-    point = (str((l + r) // 2), str(b - (b - t) // 9))
-    adb.shell("input", "tap", *point)
-    observed = editor()
-    change = observed.get("text", "").count(" ") - field.get("text", "").count(" ")
-    assert change == 1, ("space probe failed", activity, bounds, point, change, _labels([observed]))
-    return activity, bounds, point, swipes
+            assert time.monotonic() < deadline, ("unsettled Device info", screens, snapshot)
+            time.sleep(.25)
+    raise AssertionError(("missing Device name", screens))
 
 
 @pytest.mark.emulator_smoke
@@ -4800,31 +4772,16 @@ def test_session_keyboard_and_user_controls(session_pair, token):
     key = "show_ime_with_hard_keyboard"
     original = adb.shell("settings", "get", "secure", key).strip()
 
-    def device_info():
-        assert _fresh_settings("DEVICE_INFO_SETTINGS") == activity
-        for swipe in swipes:
-            adb.shell(*swipe)
-
     try:
         adb.shell("settings", "put", "secure", key, "1")
-        activity, verified_bounds, space, swipes = _probe_space(token)
-        # Clear the unsaved probe dialog before requesting approval.
-        _start_session(token, client, identity, SETTINGS, device_info)
-        deadline = time.monotonic() + 8
-        previous = None
-        while True:
-            nodes = _session_nodes(client)
-            name = next((n for n in nodes if "Device name" in (n.get("text"), n.get("desc"))), None)
-            if name and name["bounds"] == previous:
-                break
-            previous = name["bounds"] if name else None
-            assert time.monotonic() < deadline, ("missing or unstable Device name", _labels(nodes))
-            time.sleep(.25)
-        l, t, r, b = name["bounds"]
+        _start_session(token, client, identity, SETTINGS, lambda: _fresh_settings("DEVICE_INFO_SETTINGS"))
+        l, t, r, b = _device_name_target(client)
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
 
         # The editor is a Settings dialog. The IME is a separate window;
         # appRoot resolves through it to the focused application.
+        nodes = []
+
         def field():
             nonlocal nodes
             nodes = _session_nodes(client)
@@ -4842,7 +4799,8 @@ def test_session_keyboard_and_user_controls(session_pair, token):
         l, t, r, b = editor["bounds"]
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
         bounds = _keyboard_bounds()
-        assert bounds == verified_bounds, ("keyboard moved since space probe", verified_bounds, bounds)
+        l, t, r, b = bounds
+        space = (str((l + r) // 2), str(b - (b - t) // 9))
         pill = _session_button("Session", click=False)
         assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
         assert pill["bottom"] <= bounds[1]
@@ -4858,7 +4816,7 @@ def test_session_keyboard_and_user_controls(session_pair, token):
             editor = field()
             assert editor, ("Device name editor disappeared after space", _labels(nodes))
             after = editor.get("text", "")
-            if after.count(" ") > before.count(" "):
+            if after.count(" ") == before.count(" ") + 1:
                 break
             assert time.monotonic() < deadline, ("bottom-row space did not reach the editor", _labels(nodes))
             time.sleep(.2)
@@ -4873,5 +4831,5 @@ def test_session_keyboard_and_user_controls(session_pair, token):
             adb.shell("settings", "delete", "secure", key)
         else:
             adb.shell("settings", "put", "secure", key, original)
-        adb.shell("input", "keyevent", "KEYCODE_BACK")
-        adb.shell("input", "keyevent", "KEYCODE_BACK")
+        # Discard the unsaved dialog even if the IME is still open.
+        _fresh_settings("SETTINGS")
