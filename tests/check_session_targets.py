@@ -173,7 +173,7 @@ class SessionTargets(unittest.TestCase):
     @patch.object(smoke.time, "sleep")
     @patch.object(smoke, "_user_tap")
     def test_space_requires_editor_change(self, tap, sleep):
-        with patch.object(smoke.time, "monotonic", side_effect=[0] * 10 + [10]):
+        with patch.object(smoke.time, "monotonic", side_effect=[0] * 11 + [10]):
             with self.assertRaisesRegex(AssertionError, "bottom-row space"):
                 self.keyboard_session("a b")
 
@@ -189,9 +189,54 @@ class SessionTargets(unittest.TestCase):
     @patch.object(smoke, "_user_tap")
     def test_no_space_without_focus(self, tap, sleep):
         with patch.object(smoke.time, "monotonic", side_effect=[0] * 9 + [10]):
-            with self.assertRaisesRegex(AssertionError, "unverified keyboard target.*focused"):
+            with self.assertRaisesRegex(AssertionError, "unverified keyboard target.*focus': False"):
                 self.keyboard_session("a b", focus="........")
         self.assertEqual(sum(c.args[:2] == ("input", "tap") for c in smoke.adb.shell.call_args_list), 2)
+
+    @patch.object(smoke.time, "sleep")
+    @patch.object(smoke, "_session_nodes")
+    def test_space_target_checks(self, nodes, sleep):
+        ime = [0, 1517, 1080, 2400]
+        field = {"class": "android.widget.EditText", "text": "a b", "bounds": [123, 736, 957, 862]}
+        view = ("mServedView=android.widget.EditText{c26f783 VFED.VCL. .F...... "
+                "53,0-887,126 #1020003 android:id/edit aid=1073741827}")
+        method = "com.google.android.inputmethod.latin/.LatinIME"
+        smoke.adb.current_screen_size.return_value = (1080, 2400)
+        control = dict(bottom=500)
+
+        def sample(frames, views, windows, times):
+            nodes.side_effect = frames
+            smoke.adb.shell.side_effect = [method, *views]
+            smoke.adb.hook.side_effect = [dict(windows=[dict(type=2, bounds=b) for b in boxes])
+                                          for boxes in windows]
+            with patch.object(smoke.time, "monotonic", side_effect=times):
+                return smoke._space_target("client", ime, control, control)
+
+        for check, fields, served, boxes in [
+            ("ime_count", [field], view, []),
+            ("ime_count", [field], view, [ime, ime]),
+            ("ime_bounds", [field], view, [[0, 1516, 1080, 2400]]),
+            ("focus", [field], view.replace("android:id/edit", "android:id/other"), [ime]),
+            ("focus", [field], view + "\n" + view, [ime]),
+            ("editor_count", [field, field], view, [ime]),
+            ("editor_text", [dict(field, text=None)], view, [ime]),
+            ("editor_above", [dict(field, bounds=[123, 736, 957, 1518])], view, [ime]),
+            ("target", [field, dict(desc="Space", bounds=[0, 0, 10, 10])], view, [ime]),
+        ]:
+            with self.subTest(check=check, boxes=boxes):
+                with self.assertRaisesRegex(AssertionError, f"'{check}': False"):
+                    sample([fields] * 3, [served] * 3, [boxes] * 3, [0, 1, 2, 6])
+
+        with self.assertRaisesRegex(AssertionError, "snapshot_identical': False.*changed=.*text"):
+            sample([[field], [dict(field, text="b")], [field]], [view] * 3, [[ime]] * 3, [0, 1, 2, 6])
+
+        # Lost focus resets stability. Redraw flags and clock labels do not.
+        point, before, _ = sample(
+            [[field], [field], [field, dict(text="12:59")], [field, dict(text="13:00")]],
+            [view, view.replace(".F......", "........"), view, view.replace(".F......", ".F.P..ID")],
+            [[ime]] * 4, [0, 1, 2, 3, 4])
+        self.assertEqual((point, before), ((540, 2199), "a b"))
+        self.assertEqual(list(nodes.side_effect), [])
 
     def test_unknown_space_geometry(self):
         ime = [0, 1515, 1080, 2400]

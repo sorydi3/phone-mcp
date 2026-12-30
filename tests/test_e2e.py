@@ -4801,22 +4801,32 @@ def _space_target(client, bounds, pill, pause):
         # Flat dumps omit focus. Check the IME client's served view for
         # android:id/edit and the View.toString() input-focus flag (.F...).
         state = adb.shell("dumpsys", "input_method")
-        served = re.findall(r"mServedView=([^\n]+)", state)
-        focused = [v for v in served if re.search(
-            r"EditText\{\S+ V\S+ \SF\S* .*android:id/edit\b", v)]
+        served = re.findall(r"mServedView=([^}\n]+)", state)
+        # Run 52807572440 shows .F...... and .F.P..ID for the same
+        # focused view. Keep its identity, excluding transient draw flags.
+        focused = re.findall(
+            r"EditText\{(\S+) V\S+ \SF\S* [^}\n]*android:id/edit\b",
+            "\n".join(served))
         imes = [v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2]
         point = _space_point(nodes, bounds, display, method)
-        info = dict(tap=point, ime=imes, expected=bounds, editor=editor.get("bounds"),
+        box = editor.get("bounds") or []
+        snapshot = dict(tap=point, ime=imes, focused=focused, editor=box, text=editor.get("text"))
+        changed = [k for k in snapshot if previous is None or snapshot[k] != previous[k]]
+        checks = dict(target=point is not None, ime_count=len(imes) == 1,
+                      ime_bounds=imes == [bounds], focus=len(focused) == 1,
+                      editor_count=len(editors) == 1, editor_text=isinstance(editor.get("text"), str),
+                      editor_above=len(box) == 4 and box[1] < box[3] <= bounds[1],
+                      pill_above=pill["bottom"] <= bounds[1], pause_above=pause["bottom"] <= bounds[1],
+                      snapshot_identical=not changed)
+        info = dict(tap=point, ime=imes, expected=bounds, editor=box, editors=len(editors),
                     focused=focused, served=served, pill=pill, pause=pause,
                     display=display, method=method, labels=_labels(nodes))
-        assert pill["bottom"] <= bounds[1] and pause["bottom"] <= bounds[1], info
-        snapshot = (info, editor.get("text"))
-        if (point and imes == [bounds] and len(focused) == 1 and "text" in editor
-                and editor.get("bounds") and editor["bounds"][3] <= bounds[1]
-                and snapshot == previous):
+        # Format explicitly so pytest cannot elide failed checks in JUnit.
+        if not checks["pill_above"] or not checks["pause_above"] or time.monotonic() >= deadline:
+            raise AssertionError(f"unverified keyboard target {checks=} {changed=} {info=}")
+        if all(checks.values()):
             return point, editor["text"], info
         previous = snapshot
-        assert time.monotonic() < deadline, ("unverified keyboard target", info)
         time.sleep(.25)
 
 
