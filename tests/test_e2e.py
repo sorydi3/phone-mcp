@@ -4622,20 +4622,65 @@ def _session_nodes(client, filters="visible"):
     return result["data"]
 
 
+def _fresh_settings(action):
+    # NEW_TASK | CLEAR_TASK. SETTINGS alone can bring a nested task to front.
+    adb.shell("am", "start", "-W", "-f", "0x10008000", "-a", "android.settings." + action)
+    return _wait_activity(SETTINGS)
+
+
+def _settings_rows(root):
+    # UIAutomator exposes the title on a child of the clickable preference.
+    rows = []
+    for node in root.iter("node"):
+        if (node.get("package") != SETTINGS or node.get("clickable") != "true"
+                or node.get("enabled") != "true"):
+            continue
+        texts = [n.get("text") for n in node.iter("node") if n.get("text")]
+        bounds = list(map(int, re.findall(r"-?\d+", node.get("bounds"))))
+        rows.append((texts[0] if texts else node.get("content-desc", ""), bounds))
+    return rows
+
+
+def _bottom_row(rows, w, h):
+    # Top-level destinations only. Exclude containers, toggles and external links.
+    destinations = {"Network & internet", "Connected devices", "Apps", "Notifications",
+                    "Battery", "Storage", "Sound & vibration", "Display", "Accessibility",
+                    "Location", "System", "About emulated device", "About phone"}
+    for title, (l, t, r, b) in rows:
+        if title not in destinations or r - l <= .8 * w or not 0 < b - t < .16 * h:
+            continue
+        # A partly clipped preference is fine if the tap is well inside it.
+        top = max(t, int(.86 * h))
+        bottom = min(b, int(.95 * h))
+        if bottom - top >= .02 * h and l < w // 2 < r:
+            return title, {"x": w // 2, "y": (top + bottom) // 2}
+
+
+def _prepare_bottom(w, h):
+    activity = _fresh_settings("SETTINGS")
+    screens = []
+    # The API 34 log shows TopLevelStorage/Display controllers. If the
+    # initial viewport ends on a gap, inspect the next viewport.
+    for position in ("initial", "scrolled"):
+        if position == "scrolled":
+            x = str(w // 2)
+            adb.shell("input", "swipe", x, str(h * 3 // 4), x, str(h // 3), "500")
+        rows = _settings_rows(adb.ui())
+        screens.append((activity, position, rows))
+        target = _bottom_row(rows, w, h)
+        if target:
+            _wait_activity(SETTINGS, activity)
+            settled = _settings_rows(adb.ui())
+            assert _bottom_row(settled, w, h) == target, ("unstable Settings row", screens, settled)
+            return activity, target, screens
+    raise AssertionError(("no bottom Settings destination", w, h, screens))
+
+
 @pytest.mark.emulator_smoke
 def test_session_bottom_navigation(session_pair, token):
     client, identity = session_pair
     w, h = adb.screen_size()
-    home = _settings_display("--ez", "extra_prefs_show_button_bar", "true",
-                             "--es", "extra_prefs_set_back_text", "Go back")
-    # Probe before approval: UIAutomator can disconnect accessibility, and
-    # navigating back during a grant can interrupt it even within Settings.
-    labels = ("go back", "back", "next")
-    wizard = any(n.get("text", "").lower() in labels and n.get("clickable") == "true"
-                 and .86 * h < adb._center(n)[1] < .96 * h for n in adb.ui().iter("node"))
-    if not wizard:
-        adb.shell("input", "keyevent", "KEYCODE_BACK")
-    expected = "DisplaySettingsActivity" if wizard else home
+    expected, (title, point), screens = _prepare_bottom(w, h)
     _start_session(token, client, identity, SETTINGS, lambda: _wait_activity(SETTINGS, expected))
     pill = _session_button("Session", click=False)
     assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
@@ -4653,33 +4698,65 @@ def test_session_bottom_navigation(session_pair, token):
             assert adb.prompt_allow() is None
     bottom = min([v["bounds"][1] for v in bars if v["bounds"][1] > h * .8] + [int(h * .96)])
     rows = _session_nodes(client, "interactive,visible")
-    if wizard:
-        point = None
-        for node in rows:
-            l, t, r, b = node["bounds"]
-            if node.get("text", "").lower() in labels and .86 * h < (t + b) // 2 < bottom:
-                point = {"x": (l + r) // 2, "y": (t + b) // 2}
-                break
-        assert point, ("no bottom wizard button", rows)
-    else:
-        candidates = []
-        for row in rows:
-            l, t, r, b = row["bounds"]
-            if r - l > .8 * w and 0 < b - t < .16 * h and t < bottom:
-                y = (t + min(bottom, b)) // 2
-                if .86 * h < y < bottom - 10:
-                    candidates.append(y)
-        assert candidates, ("no bottom navigation row", rows)
-        point = {"x": w // 2, "y": max(candidates)}
+    x, y = point["x"], point["y"]
+    assert .86 * h < y < bottom - 10, (point, bars, screens)
+    # Flat interactive dumps combine title and summary in the parent label.
+    assert any((row.get("label") or row.get("text", "")).split(" / ")[0] == title
+               and l < x < r and t < y < b
+               for row in rows for l, t, r, b in [row["bounds"]]), (title, point, screens, rows)
     before = adb.top_activity()
-    assert before.startswith(SETTINGS + "/")
+    assert before == expected, (before, screens)
     _, result = _approved_http("POST", "/v1/tap", client, point, timeout=30)
     assert result["ok"] and result["data"]["performed"], result
     deadline = time.monotonic() + 6
-    while adb.top_activity() == before:
-        assert time.monotonic() < deadline, "bottom navigation tap had no effect"
+    while True:
+        after = adb.top_activity()
+        if after.startswith(SETTINGS + "/") and after != before:
+            break
+        assert time.monotonic() < deadline, ("bottom tap had no effect", title, point, screens, after)
         time.sleep(.2)
-    assert adb.top_activity().startswith(SETTINGS + "/")
+
+
+def _keyboard_bounds():
+    deadline = time.monotonic() + 6
+    previous = None
+    while True:
+        bounds = next((v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
+        if bounds and bounds == previous and bounds[3] > bounds[1]:
+            return bounds
+        previous = bounds
+        assert time.monotonic() < deadline, "no stable visible keyboard"
+        time.sleep(.25)
+
+
+def _probe_space(token):
+    activity = _fresh_settings("DEVICE_INFO_SETTINGS")
+    rows = _settings_rows(adb.ui())
+    name = next((bounds for title, bounds in rows if title == "Device name"), None)
+    assert name, ("missing Device name", activity, rows)
+    l, t, r, b = name
+    adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
+
+    def editor():
+        root = adb.ui()
+        field = next((n for n in root.iter("node") if n.get("package") == SETTINGS
+                      and n.get("class", "").endswith("EditText") and n.get("enabled") == "true"), None)
+        assert field is not None, ("missing Device name editor", activity, _settings_rows(root))
+        return field
+
+    field = editor()
+    x, y = adb._center(field)
+    adb.shell("input", "tap", str(x), str(y))
+    _wait_for_service(token)
+    bounds = _keyboard_bounds()
+    l, t, r, b = bounds
+    # GoogleInputMethodService in CI. Verify the key by its effect, since
+    # the app hierarchy doesn't include the IME's individual keys.
+    point = (str((l + r) // 2), str(b - (b - t) // 9))
+    adb.shell("input", "tap", *point)
+    change = editor().get("text", "").count(" ") - field.get("text", "").count(" ")
+    assert change == 1, ("space probe failed", activity, bounds, point, change)
+    return activity, bounds, point
 
 
 @pytest.mark.emulator_smoke
@@ -4690,11 +4767,12 @@ def test_session_keyboard_and_user_controls(session_pair, token):
     original = adb.shell("settings", "get", "secure", key).strip()
 
     def device_info():
-        adb.shell("am", "start", "-W", "-a", "android.settings.DEVICE_INFO_SETTINGS")
-        _wait_activity(SETTINGS, "DeviceInfoActivity")
+        assert _fresh_settings("DEVICE_INFO_SETTINGS") == activity
 
     try:
         adb.shell("settings", "put", "secure", key, "1")
+        activity, verified_bounds, space = _probe_space(token)
+        # Clear the unsaved probe dialog before requesting approval.
         _start_session(token, client, identity, SETTINGS, device_info)
         deadline = time.monotonic() + 8
         while True:
@@ -4723,27 +4801,18 @@ def test_session_keyboard_and_user_controls(session_pair, token):
             time.sleep(.25)
         l, t, r, b = editor["bounds"]
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
-        deadline = time.monotonic() + 6
-        previous = None
-        while True:
-            bounds = next((v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
-            if bounds and bounds == previous and bounds[3] > bounds[1]:
-                break
-            previous = bounds
-            assert time.monotonic() < deadline, "no stable visible keyboard"
-            time.sleep(.25)
-        l, t, r, b = bounds
+        bounds = _keyboard_bounds()
+        assert bounds == verified_bounds, ("keyboard moved since space probe", verified_bounds, bounds)
         pill = _session_button("Session", click=False)
         assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
-        assert pill["bottom"] <= t
+        assert pill["bottom"] <= bounds[1]
         _user_tap(pill)
         pause = _session_button("Pause", click=False)
-        assert pause["bottom"] <= t
-        # The center of the bottom key row on the clean API 34 Latin IME is space.
+        assert pause["bottom"] <= bounds[1]
         editor = field()
         assert editor, "Device name editor disappeared under controls"
         before = editor.get("text", "")
-        adb.shell("input", "tap", str((l + r) // 2), str(b - (b - t) // 9))
+        adb.shell("input", "tap", *space)
         deadline = time.monotonic() + 4
         while True:
             editor = field()
