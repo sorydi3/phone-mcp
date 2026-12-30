@@ -7,3 +7,4 @@ dependencies = ["pytest>=8"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
+markers = ["emulator_smoke: bounded approval and session checks on an isolated Android emulator"]

@@ -65,7 +65,7 @@ class TestHooks : BroadcastReceiver() {
 
     // Exercise the overlay's accessibility actions without suspending the service
     // with uiautomator. Only the session buttons are eligible, never approvals.
-    private fun sessionButton(title: String): JSONObject {
+    private fun sessionButton(title: String, inspect: Boolean): JSONObject {
         check(title in setOf("Pause", "Resume", "Stop", "Kill", "Back"))
         val task = FutureTask(Callable {
             if (android.os.Build.VERSION.SDK_INT < 29) throw IllegalStateException("Session button inspection requires API 29")
@@ -78,9 +78,20 @@ class TestHooks : BroadcastReceiver() {
             }
             val response = JSONObject().put("found", button != null)
             if (button != null) {
+                // The horizontal strip can clip Back or Kill on narrow phones.
+                val rect = android.graphics.Rect()
+                button.getDrawingRect(rect)
+                button.requestRectangleOnScreen(rect, true)
+                if (!button.getGlobalVisibleRect(rect)) return@Callable JSONObject().put("found", false)
+                val labels = ArrayList<android.view.View>()
+                button.rootView.findViewsWithText(labels, " · ", android.view.View.FIND_VIEWS_WITH_TEXT)
+                val status = labels.filterIsInstance<android.widget.TextView>().singleOrNull {
+                    it !is android.widget.Button && it.isShown
+                }
+                response.put("status", status?.text?.toString().orEmpty())
                 response.put("description", button.contentDescription.toString())
                 response.put("front", MimicService.instance?.foregroundPackage())
-                response.put("clicked", button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                response.put("clicked", !inspect && button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
             }
             response
         })
@@ -132,7 +143,7 @@ class TestHooks : BroadcastReceiver() {
             Storage.retry(if (fails == null) ctx else FaultyStorage(ctx, { step, _ -> step == fails }))
             JSONObject()
         }
-        "session_button" -> sessionButton(get("title"))
+        "session_button" -> sessionButton(get("title"), get("inspect") == "true")
         "set_mode" -> JSONObject().put("found", TokenStore.setMode(ctx, get("id"), get("mode")))
         "mode" -> JSONObject().put("mode", TokenStore.list(ctx).first { it.id == get("id") }.mode)
         "mint" -> JSONObject().put("id", mint(ctx, "minted").id)

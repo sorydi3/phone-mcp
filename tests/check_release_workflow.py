@@ -74,14 +74,13 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("mimicVersionName", check_job)
 
     def test_actions_pinned_to_full_sha(self):
-        uses = [
-            m.group(1)
-            for line in self.text.splitlines()
-            if (m := SHA_USES.match(line))
-        ]
-        self.assertTrue(uses, "expected at least one uses: step")
-        for ref in uses:
-            self.assertRegex(ref, FULL_SHA, f"action not pinned to 40-char sha: {ref}")
+        for path in (WORKFLOW, WORKFLOW.with_name("ci.yml")):
+            with self.subTest(workflow=path.name):
+                lines = path.read_text(encoding="utf-8").splitlines()
+                uses = [m.group(1) for line in lines if (m := SHA_USES.match(line))]
+                self.assertTrue(uses, "expected at least one uses: step")
+                for ref in uses:
+                    self.assertRegex(ref, FULL_SHA, f"action not pinned to 40-char sha: {ref}")
 
     def test_concurrency_and_least_privilege(self):
         self.assertIn("group: release-${{ github.ref }}", self.text)

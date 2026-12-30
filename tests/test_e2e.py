@@ -9,6 +9,7 @@ import ipaddress
 import json
 import re
 import time
+from urllib.error import URLError
 from concurrent.futures import ThreadPoolExecutor
 
 import adb
@@ -1598,12 +1599,29 @@ def test_approval_allow_all_still_prompts(approval_on, token):
         adb.hook("revoke", id=identity)
 
 
+@pytest.mark.emulator_smoke
 def test_token_alone_needs_approval(approval_on, token):
     # a freshly paired token (mode ask) is valid but runs nothing until the user
     # answers on the device. intents gives up after ~8s, so this needs no tap.
     s, b = adb.http_pair(adb.start_pairing(), "askclient")
     assert s == 200, b
-    resp = adb.broadcast("PACKAGES", token=b["data"]["token"])
+    # The pairing UI dump can temporarily unbind accessibility.
+    deadline = time.monotonic() + 10
+    while not _status(token)["service_enabled"]:
+        assert time.monotonic() < deadline, "service did not reconnect after pairing"
+        time.sleep(0.25)
+
+    def timed_request():
+        start = time.monotonic()
+        result = adb.broadcast("PACKAGES", token=b["data"]["token"])
+        return result, time.monotonic() - start
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(timed_request)
+        adb.wait_prompt(timeout=6)
+        resp, elapsed = pending.result(timeout=12)
+    assert 7 <= elapsed <= 10, elapsed
+    adb.wait_prompt(shown=False)
     assert resp is not None and resp["ok"] is False, resp
     assert "permission_required: approval timed out or was cancelled" in resp["error"], resp
 
@@ -2819,6 +2837,7 @@ def test_blocked_app_is_refused_before_its_intent_is_looked_at(token, length):
     assert s == 200 and b == {"ok": False, "error": "blocked"}, b
 
 
+@pytest.mark.emulator_smoke
 def test_seeded_app_is_blocked_without_a_prompt_or_a_hint(approval_on, token):
     # not even that it is not installed, which any other package gets to hear.
     client_token, client_id = _ask_client("seedclient")
@@ -3991,7 +4010,11 @@ def _http_unreachable(token):
     try:
         adb.http("POST", "/v1/status", token, timeout=3)
         return False
-    except Exception:
+    except URLError as exc:
+        if not isinstance(exc.reason, ConnectionError):
+            raise
+        return True
+    except ConnectionError:
         return True
 
 
@@ -4024,26 +4047,28 @@ def test_global_kill_switch(token):
     assert s == 200 and b["ok"] and b["data"]["http"] and b["data"]["mcp"], b
 
 
-def _session_button(title):
+def _session_button(title, *, click=True):
     deadline = time.monotonic() + 6
     while True:
-        response = adb.hook("session_button", title=title)
+        response = adb.hook("session_button", title=title, inspect=str(not click).lower())
         if response["found"]:
-            assert response["clicked"] and title.lower() in response["description"].lower(), response
+            assert response["clicked"] == click and title.lower() in response["description"].lower(), response
             return response
         assert time.monotonic() < deadline, title
         time.sleep(0.25)
 
 
 @pytest.fixture
-def session_client(token):
+def session_client(token, request):
     if int(adb.shell("getprop", "ro.build.version.sdk")) < 29:
         pytest.skip("overlay inspection requires Android 10")
     client, identity = _ask_client("sessionchecks")
     try:
         adb.hook("set_mode", id=identity, mode="allow_all")
         adb.hook("grant", id=identity, **{"class": "launch"}, target=SETTINGS, allow="true")
-        adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
+        # A saved denial would prevent the edit preview from appearing.
+        if getattr(request, "param", None) != "ask_type":
+            adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
         _settings_main()
         conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
         adb.wait_prompt()
@@ -4059,11 +4084,15 @@ def session_client(token):
         adb.hook_then_die("audit")
 
 
+@pytest.mark.emulator_smoke
 def test_talkback_pause_resume_and_stop(session_client):
     client, identity = session_client
-    assert _session_button("Pause")["front"] == SETTINGS
+    active = _session_button("Pause")
+    assert active["front"] == SETTINGS
+    assert active["status"].startswith("Active · ") and f"sessionchecks ({identity})" in active["status"]
     assert "paused" in adb.http("POST", "/v1/dump", client, {})[1]["error"]
-    assert _session_button("Resume")["front"] == SETTINGS
+    paused = _session_button("Resume")
+    assert paused["front"] == SETTINGS and paused["status"].startswith("Paused · ")
     assert adb.http("POST", "/v1/dump", client, {})[1]["ok"]
     _session_button("Stop")
     assert adb.rules(identity) == [f"false type {SETTINGS}"]
@@ -4071,12 +4100,14 @@ def test_talkback_pause_resume_and_stop(session_client):
     assert _approved_http("POST", "/v1/dump", client, {})[1]["ok"]
 
 
+@pytest.mark.emulator_smoke
 def test_talkback_back_pauses_before_navigation(session_client):
     client, _ = session_client
     assert _session_button("Back")["front"] == SETTINGS
     assert "paused" in adb.http("POST", "/v1/packages", client, {})[1]["error"]
 
 
+@pytest.mark.emulator_smoke
 def test_talkback_kill_disables_all_surfaces(session_client):
     client, _ = session_client
     try:
@@ -4087,6 +4118,10 @@ def test_talkback_kill_disables_all_surfaces(session_client):
     finally:
         adb.hook("switch", name="all", value="true")
         adb.wait_http()
+    assert adb.broadcast("STATUS", token=client) is not None, "intents should be restored"
+    # Restoring the surfaces must not restore the old Settings grant.
+    _settings_main()
+    _deny_preview(client, "dump", {}, eligible=True)
 
 
 @pytest.mark.parametrize("direction", ["left", "right", "", None, "diagonal"])
@@ -4182,3 +4217,71 @@ def test_unclickable_root_never_falls_back_to_tap(token):
     query = {"by": "class", "query": "android.widget.FrameLayout", "max_depth": 0}
     assert _approved_http("POST", "/v1/click", token, query) == (
         200, {"ok": False, "error": "cannot verify target"})
+
+
+def _deny_preview(client, action, args, *, eligible=False):
+    with adb.connect(adb.post_bytes("/v1/" + action, client, args)) as conn:
+        assert adb.wait_prompt().get("text") == "Allow once"
+        shown = adb.prompt_ui()
+        assert (adb.node_with(shown, "Allow session") is not None) == eligible
+        adb.tap_node(_button("Deny"))
+        assert b"permission_denied" in adb.drain(conn)
+    return "\n".join(node.get("text", "") for node in shown.iter("node"))
+
+
+@pytest.mark.emulator_smoke
+def test_session_navigation_and_cross_app_read(session_client):
+    client, _ = session_client
+    for direction in ("down", "up"):
+        _, result = adb.http("POST", "/v1/scroll", client, {"direction": direction})
+        assert result["ok"] and result["data"]["performed"], result
+    _, result = adb.http("POST", "/v1/global", client, {"nav": "back"})
+    assert result["ok"] and result["data"]["performed"], result
+
+    # Explicit Home also handles Settings returning to another Settings activity.
+    adb.shell("input", "keyevent", "KEYCODE_HOME")
+    front = _session_button("Resume", click=False)["front"]
+    assert front and front not in (SETTINGS, adb.PKG)
+    _, result = adb.http("POST", "/v1/dump", client, {})
+    assert not result["ok"] and "paused" in result["error"], result
+    assert _session_button("Resume")["front"] == front
+    assert front in _deny_preview(client, "dump", {}, eligible=True)
+
+
+@pytest.mark.emulator_smoke
+@pytest.mark.parametrize("session_client", ["ask_type"], indirect=True)
+def test_session_requires_consequence_previews(session_client):
+    client, _ = session_client
+    w, h = adb.screen_size()
+    x, y = w // 2, h // 2
+    tap = _deny_preview(client, "tap", {"x": x, "y": y})
+    assert f"Tap ({x}, {y})" in tap and "irreversible" in tap
+    capture = _deny_preview(client, "screenshot", {})
+    assert "entire screen" in capture and "cannot be recalled" in capture
+    # Match a real Settings label without including the full label in the selector.
+    _, screen = adb.http("POST", "/v1/dump", client, {
+        "format": "flat", "fields": "text", "filter": "visible",
+    })
+    assert screen["ok"], screen
+    labels = [node["text"] for node in screen["data"] if node.get("text")]
+    title = next(label for label in labels if label.isalpha() and 5 <= len(label) <= 20)
+    edit = _deny_preview(client, "set_text", {
+        "by": "text", "match": "regex", "query": f"^{title[:-1]}.$", "text": "123456",
+    })
+    assert f"control “{title}”" in edit and SETTINGS in edit
+    assert "123456" not in edit and "[hidden • 6 characters]" in edit
+    assert "Undo is not guaranteed" in edit
+
+
+@pytest.mark.emulator_smoke
+def test_stopped_session_receipt(session_client):
+    _, identity = session_client
+    _session_button("Stop")
+    adb.select_tab("audit")
+    receipt = adb.find_scrolling("Session receipts")
+    assert receipt is not None
+    text = receipt.get("text")
+    assert f"Client sessionchecks ({identity}) · {SETTINGS}" in text
+    assert "Ended " in text and "In progress" not in text
+    assert "Screenshots 0 · dumps 2" in text
+    assert "Approvals 1 · denials 0 · failures 0" in text

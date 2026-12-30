@@ -42,7 +42,7 @@ jobs:
         with:
           install_args: java gradle kotlin
       # make runs ./gradlew if there is one, and otherwise the gradle from mise.
-      # the e2e suite needs a device, so it cannot run here.
+      # emulator-smoke runs the selected e2e tests against this job’s debug apk.
       - name: test
         run: make test
       - name: lint
@@ -54,3 +54,106 @@ jobs:
           name: phone-mcp-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  emulator-smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ANDROID_SERIAL: emulator-5554
+      IMAGE: system-images;android-34;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phone-mcp-debug-apk
+          path: app/build/outputs/apk/debug
+      - name: prepare emulator tools and test dependencies
+        run: |
+          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/avd" diagnostics
+          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/avd" >> "$GITHUB_ENV"
+          echo "IMAGE_DIR=$ANDROID_SDK_ROOT/system-images/android-34/google_apis/x86_64" >> "$GITHUB_ENV"
+          sudo chmod 666 /dev/kvm
+          python3 -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install --require-hashes --only-binary=:all: -r tests/smoke-requirements.txt
+      # Cache only the SDK image. Never persist an AVD with clients or grants.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4
+        with:
+          path: ${{ env.IMAGE_DIR }}
+          key: linux-android-34-google-apis-x86_64-v1
+      - name: install emulator and system image
+        timeout-minutes: 12
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "emulator" "$IMAGE"
+      - name: boot clean API 34 emulator
+        timeout-minutes: 8
+        run: |
+          echo no | avdmanager create avd -n smoke -k "$IMAGE" -d pixel_6
+          "$ANDROID_SDK_ROOT/emulator/emulator" -avd smoke -port 5554 -accel on \
+            -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+            > diagnostics/emulator.log 2>&1 </dev/null &
+          emulator_pid=$!
+          deadline=$((SECONDS + 360))
+          while true; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+              echo "Emulator exited or failed to boot within six minutes"
+              tail -100 diagnostics/emulator.log
+              exit 1
+            fi
+            if timeout -k 2s 5s adb shell getprop sys.boot_completed 2>/dev/null | grep -qx 1; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.kernel.qemu)" = 1
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell svc power stayon true
+          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$scale" 0
+          done
+      - name: run approval and session smoke tests
+        timeout-minutes: 11
+        run: |
+          timeout -s INT -k 30s 10m "$RUNNER_TEMP/smoke/bin/pytest" tests/test_e2e.py \
+            --strict-markers -m emulator_smoke -v -x --junitxml=diagnostics/smoke.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          expected = {
+              "test_token_alone_needs_approval",
+              "test_seeded_app_is_blocked_without_a_prompt_or_a_hint",
+              "test_talkback_pause_resume_and_stop",
+              "test_talkback_back_pauses_before_navigation",
+              "test_talkback_kill_disables_all_surfaces",
+              "test_session_navigation_and_cross_app_read",
+              "test_session_requires_consequence_previews[ask_type]",
+              "test_stopped_session_receipt",
+          }
+          report = ET.parse("diagnostics/smoke.xml")
+          names = [case.get("name") for case in report.iter("testcase")]
+          if sorted(names) != sorted(expected) or report.findall(".//skipped"):
+              raise SystemExit(f"Expected all eight smoke tests without skips, got {names}")
+          PY
+      - name: collect emulator diagnostics
+        if: failure()
+        timeout-minutes: 2
+        run: |
+          mkdir -p diagnostics
+          timeout -k 2s 15s adb logcat -b crash -d -t 200 > diagnostics/crash.log || true
+          timeout -k 2s 15s adb logcat -b main -d -t 1000 > diagnostics/main.log || true
+          timeout -k 2s 15s adb exec-out screencap -p > diagnostics/screen.png || true
+          # A hard kill can prevent pytest from flushing its JUnit report.
+          if ! test -s diagnostics/smoke.xml; then
+            echo '<testsuite name="smoke" tests="1" errors="1"><testcase name="runner"><error message="Smoke job failed before JUnit completed"/></testcase></testsuite>' > diagnostics/smoke.xml
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: emulator-smoke-diagnostics
+          path: diagnostics/
+          retention-days: 3

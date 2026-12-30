@@ -70,7 +70,7 @@ def locked():
 # ---- setup ----
 
 def install():
-    adb("install", "-r", "-g", str(APK))
+    adb("install", "-r", "-g", str(APK)).check_returncode()
     # grant the optional draw-over permission so the approval prompt uses the
     # application overlay, which uiautomator can dump and tap.
     shell("appops", "set", PKG, "SYSTEM_ALERT_WINDOW", "allow")
@@ -597,10 +597,18 @@ def prompt_allow():
 def wait_prompt(shown=True, timeout=10):
     """wait until the approval prompt shows (and return its primary button) or is gone."""
     deadline = time.monotonic() + timeout
-    while ((node := prompt_allow()) is not None) != shown:
-        assert time.monotonic() < deadline, "no approval prompt" if shown else "the approval prompt stayed up"
+    while True:
+        try:
+            node = prompt_allow()
+        except (subprocess.SubprocessError, AssertionError):
+            # A failed provider query is never evidence that a prompt closed.
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if (node is not None) == shown:
+                return node
+            assert time.monotonic() < deadline, "no approval prompt" if shown else "the approval prompt stayed up"
         time.sleep(0.3)
-    return node
 
 
 def app_pid():
