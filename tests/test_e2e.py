@@ -4062,18 +4062,20 @@ def test_global_kill_switch(token):
     assert s == 200 and b["ok"] and b["data"]["http"] and b["data"]["mcp"], b
 
 
-def _session_button(title, *, click=True):
+def _session_button(title, *, click=True, expected_status=None):
+    assert expected_status is None or not click, "status polling requires inspection"
     deadline = time.monotonic() + 6
     while True:
         response = adb.hook("session_button", title=title, inspect=str(not click).lower())
         if response["found"]:
             assert response["clicked"] == click and title.lower() in response["description"].lower(), response
-            return response
-        if title != "Session":
+            if expected_status is None or expected_status in response["status"]:
+                return response
+        elif title != "Session":
             pill = adb.hook("session_button", title="Session", inspect="true")
             if pill["found"]:
                 _user_tap(pill)
-        assert time.monotonic() < deadline, title
+        assert time.monotonic() < deadline, (title, expected_status, response)
         time.sleep(0.25)
 
 
@@ -4246,8 +4248,8 @@ def test_scroll_stays_below_expanded_controls(session_pair, token):
         for direction in ("down", "up"):
             _, result = adb.http("POST", "/v1/scroll", client, {"direction": direction}, timeout=15)
             assert result["ok"] and result["data"]["performed"], (direction, result)
-        # what it did, not only that it interacts.
-        assert "· scroll" in _session_button("Pause", click=False)["status"]
+        # The overlay can still show the setup dump until its posted refresh runs.
+        _session_button("Pause", click=False, expected_status="· scroll")
         _session_button("Stop")
     finally:
         for key, value in zip(("accelerometer_rotation", "user_rotation"), rotation):

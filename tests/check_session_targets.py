@@ -27,6 +27,27 @@ NAME = hierarchy(("Device name", 600, 800))
 HOME = hierarchy(("Storage", 2040, 2260))
 
 
+class SessionStatus(unittest.TestCase):
+    stale = dict(found=True, clicked=False, description="Pause", status="Active · Settings · read screen")
+
+    @patch.object(smoke, "time")
+    @patch.object(adb, "hook")
+    def test_waits_for_scroll_without_clicking(self, hook, clock):
+        updated = dict(self.stale, status="Active · Settings · scroll")
+        hook.side_effect = [self.stale, updated]
+        clock.monotonic.side_effect = [0, 1]
+        self.assertEqual(smoke._session_button("Pause", click=False, expected_status="· scroll"), updated)
+        self.assertEqual(hook.call_args_list, [call("session_button", title="Pause", inspect="true")] * 2)
+
+    @patch.object(smoke, "time")
+    @patch.object(adb, "hook")
+    def test_stale_status_times_out(self, hook, clock):
+        hook.return_value = self.stale
+        clock.monotonic.side_effect = [0, 1, 6]
+        with self.assertRaisesRegex(AssertionError, "read screen"):
+            smoke._session_button("Pause", click=False, expected_status="· scroll")
+
+
 class SessionTargets(unittest.TestCase):
     def setUp(self):
         for name in ("adb", "_wait_activity", "_wait_for_service", "_start_session",
