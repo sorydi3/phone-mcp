@@ -4088,24 +4088,32 @@ MAPS = "com.google.android.apps.maps"
 def _maps_main():
     adb.shell("am", "start", "-W", "-a", "android.intent.action.MAIN",
               "-c", "android.intent.category.LAUNCHER", "-p", MAPS)
-    assert adb.top_activity().startswith(MAPS + "/")
+    _wait_activity(MAPS)
 
 
-def _settings_display():
-    # Keep Settings home underneath for Navigate up. Finish both transitions
-    # before approval, when a temporary loss of the foreground cannot pause us.
-    adb.shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
-    adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS")
+def _wait_activity(package, suffix=""):
     deadline = time.monotonic() + 8
     previous = None
     while True:
         activity = adb.top_activity()
-        if (activity == previous and activity.startswith(SETTINGS + "/")
-                and activity.endswith("DisplaySettingsActivity")):
-            return
+        if activity == previous and activity.startswith(package + "/") and activity.endswith(suffix):
+            return activity
         previous = activity
-        assert time.monotonic() < deadline, ("Display did not settle", activity)
+        assert time.monotonic() < deadline, ("activity did not settle", package, suffix, activity)
         time.sleep(0.25)
+
+
+def _settings_home():
+    adb.shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
+    return _wait_activity(SETTINGS)
+
+
+def _settings_display(*extras):
+    # Keep Settings home underneath for Navigate up.
+    home = _settings_home()
+    adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS", *extras)
+    _wait_activity(SETTINGS, "DisplaySettingsActivity")
+    return home
 
 
 def _start_session(token, client, identity, target, launch, *, ask_type=False):
@@ -4142,24 +4150,28 @@ def _start_session(token, client, identity, target, launch, *, ask_type=False):
 
 
 @pytest.fixture
-def session_client(token, request):
+def session_pair(token):
     if int(adb.shell("getprop", "ro.build.version.sdk")) < 29:
         pytest.skip("overlay inspection requires Android 10")
-    toolbar = getattr(request, "param", None) == "toolbar"
-    maps = toolbar and adb.shell("pm", "path", MAPS).startswith("package:")
-    target = MAPS if maps else SETTINGS
-    settings_launch = _settings_display if toolbar else _settings_main
-    launch = _maps_main if maps else settings_launch
     client, identity = _ask_client("sessionchecks")
     try:
-        _start_session(token, client, identity, target, launch,
-                       ask_type=getattr(request, "param", None) == "ask_type")
         yield client, identity
     finally:
         adb.hook("session_button", title="Session")
         adb.hook("session_button", title="Stop")
         adb.hook("revoke", id=identity)
         adb.hook_then_die("audit")
+
+
+@pytest.fixture
+def session_client(token, request, session_pair):
+    toolbar = getattr(request, "param", None) == "toolbar"
+    maps = toolbar and adb.shell("pm", "path", MAPS).startswith("package:")
+    settings_launch = _settings_display if toolbar else _settings_home
+    launch = _maps_main if maps else settings_launch
+    _start_session(token, *session_pair, MAPS if maps else SETTINGS, launch,
+                   ask_type=getattr(request, "param", None) == "ask_type")
+    return session_pair
 
 
 @pytest.mark.emulator_smoke
@@ -4205,16 +4217,30 @@ def test_talkback_kill_disables_all_surfaces(session_client):
 
 
 @pytest.mark.emulator_smoke
-def test_scroll_stays_below_expanded_controls(session_client):
-    client, _ = session_client
+def test_scroll_stays_below_expanded_controls(session_pair, token):
+    client, identity = session_pair
     rotation = [adb.shell("settings", "get", "system", key).strip() for key in ("accelerometer_rotation", "user_rotation")]
-    try:
-        # in landscape the controls take up the most of the screen's height.
+
+    def wait_for_rotation(orientation):
+        deadline = time.monotonic() + 8
+        while True:
+            size = adb.current_screen_size()
+            if size:
+                w, h = size
+                if (w > h if orientation == "landscape" else h > w):
+                    return
+            assert time.monotonic() < deadline, f"display did not rotate to {orientation}"
+            time.sleep(.25)
+
+    def landscape():
+        home = _settings_home()
         adb.shell("settings", "put", "system", "accelerometer_rotation", "0")
         adb.shell("settings", "put", "system", "user_rotation", "1")
-        time.sleep(2)
-        if "Paused" in _session_button("Session", click=False)["description"]:
-            _session_button("Resume")
+        wait_for_rotation("landscape")
+        _wait_activity(SETTINGS, home)
+
+    try:
+        _start_session(token, client, identity, SETTINGS, landscape)
         _session_button("More")
         _session_button("Back", click=False)
         for direction in ("down", "up"):
@@ -4222,10 +4248,11 @@ def test_scroll_stays_below_expanded_controls(session_client):
             assert result["ok"] and result["data"]["performed"], (direction, result)
         # what it did, not only that it interacts.
         assert "· scroll" in _session_button("Pause", click=False)["status"]
+        _session_button("Stop")
     finally:
         for key, value in zip(("accelerometer_rotation", "user_rotation"), rotation):
             adb.shell("settings", "put", "system", key, "0" if value == "null" else value)
-        time.sleep(2)
+        wait_for_rotation("portrait")
 
 
 def test_scroll_with_a_query_says_that_it_shares_the_screen(session_client, token):
@@ -4596,10 +4623,22 @@ def _session_nodes(client, filters="visible"):
 
 
 @pytest.mark.emulator_smoke
-def test_session_bottom_navigation(session_client):
-    client, _ = session_client
+def test_session_bottom_navigation(session_pair, token):
+    client, identity = session_pair
     w, h = adb.screen_size()
+    home = _settings_display("--ez", "extra_prefs_show_button_bar", "true",
+                             "--es", "extra_prefs_set_back_text", "Go back")
+    # Probe before approval: UIAutomator can disconnect accessibility, and
+    # navigating back during a grant can interrupt it even within Settings.
+    labels = ("go back", "back", "next")
+    wizard = any(n.get("text", "").lower() in labels and n.get("clickable") == "true"
+                 and .86 * h < adb._center(n)[1] < .96 * h for n in adb.ui().iter("node"))
+    if not wizard:
+        adb.shell("input", "keyevent", "KEYCODE_BACK")
+    expected = "DisplaySettingsActivity" if wizard else home
+    _start_session(token, client, identity, SETTINGS, lambda: _wait_activity(SETTINGS, expected))
     pill = _session_button("Session", click=False)
+    assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
     assert pill["width"] < w // 3 and pill["bottom"] < h // 3
     # Use a Settings navigation row in the old strip's footprint. Stay clear
     # of switches and the OS navigation area. Never approve a system-bar tap.
@@ -4613,23 +4652,16 @@ def test_session_bottom_navigation(session_client):
             assert not result["ok"] and "try again" in result["error"], result
             assert adb.prompt_allow() is None
     bottom = min([v["bounds"][1] for v in bars if v["bounds"][1] > h * .8] + [int(h * .96)])
-    # Request the Settings wizard's bottom button bar where supported.
-    adb.shell("am", "start", "-W", "-a", "android.settings.DISPLAY_SETTINGS",
-              "--ez", "extra_prefs_show_button_bar", "true",
-              "--es", "extra_prefs_set_back_text", "Go back")
-    time.sleep(.5)
-    point = None
-    for node in _session_nodes(client, "interactive,visible"):
-        l, t, r, b = node["bounds"]
-        if node.get("text", "").lower() in ("go back", "back", "next") and .86 * h < (t + b) // 2 < bottom:
-            point = {"x": (l + r) // 2, "y": (t + b) // 2}
-            break
-    if point is None:
-        # Some builds omit the wizard bar. Exercise a bottom navigation
-        # row on the Settings home screen in the same footprint.
-        adb.shell("input", "keyevent", "KEYCODE_BACK")
-        time.sleep(.6)
-        rows = _session_nodes(client, "interactive,visible")
+    rows = _session_nodes(client, "interactive,visible")
+    if wizard:
+        point = None
+        for node in rows:
+            l, t, r, b = node["bounds"]
+            if node.get("text", "").lower() in labels and .86 * h < (t + b) // 2 < bottom:
+                point = {"x": (l + r) // 2, "y": (t + b) // 2}
+                break
+        assert point, ("no bottom wizard button", rows)
+    else:
         candidates = []
         for row in rows:
             l, t, r, b = row["bounds"]
@@ -4651,14 +4683,19 @@ def test_session_bottom_navigation(session_client):
 
 
 @pytest.mark.emulator_smoke
-def test_session_keyboard_and_user_controls(session_client):
-    client, identity = session_client
+def test_session_keyboard_and_user_controls(session_pair, token):
+    client, identity = session_pair
     # Edit the emulator name locally, then cancel without saving.
     key = "show_ime_with_hard_keyboard"
     original = adb.shell("settings", "get", "secure", key).strip()
+
+    def device_info():
+        adb.shell("am", "start", "-W", "-a", "android.settings.DEVICE_INFO_SETTINGS")
+        _wait_activity(SETTINGS, "DeviceInfoActivity")
+
     try:
         adb.shell("settings", "put", "secure", key, "1")
-        adb.shell("am", "start", "-W", "-a", "android.settings.DEVICE_INFO_SETTINGS")
+        _start_session(token, client, identity, SETTINGS, device_info)
         deadline = time.monotonic() + 8
         while True:
             name = next((n for n in _session_nodes(client) if n.get("text") == "Device name"), None)
@@ -4668,32 +4705,50 @@ def test_session_keyboard_and_user_controls(session_client):
             time.sleep(.25)
         l, t, r, b = name["bounds"]
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
-        time.sleep(.6)
 
+        # The editor is a Settings dialog. The IME is a separate window;
+        # appRoot resolves through it to the focused application.
         def field():
-            return next(n for n in _session_nodes(client) if n.get("class", "").endswith("EditText"))
+            return next((n for n in _session_nodes(client)
+                         if n.get("class", "").endswith("EditText")), None)
 
-        l, t, r, b = field()["bounds"]
+        deadline = time.monotonic() + 6
+        previous = None
+        while True:
+            editor = field()
+            if editor and editor["bounds"] == previous:
+                break
+            previous = editor["bounds"] if editor else None
+            assert time.monotonic() < deadline, "Device name editor did not settle"
+            time.sleep(.25)
+        l, t, r, b = editor["bounds"]
         adb.shell("input", "tap", str((l + r) // 2), str((t + b) // 2))
         deadline = time.monotonic() + 6
+        previous = None
         while True:
-            ime = next((v for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
-            if ime:
+            bounds = next((v["bounds"] for v in adb.hook("input_windows")["windows"] if v["type"] == 2), None)
+            if bounds and bounds == previous and bounds[3] > bounds[1]:
                 break
-            assert time.monotonic() < deadline, "no visible keyboard"
+            previous = bounds
+            assert time.monotonic() < deadline, "no stable visible keyboard"
             time.sleep(.25)
-        l, t, r, b = ime["bounds"]
+        l, t, r, b = bounds
         pill = _session_button("Session", click=False)
+        assert pill["front"] == SETTINGS and " · Active · " in pill["description"], pill
         assert pill["bottom"] <= t
         _user_tap(pill)
         pause = _session_button("Pause", click=False)
         assert pause["bottom"] <= t
         # The center of the bottom key row on the clean API 34 Latin IME is space.
-        before = field().get("text", "")
+        editor = field()
+        assert editor, "Device name editor disappeared under controls"
+        before = editor.get("text", "")
         adb.shell("input", "tap", str((l + r) // 2), str(b - (b - t) // 9))
         deadline = time.monotonic() + 4
         while True:
-            after = field().get("text", "")
+            editor = field()
+            assert editor, "Device name editor disappeared after space"
+            after = editor.get("text", "")
             if after.count(" ") > before.count(" "):
                 break
             assert time.monotonic() < deadline, "bottom-row space did not reach the editor"

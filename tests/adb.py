@@ -298,6 +298,12 @@ def screen_size():
     return (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
 
 
+def current_screen_size():
+    """Display coordinates after rotation, when reported by WindowManager."""
+    m = re.search(r"\bcur=(\d+)x(\d+)", shell("dumpsys", "window", "displays"))
+    return (int(m[1]), int(m[2])) if m else None
+
+
 def set_approval(value):
     """Exercise the legacy preference without relying on a removed UI toggle."""
     hook("switch", name="approval", value=str(value).lower())
@@ -594,7 +600,7 @@ def tap_prompt_button(button):
     """The debug provider also reports buttons below the ScrollView viewport."""
     resource = button.get("resource-id")
     label = button.get("text")
-    w, h = screen_size()
+    w, h = current_screen_size() or screen_size()
     for _ in range(4):
         # Wait for the overlay to settle and use its current screen coordinates.
         time.sleep(0.5)
