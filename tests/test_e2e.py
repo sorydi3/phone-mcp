@@ -1599,17 +1599,21 @@ def test_approval_allow_all_still_prompts(approval_on, token):
         adb.hook("revoke", id=identity)
 
 
+def _wait_for_service(token):
+    # The pairing UI dump can temporarily unbind accessibility.
+    deadline = time.monotonic() + 10
+    while not _status(token)["service_enabled"]:
+        assert time.monotonic() < deadline, "service did not reconnect after pairing"
+        time.sleep(0.25)
+
+
 @pytest.mark.emulator_smoke
 def test_token_alone_needs_approval(approval_on, token):
     # a freshly paired token (mode ask) is valid but runs nothing until the user
     # answers on the device. intents gives up after ~8s, so this needs no tap.
     s, b = adb.http_pair(adb.start_pairing(), "askclient")
     assert s == 200, b
-    # The pairing UI dump can temporarily unbind accessibility.
-    deadline = time.monotonic() + 10
-    while not _status(token)["service_enabled"]:
-        assert time.monotonic() < deadline, "service did not reconnect after pairing"
-        time.sleep(0.25)
+    _wait_for_service(token)
 
     def timed_request():
         start = time.monotonic()
@@ -4069,9 +4073,17 @@ def session_client(token, request):
         # A saved denial would prevent the edit preview from appearing.
         if getattr(request, "param", None) != "ask_type":
             adb.hook("grant", id=identity, **{"class": "type"}, target=SETTINGS, allow="false")
+        _wait_for_service(token)
         _settings_main()
+        _wait_for_service(token)
         conn = adb.connect(adb.post_bytes("/v1/dump", client, {"format": "compact"}))
-        adb.wait_prompt()
+        try:
+            adb.wait_prompt()
+        except AssertionError:
+            conn.settimeout(1)
+            raw = adb.drain(conn)
+            body = json.loads(raw.partition(b"\r\n\r\n")[2])
+            raise AssertionError(f"session request without prompt: {body.get('error')}")
         button = adb.node_with(adb.prompt_ui(), "Allow session")
         assert "unsaved" in button.get("text").lower()
         adb.tap_prompt_button(button)
