@@ -202,7 +202,9 @@ def tap_button(text):
 
 def ensure_switch(label, desired=True):
     node = find_scrolling(label)
-    assert node is not None, f"switch not found: {label}"
+    if node is None:
+        ids = [n.get("resource-id") for n in ui().iter("node") if n.get("resource-id")]
+        raise AssertionError(f"switch not found: {label}, visible IDs: {ids}")
     if (node.get("checked") == "true") != desired:
         tap_node(node)
 

@@ -1,5 +1,5 @@
-"""fixtures: require a device, install the apk, enable the service, then reveal a
-legacy token and turn on all three surfaces through the ui."""
+"""fixtures: require a device, install the apk, enable the service, then enable all three surfaces and reveal a
+legacy token through the ui."""
 
 import adb
 import pytest
@@ -33,11 +33,12 @@ def installed(require_device):
 
 @pytest.fixture(scope="session")
 def token(installed):
-    """reveal a legacy token and enable intents + http + mcp, then forward the port."""
-    tok = adb.reveal_token()
+    """enable intents + http + mcp, then reveal a legacy token and forward the port."""
+    # The Android clipboard preview after token reveal can cover the surfaces tab.
     adb.select_tab("surfaces")
     for label in ("intents", "local http", "mcp server"):
         adb.ensure_switch(label, True)
+    tok = adb.reveal_token()
     adb.forward()
     return tok
 
