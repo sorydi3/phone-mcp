@@ -4665,12 +4665,12 @@ def _prepare_bottom(w, h):
         if position == "scrolled":
             x = str(w // 2)
             adb.shell("input", "swipe", x, str(h * 3 // 4), x, str(h // 3), "500")
-        rows = _settings_rows(adb.ui())
+        rows = _settings_rows(adb.ui(require_fresh=True))
         screens.append((activity, position, rows))
         target = _bottom_row(rows, w, h)
         if target:
             _wait_activity(SETTINGS, activity)
-            settled = _settings_rows(adb.ui())
+            settled = _settings_rows(adb.ui(require_fresh=True))
             assert _bottom_row(settled, w, h) == target, ("unstable Settings row", screens, settled)
             return activity, target, screens
     raise AssertionError(("no bottom Settings destination", w, h, screens))

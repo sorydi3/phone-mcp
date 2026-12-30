@@ -1,7 +1,8 @@
 """Device-free regression checks. Run with python tests/check_session_targets.py."""
 
 import unittest
-from unittest.mock import patch
+from subprocess import CompletedProcess
+from unittest.mock import call, patch
 from xml.etree import ElementTree as ET
 
 import adb
@@ -67,6 +68,7 @@ class SessionTargets(unittest.TestCase):
         smoke.adb.ui.side_effect = [HOME, CONNECTED]
         with self.assertRaisesRegex(AssertionError, "unstable"):
             smoke._prepare_bottom(1080, 2400)
+        self.assertEqual(smoke.adb.ui.call_args_list, [call(require_fresh=True)] * 2)
 
     def test_missing_then_scroll_and_settle(self):
         moved = hierarchy(("Device name", 710, 910))
@@ -85,11 +87,45 @@ class SessionTargets(unittest.TestCase):
         self.assertEqual(smoke.adb.ui.call_count, 8)
         smoke._start_session.assert_not_called()
 
-    def test_failed_dump_never_reads_stale_xml(self):
-        with patch.object(adb, "shell", return_value="ERROR: could not get idle state"), patch.object(adb, "adb") as read:
-            with self.assertRaisesRegex(AssertionError, "no fresh hierarchy"):
-                adb.ui(require_fresh=True)
-            read.assert_not_called()
+    @patch.object(adb.time, "sleep")
+    @patch.object(adb, "adb")
+    def test_failed_dump_then_fresh_hierarchy(self, run, sleep):
+        run.side_effect = [
+            CompletedProcess([], 0, "", "ERROR: could not get idle state"), None,
+            CompletedProcess([], 0, "UI hierarchy dumped to: file", ""),
+            CompletedProcess([], 0, ET.tostring(NAME, encoding="unicode"), ""), None,
+        ]
+        self.assertIsNotNone(adb.node_with(adb.ui(require_fresh=True), "Device name"))
+        first, second = [c.args[-1] for c in run.call_args_list if c.args[1] == "uiautomator"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(run.call_args_list, [
+            call("shell", "uiautomator", "dump", first), call("shell", "rm", "-f", first),
+            call("shell", "uiautomator", "dump", second), call("shell", "cat", second),
+            call("shell", "rm", "-f", second),
+        ])
+        sleep.assert_called_once()
+
+    @patch.object(adb.time, "sleep")
+    @patch.object(adb, "adb")
+    def test_failed_dump_never_reads_stale_xml(self, run, sleep):
+        run.return_value = CompletedProcess([], 1, "dumped to: file", "could not get idle state")
+        with self.assertRaisesRegex(AssertionError, "no fresh hierarchy.*rc=1.*stderr=.*idle state"):
+            adb.ui(require_fresh=True)
+        self.assertEqual([c.args[1] for c in run.call_args_list], ["uiautomator", "rm"] * 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch.object(adb.time, "sleep")
+    @patch.object(adb, "adb")
+    def test_unusable_dump_fails_closed(self, run, sleep):
+        dump = CompletedProcess([], 0, "dumped to: file", "")
+        run.side_effect = [
+            dump, CompletedProcess([], 1, "<hierarchy/>", "read failed"), None,
+            dump, CompletedProcess([], 0, "<hierarchy>", ""), None,
+            dump, CompletedProcess([], 0, "<other/>", ""), None,
+        ]
+        with self.assertRaisesRegex(AssertionError, "cat rc=1.*read failed.*invalid XML.*unexpected root"):
+            adb.ui(require_fresh=True)
+        self.assertEqual(sleep.call_count, 2)
 
     @patch.object(smoke.time, "sleep")
     @patch.object(smoke, "_session_nodes")

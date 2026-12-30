@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 
 PKG = "com.sorydi3.phonemcp"  # the applicationId
@@ -133,11 +134,35 @@ def forward():
 # ---- ui automation ----
 
 def ui(*, require_fresh=False):
-    result = shell("uiautomator", "dump", "/sdcard/mimic_e2e.xml")
-    if require_fresh:
-        # A failed dump can leave the preceding screen on disk.
-        assert "dumped to:" in result, ("no fresh hierarchy, labels unavailable", result)
-    return ET.fromstring(adb("shell", "cat", "/sdcard/mimic_e2e.xml").stdout)
+    if not require_fresh:
+        shell("uiautomator", "dump", "/sdcard/mimic_e2e.xml")
+        return ET.fromstring(adb("shell", "cat", "/sdcard/mimic_e2e.xml").stdout)
+
+    # Only retry this pre-approval observation. A failed dump can exit zero.
+    failures = []
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.3)
+        path = f"/sdcard/mimic_e2e_{uuid.uuid4().hex}.xml"
+        try:
+            dump = adb("shell", "uiautomator", "dump", path)
+            detail = f"dump rc={dump.returncode} stderr={dump.stderr!r} stdout={dump.stdout!r}"
+            if dump.returncode == 0 and "dumped to:" in dump.stdout:
+                read = adb("shell", "cat", path)
+                detail += f" cat rc={read.returncode} stderr={read.stderr!r}"
+                if read.returncode == 0:
+                    try:
+                        root = ET.fromstring(read.stdout)
+                    except ET.ParseError as error:
+                        detail += f" invalid XML: {error}"
+                    else:
+                        if root.tag == "hierarchy":
+                            return root
+                        detail += f" unexpected root {root.tag!r}"
+            failures.append(detail)
+        finally:
+            adb("shell", "rm", "-f", path)
+    raise AssertionError(("no fresh hierarchy, labels unavailable", failures))
 
 
 def select_tab(name):
