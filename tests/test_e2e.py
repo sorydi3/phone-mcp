@@ -1615,6 +1615,10 @@ def test_token_alone_needs_approval(approval_on, token):
     assert s == 200, b
     _wait_for_service(token)
 
+    # Verify the receiver is ready before timing the approval deadline.
+    status = adb.broadcast("STATUS", token=token)
+    assert status and status["ok"] and status["data"]["service_enabled"] is True
+
     def timed_request():
         start = time.monotonic()
         result = adb.broadcast("PACKAGES", token=b["data"]["token"])
